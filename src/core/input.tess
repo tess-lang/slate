@@ -291,6 +291,8 @@ public HitEntry = struct {
     .is_modal_backdrop: Bool = false
     ;;; `true` when this entry is interactive (receives hover/click).
     .interactive: Bool = false
+    ;;; `true` when clicking this entry should transfer keyboard focus to `id`.
+    .focusable: Bool = false
     ;;; `true` when this entry represents a scrollable container.
     .is_scroll: Bool = false
     ;;; `true` when horizontal wheel scrolling is enabled.
@@ -303,6 +305,8 @@ public HitEntry = struct {
 public HitTestResult = struct {
     ;;; Topmost hovered interactive element identifier (`ElementId.none` if none).
     .hovered_id: t/ElementId = t/ElementId.none
+    ;;; `true` when `hovered_id` is focusable and should receive keyboard focus on click.
+    .hovered_focusable: Bool = false
     ;;; Topmost floating root whose bounds (or modal backdrop) contained the pointer.
     .hit_floating_root_id: t/ElementId = t/ElementId.none
     ;;; Topmost scrollable container beneath the pointer eligible for wheel scrolling.
@@ -358,6 +362,7 @@ public resolveHitTest = fun
 
             when e.interactive and res.hovered_id == t/ElementId.none.
                 res.hovered_id <- e.id
+                res.hovered_focusable <- e.focusable
                 res.pointer_captured_by_ui <- true
 
     res

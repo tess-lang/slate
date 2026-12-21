@@ -485,8 +485,6 @@ private buildDefaultSheet = fun R: Region, is_dark: Bool -> StyleSheet R
         shadow_lg = t/ShadowDesc{ .color = t/rgba 0.0 0.0 0.0 (if is_dark. 0.55 else 0.22), .offset = [0.0, 10.0], .blur = 24.0 }
 
         c_root = s.beginClass t/class_root null
-        c_root.base.font_id <- t/FontId.default
-        c_root.base.font_size <- 14.0
         c_root.base.line_height <- 1.35
         c_root.base.text_color <- fg_text
         c_root.base.focus_ring_color <- focus_ring

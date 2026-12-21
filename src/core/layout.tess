@@ -156,8 +156,9 @@ private computeNodeFitX = fun
             content_min <- content_min + gaps
 
     raw_fit = content_fit + pad_x
-    raw_min = content_min + pad_x
     nd = @(arena.nodes.slice ())[USize n_idx]
+    clips_x = nd.clip.clip_x or nd.clip.scroll_x
+    raw_min = if clips_x. pad_x else content_min + pad_x
     nd.content_w <- content_fit
     match nd.sizing.width.
         .fixed px => do
@@ -165,7 +166,7 @@ private computeNodeFitX = fun
             nd.min_w <- px
         .fit b => do
             nd.fit_w <- clampBounds raw_fit b
-            nd.min_w <- clampBounds raw_min b
+            nd.min_w <- clampBounds (content_min + pad_x) b
         .grow g => do
             nd.fit_w <- clampBounds raw_fit g.bounds
             nd.min_w <- /math/max g.bounds.min (/math/min raw_min g.bounds.max)
@@ -262,16 +263,16 @@ private distributeMainAxis = fun
                     cn = @(arena.nodes.slice ())[USize children[i]]
                     ax = if is_x. cn.sizing.width else cn.sizing.height
                     min_v = if is_x. cn.min_w else cn.min_h
+                    clips_axis = if is_x. cn.clip.clip_x or cn.clip.scroll_x else cn.clip.clip_y or cn.clip.scroll_y
+                    floor_v = match ax.
+                        .fixed px => px
+                        .percent pc => pc.bounds.min
+                        .fit b => if clips_axis. b.min else /math/max b.min min_v
+                        .grow g => if clips_axis. g.bounds.min else /math/max g.bounds.min (/math/min min_v g.bounds.max)
                     can_shrink = match ax.
                         .fixed _ => false
-                        .percent pc => sizes[i] > pc.bounds.min + 0.001
-                        .fit b => sizes[i] > /math/max b.min min_v + 0.001
-                        .grow g => sizes[i] > g.bounds.min + 0.001
+                        _ => sizes[i] > floor_v + 0.001
                     if can_shrink.
-                        floor_v = match ax.
-                            .grow g => g.bounds.min
-                            .percent pc => pc.bounds.min
-                            _ => /math/max (axisBounds ax).min min_v
                         shrinkable <- shrinkable + (sizes[i] - floor_v)
                     else
                         locked[i] <- 1
@@ -286,10 +287,12 @@ private distributeMainAxis = fun
                     cn = @(arena.nodes.slice ())[USize children[i]]
                     ax = if is_x. cn.sizing.width else cn.sizing.height
                     min_v = if is_x. cn.min_w else cn.min_h
+                    clips_axis = if is_x. cn.clip.clip_x or cn.clip.scroll_x else cn.clip.clip_y or cn.clip.scroll_y
                     floor_v = match ax.
-                        .grow g => g.bounds.min
+                        .fixed px => px
                         .percent pc => pc.bounds.min
-                        _ => /math/max (axisBounds ax).min min_v
+                        .fit b => if clips_axis. b.min else /math/max b.min min_v
+                        .grow g => if clips_axis. g.bounds.min else /math/max g.bounds.min (/math/min min_v g.bounds.max)
                     room = sizes[i] - floor_v
                     cut = deficit * (room / shrinkable)
                     if cut >= room.
@@ -314,18 +317,21 @@ private distributeMainAxis = fun
             nd.resolved_h <- /math/max (F32 0.0) sizes[i]
         i <- i + 1
 
-;;; Resolve a single child's cross-axis extent against container inner extent `avail`.
+;;; Resolve a single child's cross-axis extent against container inner extent `avail` while respecting `min_v`.
 private resolveCrossExtent = fun
     ax: t/AxisSize
     fit_v: F32
+    min_v: F32
     avail: F32
     stretch: Bool
+    allow_shrink_below_min: Bool
 -> F32.
+    floor_min = if allow_shrink_below_min. F32 0.0 else min_v
     v = match ax.
         .fixed px => px
         .percent pc => clampBounds (avail * pc.fraction) pc.bounds
-        .grow g => clampBounds avail g.bounds
-        .fit b => if stretch. clampBounds avail b else clampBounds (/math/min fit_v avail) b
+        .grow g => clampBounds (/math/max avail floor_min) g.bounds
+        .fit b => if stretch. clampBounds (/math/max avail floor_min) b else clampBounds (/math/max floor_min (/math/min fit_v avail)) b
     /math/max (F32 0.0) v
 
 ;;; Pass 2: resolve horizontal width for a container's direct children given parent's final `resolved_w`.
@@ -360,11 +366,12 @@ private resolveChildrenX = fun
         while i < n.
             ci = (arena.scratch_children.slice ())[i]
             cn = @(arena.nodes.slice ())[USize ci]
+            floor_w = if cn.clip.clip_x or cn.clip.scroll_x. F32 0.0 else cn.min_w
             cn.resolved_w <- match cn.sizing.width.
                 .fixed px => px
                 .percent pc => clampBounds (inner_w * pc.fraction) pc.bounds
-                .fit b => clampBounds (/math/min cn.fit_w inner_w) b
-                .grow g => clampBounds (/math/min cn.fit_w inner_w) g.bounds
+                .fit b => clampBounds (/math/max floor_w (/math/min cn.fit_w inner_w)) b
+                .grow g => clampBounds (/math/max floor_w (/math/min cn.fit_w inner_w)) g.bounds
             i <- i + 1
     else if pn.layout == .inline_flow.
         ;; Inline-block children inside `.inline_flow` resolve width against paragraph inner width.
@@ -372,11 +379,12 @@ private resolveChildrenX = fun
         while i < n.
             ci = (arena.scratch_children.slice ())[i]
             cn = @(arena.nodes.slice ())[USize ci]
+            floor_w = if cn.clip.clip_x or cn.clip.scroll_x. F32 0.0 else cn.min_w
             cn.resolved_w <- match cn.sizing.width.
                 .fixed px => px
                 .percent pc => clampBounds (inner_w * pc.fraction) pc.bounds
-                .grow g => clampBounds (/math/min cn.fit_w inner_w) g.bounds
-                .fit b => clampBounds (/math/min cn.fit_w inner_w) b
+                .grow g => clampBounds (/math/max floor_w (/math/min cn.fit_w inner_w)) g.bounds
+                .fit b => clampBounds (/math/max floor_w (/math/min cn.fit_w inner_w)) b
             i <- i + 1
     else
         ;; `.col` cross-axis X resolution.
@@ -385,7 +393,8 @@ private resolveChildrenX = fun
         while i < n.
             ci = (arena.scratch_children.slice ())[i]
             cn = @(arena.nodes.slice ())[USize ci]
-            cn.resolved_w <- resolveCrossExtent cn.sizing.width cn.fit_w inner_w stretch
+            clips_x = cn.clip.clip_x or cn.clip.scroll_x
+            cn.resolved_w <- resolveCrossExtent cn.sizing.width cn.fit_w cn.min_w inner_w stretch clips_x
             i <- i + 1
 
 ;;; Compute Pass 4 `fit_h`, `min_h`, and `baseline` for a single node (children already computed).
@@ -466,6 +475,8 @@ private computeNodeFitY = fun
             _ => ()
 
     nd = @(arena.nodes.slice ())[USize n_idx]
+    clips_y = nd.clip.clip_y or nd.clip.scroll_y
+    grow_min = if clips_y. pad_y else raw_min
     nd.content_h <- content_h
     match nd.sizing.height.
         .fixed px => do
@@ -476,7 +487,7 @@ private computeNodeFitY = fun
             nd.min_h <- clampBounds raw_min b
         .grow g => do
             nd.fit_h <- clampBounds raw_fit g.bounds
-            nd.min_h <- /math/max g.bounds.min (/math/min raw_min g.bounds.max)
+            nd.min_h <- /math/max g.bounds.min (/math/min grow_min g.bounds.max)
         .percent pc => do
             nd.fit_h <- clampBounds raw_fit pc.bounds
             nd.min_h <- pc.bounds.min
@@ -626,7 +637,8 @@ private resolveChildrenY = fun
             while ci < ci_end.
                 c_idx = (arena.flex_line_children.slice ())[ci]
                 cn = @(arena.nodes.slice ())[USize c_idx]
-                cn.resolved_h <- resolveCrossExtent cn.sizing.height cn.fit_h fl.cross_size stretch
+                clips_y = cn.clip.clip_y or cn.clip.scroll_y
+                cn.resolved_h <- resolveCrossExtent cn.sizing.height cn.fit_h cn.min_h fl.cross_size stretch clips_y
                 ci <- ci + 1
             li <- li + 1
     else
@@ -636,7 +648,8 @@ private resolveChildrenY = fun
         while i < n.
             ci = (arena.scratch_children.slice ())[i]
             cn = @(arena.nodes.slice ())[USize ci]
-            cn.resolved_h <- resolveCrossExtent cn.sizing.height cn.fit_h inner_h stretch
+            clips_y = cn.clip.clip_y or cn.clip.scroll_y
+            cn.resolved_h <- resolveCrossExtent cn.sizing.height cn.fit_h cn.min_h inner_h stretch clips_y
             i <- i + 1
 
 ;;; Measure actual content extent and clamp persisted scroll offsets for scrollable containers.
@@ -974,8 +987,8 @@ private hasVisibleBorder = fun w: t/EdgeWidths, c: t/Color -> Bool.
 private hasVisibleRect = fun s: ptr $Rs t/ResolvedStyle -> Bool with [/mem/Read Rs].
     s.bg[3] > 0.0001 or hasVisibleBorder s.border_widths s.border_color or (s.shadow.color[3] > 0.0001 and s.shadow.blur > 0.0)
 
-;;; Emit painter-ordered `RenderCommand`s, `HitEntry` records, and `focus_ring` for a placed subtree.
-private emitSubtree = fun
+;;; Non-recursive per-node emission prelude keeping `emitSubtree`'s recursion frame tiny on Wasm32.
+private emitNodeSelf = fun
     R: Region
     arena: ptr $Ra (arena_mod/FrameArena R)
     store: ptr $Rs (state_mod/StateStore R)
@@ -986,8 +999,7 @@ private emitSubtree = fun
     record_focus: Bool
     frame_num: U64
     scale_factor: F32
--> () with [/mem/ReadWrite Ra, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-    ;; Read node fields via pointer so recursive frames never copy a full `LayoutNode` onto the stack.
+-> Bool with [/mem/ReadWrite Ra, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     nd = @(arena.nodes.slice ())[USize n_idx]
     nd_id = nd.id
     nd_kind = nd.kind
@@ -995,22 +1007,15 @@ private emitSubtree = fun
     nd_clip_rect = nd.clip_rect
     nd_clip = nd.clip
     nd_dir = nd.direction
-    nd_para = nd.para_idx
-    nd_scroll_x = nd.scroll_x
-    nd_scroll_y = nd.scroll_y
-    nd_first_child = nd.first_child
     pins = nd.style.padding.resolvePhysical nd_dir
     snapped = nd_rect.snapToPixel scale_factor
 
-    ;; Persist element rect, clip rect, and scroll content size into `StateStore`.
     when nd_id != t/ElementId.none.
-        store.touchElement nd_id nd_rect nd_clip_rect nd_scroll_x nd_scroll_y nd.content_w nd.content_h frame_num
+        store.touchElement nd_id nd_rect nd_clip_rect nd.scroll_x nd.scroll_y nd.content_w nd.content_h frame_num
 
-    ;; Register box in focus ring when eligible and within the active modal scope.
     when record_focus and nd.focusable and not nd.disabled and nd_id != t/ElementId.none.
         arena.focus_ring.append nd_id
 
-    ;; Register hit-test entry for interactive, scrollable, or capturing floating boxes.
     is_scroll = nd_clip.scroll_x or nd_clip.scroll_y
     when (nd.interactive and not nd.disabled) or is_scroll or (layer > 0 and pointer_mode == .capture).
         arena.hit_entries.append inp/HitEntry{
@@ -1021,12 +1026,12 @@ private emitSubtree = fun
             .floating_root_id = floating_root_id
             .pointer_mode = pointer_mode
             .interactive = nd.interactive and not nd.disabled
+            .focusable = nd.focusable and not nd.disabled
             .is_scroll = is_scroll
             .scroll_x = nd_clip.scroll_x
             .scroll_y = nd_clip.scroll_y
         }
 
-    ;; Emit box background, border, and drop shadow command.
     when nd_kind == .box_ and hasVisibleRect @nd.style.
         arena.commands.append (.rect cmds/RectCmd{
             .bounds = snapped
@@ -1039,7 +1044,6 @@ private emitSubtree = fun
             .shadow_blur = nd.style.shadow.blur
         })
 
-    ;; Emit keyboard focus ring outline when focused via keyboard navigation.
     when nd.flags.has t/StateFlags.bit_focused
         and nd.flags.has t/StateFlags.bit_focus_via_keyboard
         and nd.style.focus_ring_width > 0.0
@@ -1074,7 +1078,6 @@ private emitSubtree = fun
         })
         _ => ()
 
-    ;; Push hardware scissor clip if this box clips or scrolls its descendants.
     pushed_clip = nd_clip.clip_x or nd_clip.clip_y or nd_clip.scroll_x or nd_clip.scroll_y
     when pushed_clip.
         inner_rect = t/Rect{
@@ -1085,11 +1088,119 @@ private emitSubtree = fun
         }
         clip_r = nd_clip_rect.intersect inner_rect
         arena.commands.append (.scissor_push (clip_r.snapToPixel scale_factor))
+    pushed_clip
 
-    ;; Emit `.inline_flow` / `.text` visual runs and inline-blocks in exact visual L->R order.
+;;; Non-recursive inline visual run emission helper keeping `emitSubtree` frames minimal on Wasm32.
+private emitVisualRun = fun
+    R: Region
+    arena: ptr $Ra (arena_mod/FrameArena R)
+    store: ptr $Rs (state_mod/StateStore R)
+    vi: USize
+    line_x: F32
+    baseline_y: F32
+    nd_clip_rect: t/Rect
+    layer: U32
+    floating_root_id: t/ElementId
+    pointer_mode: t/PointerMode
+    record_focus: Bool
+    frame_num: U64
+    scale_factor: F32
+-> () with [/mem/ReadWrite Ra, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    vr = @(arena.visual_runs.slice ())[vi]
+    run_rect = t/Rect{
+        .x = line_x + vr.x
+        .y = baseline_y - vr.ascent
+        .w = vr.width
+        .h = vr.ascent + vr.descent
+    }
+    when vr.id != t/ElementId.none.
+        store.touchElement vr.id run_rect nd_clip_rect 0.0 0.0 run_rect.w run_rect.h frame_num
+        when record_focus and vr.focusable.
+            already = local false
+            fr_sl = arena.focus_ring.slice ()
+            fi = local USize 0
+            while fi < fr_sl.len.
+                when fr_sl[fi] == vr.id.
+                    already <- true
+                    break
+                fi <- fi + 1
+            unless already. arena.focus_ring.append vr.id
+        when vr.interactive.
+            arena.hit_entries.append inp/HitEntry{
+                .id = vr.id
+                .rect = run_rect
+                .clip_rect = nd_clip_rect
+                .layer = layer
+                .floating_root_id = floating_root_id
+                .pointer_mode = pointer_mode
+                .interactive = true
+                .focusable = vr.focusable
+            }
+    when vr.bg is val bg_col, bg_col[3] > 0.0001.
+        arena.commands.append (.rect cmds/RectCmd{
+            .bounds = run_rect.snapToPixel scale_factor
+            .fill = bg_col
+        })
+    when vr.flags.has t/StateFlags.bit_focused
+        and vr.flags.has t/StateFlags.bit_focus_via_keyboard
+        and vr.focus_ring_width > 0.0
+        and vr.focus_ring_color[3] > 0.0001
+    .
+        fw = vr.focus_ring_width
+        arena.commands.append (.rect cmds/RectCmd{
+            .bounds = (run_rect.snapToPixel scale_factor).expand fw fw
+            .fill = t/color_transparent
+            .border_color = vr.focus_ring_color
+            .border_widths = t/borderAll fw
+            .corner_radii = t/radiiAll (fw + 2.0)
+        })
+    when vr.glyph_count > 0.
+        arena.commands.append (.glyph_run cmds/GlyphRunCmd{
+            .origin = [line_x + vr.x, baseline_y]
+            .clip_bounds = run_rect.snapToPixel scale_factor
+            .color = vr.text_style.color
+            .font_id = vr.text_style.font_id
+            .font_size = vr.text_style.font_size
+            .glyph_offset = vr.glyph_start
+            .glyph_count = vr.glyph_count
+            .underline = vr.text_style.underline
+            .strikethrough = vr.text_style.strikethrough
+        })
+    when vr.text_style.underline and vr.width > 0.0.
+        arena.commands.append (.rect cmds/RectCmd{
+            .bounds = t/Rect{ .x = line_x + vr.x, .y = baseline_y + 1.5, .w = vr.width, .h = 1.0 }
+            .fill = vr.text_style.color
+        })
+    when vr.text_style.strikethrough and vr.width > 0.0.
+        arena.commands.append (.rect cmds/RectCmd{
+            .bounds = t/Rect{ .x = line_x + vr.x, .y = baseline_y - vr.ascent * 0.35, .w = vr.width, .h = 1.0 }
+            .fill = vr.text_style.color
+        })
+
+;;; Emit painter-ordered `RenderCommand`s, `HitEntry` records, and `focus_ring` for a placed subtree.
+private emitSubtree = fun
+    R: Region
+    arena: ptr $Ra (arena_mod/FrameArena R)
+    store: ptr $Rs (state_mod/StateStore R)
+    n_idx: U32
+    layer: U32
+    floating_root_id: t/ElementId
+    pointer_mode: t/PointerMode
+    record_focus: Bool
+    frame_num: U64
+    scale_factor: F32
+-> () with [/mem/ReadWrite Ra, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    pushed_clip = emitNodeSelf R arena store n_idx layer floating_root_id pointer_mode record_focus frame_num scale_factor
+
+    nd = @(arena.nodes.slice ())[USize n_idx]
+    nd_para = nd.para_idx
+    nd_first_child = nd.first_child
+
     if nd_para != arena_mod/no_idx.
-        inner_x = nd_rect.x + pins.left - nd_scroll_x
-        inner_y = nd_rect.y + pins.top - nd_scroll_y
+        pins = nd.style.padding.resolvePhysical nd.direction
+        inner_x = nd.rect.x + pins.left - nd.scroll_x
+        inner_y = nd.rect.y + pins.top - nd.scroll_y
+        nd_clip_rect = nd.clip_rect
         p_line_s = (arena.inline_paras.slice ())[USize nd_para].line_start
         p_line_c = (arena.inline_paras.slice ())[USize nd_para].line_count
         li = local USize p_line_s
@@ -1097,8 +1208,7 @@ private emitSubtree = fun
         while li < l_end.
             lb_box = @(arena.line_boxes.slice ())[li]
             line_x = inner_x + lb_box.x_offset
-            line_y = inner_y + lb_box.y_offset
-            baseline_y = line_y + lb_box.baseline_offset
+            baseline_y = inner_y + lb_box.y_offset + lb_box.baseline_offset
 
             vi = local USize lb_box.run_start
             v_end = vi + USize lb_box.run_count
@@ -1107,62 +1217,7 @@ private emitSubtree = fun
                 if vr.is_inline_block and vr.node_idx != arena_mod/no_idx.
                     emitSubtree R arena store vr.node_idx layer floating_root_id pointer_mode record_focus frame_num scale_factor
                 else
-                    run_rect = t/Rect{
-                        .x = line_x + vr.x
-                        .y = baseline_y - vr.ascent
-                        .w = vr.width
-                        .h = vr.ascent + vr.descent
-                    }
-                    when vr.id != t/ElementId.none.
-                        ;; Update span runtime rect and register every visual fragment for multi-line/BiDi hit-testing!
-                        store.touchElement vr.id run_rect nd_clip_rect 0.0 0.0 run_rect.w run_rect.h frame_num
-                        when record_focus and vr.focusable.
-                            already = local false
-                            fr_sl = arena.focus_ring.slice ()
-                            fi = local USize 0
-                            while fi < fr_sl.len.
-                                when fr_sl[fi] == vr.id.
-                                    already <- true
-                                    break
-                                fi <- fi + 1
-                            unless already. arena.focus_ring.append vr.id
-                        when vr.interactive.
-                            arena.hit_entries.append inp/HitEntry{
-                                .id = vr.id
-                                .rect = run_rect
-                                .clip_rect = nd_clip_rect
-                                .layer = layer
-                                .floating_root_id = floating_root_id
-                                .pointer_mode = pointer_mode
-                                .interactive = true
-                            }
-                    when vr.bg is val bg_col, bg_col[3] > 0.0001.
-                        arena.commands.append (.rect cmds/RectCmd{
-                            .bounds = run_rect.snapToPixel scale_factor
-                            .fill = bg_col
-                        })
-                    when vr.glyph_count > 0.
-                        arena.commands.append (.glyph_run cmds/GlyphRunCmd{
-                            .origin = [line_x + vr.x, baseline_y]
-                            .clip_bounds = run_rect.snapToPixel scale_factor
-                            .color = vr.text_style.color
-                            .font_id = vr.text_style.font_id
-                            .font_size = vr.text_style.font_size
-                            .glyph_offset = vr.glyph_start
-                            .glyph_count = vr.glyph_count
-                            .underline = vr.text_style.underline
-                            .strikethrough = vr.text_style.strikethrough
-                        })
-                    when vr.text_style.underline and vr.width > 0.0.
-                        arena.commands.append (.rect cmds/RectCmd{
-                            .bounds = t/Rect{ .x = line_x + vr.x, .y = baseline_y + 1.5, .w = vr.width, .h = 1.0 }
-                            .fill = vr.text_style.color
-                        })
-                    when vr.text_style.strikethrough and vr.width > 0.0.
-                        arena.commands.append (.rect cmds/RectCmd{
-                            .bounds = t/Rect{ .x = line_x + vr.x, .y = baseline_y - vr.ascent * 0.35, .w = vr.width, .h = 1.0 }
-                            .fill = vr.text_style.color
-                        })
+                    emitVisualRun R arena store vi line_x baseline_y nd_clip_rect layer floating_root_id pointer_mode record_focus frame_num scale_factor
                 vi <- vi + 1
             li <- li + 1
     else
@@ -1270,11 +1325,12 @@ public solveFrame = fun
         ;; Pass 2 (floating): Resolve X top-down against target rect or viewport.
         froot = @(arena.nodes.slice ())[USize fr.node_idx]
         ref_w = if target_rect.w > 0.0. target_rect.w else viewport.w
+        f_floor_w = if froot.clip.clip_x or froot.clip.scroll_x. F32 0.0 else froot.min_w
         froot.resolved_w <- match froot.sizing.width.
             .fixed px => px
             .percent pc => clampBounds (ref_w * pc.fraction) pc.bounds
-            .grow g => clampBounds ref_w g.bounds
-            .fit b => clampBounds (/math/min froot.fit_w viewport.w) b
+            .grow g => clampBounds (/math/max ref_w f_floor_w) g.bounds
+            .fit b => clampBounds (/math/max f_floor_w (/math/min froot.fit_w viewport.w)) b
         i <- 0
         while i < arena.pre_order.len ().
             resolveChildrenX arena ((arena.pre_order.slice ())[i])

@@ -182,9 +182,10 @@ public checkbox = fun
     inter = local core/boxInteract core/BoxDesc{
         .id = desc.id
         .id_raw = desc.id_raw
+        .class = core/class_root
         .layout = .row
         .align_items = .center
-        .style = core/StylePatch{ .gap = 8.0 }
+        .style = core/StylePatch{ .gap = 8.0, .corner_radii = core/radiiAll 4.0 }
         .interactive = true
         .focusable = true
         .selected = is_checked
@@ -225,9 +226,10 @@ public toggle = fun
     inter = local core/boxInteract core/BoxDesc{
         .id = desc.id
         .id_raw = desc.id_raw
+        .class = core/class_root
         .layout = .row
         .align_items = .center
-        .style = core/StylePatch{ .gap = 8.0 }
+        .style = core/StylePatch{ .gap = 8.0, .corner_radii = core/radiiAll 4.0 }
         .interactive = true
         .focusable = true
         .selected = is_on
@@ -275,9 +277,10 @@ public radio = fun
     inter = local core/boxInteract core/BoxDesc{
         .id = desc.id
         .id_raw = desc.id_raw
+        .class = core/class_root
         .layout = .row
         .align_items = .center
-        .style = core/StylePatch{ .gap = 8.0 }
+        .style = core/StylePatch{ .gap = 8.0, .corner_radii = core/radiiAll 4.0 }
         .interactive = true
         .focusable = true
         .selected = is_sel

@@ -124,16 +124,20 @@ public textInput = fun
     buf: ptr $Rb (/mem/ArrayList $Ra U8)
     desc: TextInputDesc
 -> TextInputResult with [core/Ui, /mem/ReadWrite Rb, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
+    inherited_dir = core/Ui.currentDirection ()
+    box_dir: core/ResolvedDirection = if inherited_dir == .rtl. .rtl else .ltr
+
     ;; Open the outer box first to obtain its resolved `ElementId` and previous-frame `Interaction`.
+    ;; Use `.row_ltr` so horizontal alignment and scrolling stay in lockstep with caret/selection math.
     id = core/Ui.openBox core/BoxDesc{
         .id = desc.id
         .id_raw = desc.id_raw
         .class = desc.class
         .style = desc.style
         .sizing = desc.sizing
-        .layout = .row
+        .layout = .row_ltr
         .align_items = .center
-        .clip = core/ClipDesc{ .clip_x = true, .clip_y = true }
+        .clip = core/ClipDesc{ .clip_x = true, .clip_y = true, .scroll_x = true }
         .interactive = true
         .focusable = true
         .disabled = desc.disabled
@@ -144,9 +148,9 @@ public textInput = fun
     inter = core/Ui.queryInteraction id
     fi = local core/Ui.frameInput ()
 
-    ;; Acquire keyboard focus immediately on pointer press inside the input.
+    ;; Acquire keyboard focus on pointer press inside the input if not already focused by `beginFrame`.
     focused = local inter.focused
-    when not desc.disabled and inter.pressed and fi.isMousePressed core/mouse_left.
+    when not desc.disabled and inter.pressed and not focused and fi.isMousePressed core/mouse_left.
         core/Ui.requestFocus id
         focused <- true
 
@@ -172,10 +176,16 @@ public textInput = fun
 
     line = local (core/SingleLineLayout Ra).empty
     defer line.deinit ()
-    core/Ui.layoutSingleLine (buf.slice ()) ts dir_pref @line
+    core/layoutSingleLineUi (buf.slice ()) ts dir_pref @line
 
-    pins = rstyle.padding.resolvePhysical line.base_dir
+    pins = rstyle.padding.resolvePhysical box_dir
     inner_w = /math/max (F32 1.0) (inter.rect.w - pins.left - pins.right)
+    init_align_right = if desc.direction is val d. d == .rtl else (inherited_dir == .rtl or line.base_dir == .rtl)
+    init_align_x = if
+        init_align_right
+        inner_w > line.total_w
+    .
+        inner_w - line.total_w else F32 0.0
 
     changed = local false
     submitted = local false
@@ -183,7 +193,7 @@ public textInput = fun
     unless desc.disabled.
         ;; Click-to-caret and drag-to-select hit-testing.
         when (inter.pressed or inter.dragging) and inter.rect.w > 0.0.
-            local_x = (fi.pointer_x - (inter.rect.x + pins.left)) + st.scroll_x
+            local_x = (fi.pointer_x - (inter.rect.x + pins.left + init_align_x)) + st.scroll_x
             hit_b = core/hitTestSingleLineX @line (buf.slice ()) local_x
             st.caret_byte <- /instr/castWrap U32 hit_b
             when fi.isMousePressed core/mouse_left and not fi.modifiers.shift ().
@@ -213,7 +223,7 @@ public textInput = fun
                             st.caret_byte <- /instr/castWrap U32 sel_lo
                             st.anchor_byte <- st.caret_byte
                             changed <- true
-                            core/Ui.layoutSingleLine (buf.slice ()) ts dir_pref @line
+                            core/layoutSingleLineUi (buf.slice ()) ts dir_pref @line
                     else if ev.mods.ctrl () and ev.key == core/key_v.
                         if fi.paste_len > 0.
                             when has_sel.
@@ -225,7 +235,7 @@ public textInput = fun
                             st.anchor_byte <- st.caret_byte
                             when ins > 0.
                                 changed <- true
-                                core/Ui.layoutSingleLine (buf.slice ()) ts dir_pref @line
+                                core/layoutSingleLineUi (buf.slice ()) ts dir_pref @line
                         else
                             core/Ui.requestPaste ()
                     else if ev.key == core/key_left or ev.key == core/key_right.
@@ -255,14 +265,14 @@ public textInput = fun
                             st.caret_byte <- /instr/castWrap U32 sel_lo
                             st.anchor_byte <- st.caret_byte
                             changed <- true
-                            core/Ui.layoutSingleLine (buf.slice ()) ts dir_pref @line
+                            core/layoutSingleLineUi (buf.slice ()) ts dir_pref @line
                         else if st.caret_byte > 0.
                             pb = prevGraphemeByte (buf.slice ()) (USize st.caret_byte)
                             deleteRange buf pb (USize st.caret_byte)
                             st.caret_byte <- /instr/castWrap U32 pb
                             st.anchor_byte <- st.caret_byte
                             changed <- true
-                            core/Ui.layoutSingleLine (buf.slice ()) ts dir_pref @line
+                            core/layoutSingleLineUi (buf.slice ()) ts dir_pref @line
                         else
                             ()
                     else if ev.key == core/key_delete.
@@ -271,12 +281,12 @@ public textInput = fun
                             st.caret_byte <- /instr/castWrap U32 sel_lo
                             st.anchor_byte <- st.caret_byte
                             changed <- true
-                            core/Ui.layoutSingleLine (buf.slice ()) ts dir_pref @line
+                            core/layoutSingleLineUi (buf.slice ()) ts dir_pref @line
                         else if USize st.caret_byte < buf.len ().
                             nb = nextGraphemeByte (buf.slice ()) (USize st.caret_byte)
                             deleteRange buf (USize st.caret_byte) nb
                             changed <- true
-                            core/Ui.layoutSingleLine (buf.slice ()) ts dir_pref @line
+                            core/layoutSingleLineUi (buf.slice ()) ts dir_pref @line
                         else
                             ()
                     else if ev.key == core/key_enter.
@@ -309,7 +319,7 @@ public textInput = fun
                     st.anchor_byte <- st.caret_byte
                     when ins > 0.
                         changed <- true
-                        core/Ui.layoutSingleLine (buf.slice ()) ts dir_pref @line
+                        core/layoutSingleLineUi (buf.slice ()) ts dir_pref @line
 
             ;; Insert typed UTF-32 characters at caret (replacing active selection if present).
             ci = local USize 0
@@ -332,17 +342,24 @@ public textInput = fun
                 ci <- ci + 1
 
             when changed.
-                core/Ui.layoutSingleLine (buf.slice ()) ts dir_pref @line
+                core/layoutSingleLineUi (buf.slice ()) ts dir_pref @line
 
-    ;; Compute caret X and keep caret inside the visible horizontal scroll window.
+    ;; Compute caret X, alignment origin, and horizontal scroll window.
+    align_right = if desc.direction is val d. d == .rtl else (inherited_dir == .rtl or line.base_dir == .rtl)
+    align_x = if align_right and inner_w > line.total_w. inner_w - line.total_w else F32 0.0
     caret_pos = core/caretXForByte @line (buf.slice ()) (USize st.caret_byte)
     when inter.rect.w > 0.0.
-        if caret_pos.x < st.scroll_x.
-            st.scroll_x <- caret_pos.x
-        else if caret_pos.x > st.scroll_x + inner_w - 2.0.
-            st.scroll_x <- /math/max (F32 0.0) (caret_pos.x - inner_w + 2.0)
+        if line.total_w <= inner_w.
+            st.scroll_x <- 0.0
         else
-            ()
+            if caret_pos.x < st.scroll_x.
+                st.scroll_x <- caret_pos.x
+            else if caret_pos.x > st.scroll_x + inner_w - 2.0.
+                st.scroll_x <- /math/max (F32 0.0) (caret_pos.x - inner_w + 2.0)
+            else
+                ()
+            st.scroll_x <- /math/clamp st.scroll_x (F32 0.0) (/math/max (F32 0.0) (line.total_w - inner_w + 2.0))
+        core/Ui.setScrollOffset id st.scroll_x 0.0
 
     sel_lo = USize (/math/min st.caret_byte st.anchor_byte)
     sel_hi = USize (/math/max st.caret_byte st.anchor_byte)
@@ -362,9 +379,9 @@ public textInput = fun
             .style = core/StylePatch{ .bg = core/hexAlpha 0x3B82F6 0.35 }
             .floating = core/FloatingDesc{
                 .attach_to = .parent
-                .target_anchor = .top_left
-                .element_anchor = .top_left
-                .offset = [pins.left + sr.x - st.scroll_x, pins.top]
+                .target_anchor = .center_left
+                .element_anchor = .center_left
+                .offset = [pins.left + align_x + sr.x - st.scroll_x, 0.0]
                 .pointer_mode = .passthrough
                 .collision = .none
                 .clip_to = .attached_parent
@@ -373,26 +390,38 @@ public textInput = fun
         }. fun (). ()
         si <- si + 1
 
-    ;; Emit text content or muted placeholder.
-    if buf.len () > 0.
-        core/withDirection dir_pref. fun ().
-            _ = core/text (buf.slice ()) core/SpanDesc{ .wrap = false }
+    ;; Emit text content or muted placeholder aligned identically to caret and hit-testing.
+    content_sizing = if inter.rect.w > 0.0.
+        core/sizing (core/fitMin inner_w) (core/fit ())
     else
-        _ = core/text desc.placeholder core/SpanDesc{
-            .class = core/class_caption
-            .wrap = false
-        }
+        core/growW ()
+    core/box core/BoxDesc{
+        .sizing = content_sizing
+        .layout = .row_ltr
+        .justify = if align_right. .end else .start
+        .align_items = .center
+    }. fun ().
+        if buf.len () > 0.
+            core/withDirection dir_pref. fun ().
+                _ = core/text (buf.slice ()) core/SpanDesc{ .wrap = false }
+        else
+            _ = core/text desc.placeholder core/SpanDesc{
+                .class = core/class_caption
+                .wrap = false
+            }
 
     ;; Emit caret bar overlay while focused.
     when focused and not desc.disabled.
+        raw_caret_x = align_x + caret_pos.x - st.scroll_x
+        vis_caret_x = /math/clamp raw_caret_x (F32 0.0) (/math/max (F32 0.0) (inner_w - 1.5))
         core/box core/BoxDesc{
             .sizing = core/fixed2 1.5 line.line_height
             .style = core/StylePatch{ .bg = ts.color }
             .floating = core/FloatingDesc{
                 .attach_to = .parent
-                .target_anchor = .top_left
-                .element_anchor = .top_left
-                .offset = [pins.left + caret_pos.x - st.scroll_x, pins.top]
+                .target_anchor = .center_left
+                .element_anchor = .center_left
+                .offset = [pins.left + vis_caret_x, 0.0]
                 .pointer_mode = .passthrough
                 .collision = .none
                 .clip_to = .attached_parent

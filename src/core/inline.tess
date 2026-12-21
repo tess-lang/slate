@@ -458,7 +458,7 @@ public measureInlineParagraph = fun
                         }
                         sub_s = p_s + USize pos
                         sub_e = p_s + USize run_end
-                        t/TextShaper.shapeRun req ((arena.para_bytes.slice ())[sub_s ..< sub_e]) pos @arena.unwrapped_glyphs
+                        text_types/shapeRunInto req ((arena.para_bytes.slice ())[sub_s ..< sub_e]) pos @arena.unwrapped_glyphs
                         g_cnt = /instr/castWrap U32 (arena.unwrapped_glyphs.len ()) - g_start
                         rw = local F32 0.0
                         gi = local USize g_start
@@ -495,33 +495,34 @@ public measureInlineParagraph = fun
         ri2 <- ri2 + 1
     fit_w <- /math/max fit_w cur_line_w
 
-    min_w = local F32 0.0
-    brks_sl = (arena.para_breaks.slice ())[USize break_start ..< USize break_start + USize break_count]
-    glyphs_sl = arena.unwrapped_glyphs.slice ()
-    pbytes_sl = (arena.para_bytes.slice ())[p_s ..< p_e]
-    seg_s = local U32 0
-    bi = local USize 0
-    while bi < brks_sl.len.
-        seg_e = /instr/castWrap U32 brks_sl[bi].byte_offset
-        ;; Exclude trailing ASCII spaces from unbreakable segment min-width.
-        vis_e = local seg_e
-        while vis_e > seg_s and isTrailingSpaceAt pbytes_sl (USize (vis_e - 1)).
-            vis_e <- vis_e - 1
-        sw = local F32 0.0
-        k = local USize 0
-        while k < runs_sl.len.
-            r = runs_sl[k]
-            when r.byte_end > seg_s and r.byte_start < vis_e.
-                if r.is_inline_block.
-                    sw <- sw + (arena.nodes.slice ())[USize r.node_idx].min_w
-                else unless r.is_line_break.
-                    o_s = /math/max seg_s r.byte_start
-                    o_e = /math/min vis_e r.byte_end
-                    sw <- sw + runSliceWidth glyphs_sl r o_s o_e
-            k <- k + 1
-        min_w <- /math/max min_w sw
-        seg_s <- seg_e
-        bi <- bi + 1
+    min_w = local (if para_copy.wrap. F32 0.0 else fit_w)
+    when para_copy.wrap.
+        brks_sl = (arena.para_breaks.slice ())[USize break_start ..< USize break_start + USize break_count]
+        glyphs_sl = arena.unwrapped_glyphs.slice ()
+        pbytes_sl = (arena.para_bytes.slice ())[p_s ..< p_e]
+        seg_s = local U32 0
+        bi = local USize 0
+        while bi < brks_sl.len.
+            seg_e = /instr/castWrap U32 brks_sl[bi].byte_offset
+            ;; Exclude trailing ASCII spaces from unbreakable segment min-width.
+            vis_e = local seg_e
+            while vis_e > seg_s and isTrailingSpaceAt pbytes_sl (USize (vis_e - 1)).
+                vis_e <- vis_e - 1
+            sw = local F32 0.0
+            k = local USize 0
+            while k < runs_sl.len.
+                r = runs_sl[k]
+                when r.byte_end > seg_s and r.byte_start < vis_e.
+                    if r.is_inline_block.
+                        sw <- sw + (arena.nodes.slice ())[USize r.node_idx].min_w
+                    else unless r.is_line_break.
+                        o_s = /math/max seg_s r.byte_start
+                        o_e = /math/min vis_e r.byte_end
+                        sw <- sw + runSliceWidth glyphs_sl r o_s o_e
+                k <- k + 1
+            min_w <- /math/max min_w sw
+            seg_s <- seg_e
+            bi <- bi + 1
 
     pp = @(arena.inline_paras.slice ())[USize para_idx]
     pp.para_level <- para_lvl
@@ -683,7 +684,7 @@ private emitWrappedLine = fun
                         .start_of_line = sub_s == line_b_start
                         .end_of_line = sub_e == vis_end
                     }
-                    t/TextShaper.shapeRun req ((arena.para_bytes.slice ())[p_s + USize sub_s ..< p_s + USize sub_e]) sub_s @arena.shaped_glyphs
+                    text_types/shapeRunInto req ((arena.para_bytes.slice ())[p_s + USize sub_s ..< p_s + USize sub_e]) sub_s @arena.shaped_glyphs
                 else
                     ;; Copy matching glyphs directly from unwrapped Pass 1 shaping buffer.
                     ug_sl = arena.unwrapped_glyphs.slice ()
@@ -1027,7 +1028,7 @@ public layoutSingleLine = fun
             .start_of_line = pos == 0
             .end_of_line = run_end == text.len
         }
-        t/TextShaper.shapeRun req text[pos ..< run_end] (/instr/castWrap U32 pos) @out.glyphs
+        text_types/shapeRunInto req text[pos ..< run_end] (/instr/castWrap U32 pos) @out.glyphs
         g_cnt = /instr/castWrap U32 (out.glyphs.len ()) - g_start
 
         w = local F32 0.0

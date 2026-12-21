@@ -288,3 +288,228 @@ test tooltip_popover_dropdown_and_modal_lifecycle = fun () -> () with [
         h.pressKey core/key_escape core/Modifiers.none build
         /testing/expect. not modal_open
         test_drv/expectValidCommands (h.ctx.commands ()) (h.ctx.shapedGlyphs ())
+
+test rtl_text_input_caret_and_hittest_align_with_rendered_glyphs = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 400.0 120.0
+        defer h.deinit ()
+
+        ti_id = core/ElementId.global "rtl_ti"
+        buf = local (/mem/ArrayList 'Shared U8).empty
+        defer buf.deinit ()
+        buf.appendSlice "Hello"
+        last_res = local w/TextInputResult{}
+
+        build = fun ().
+            core/withDirection .rtl. fun ().
+                core/col core/BoxDesc{ .sizing = core/fixed2 320.0 80.0 }. fun ().
+                    last_res <- w/textInput @buf w/TextInputDesc{
+                        .id_raw = ti_id
+                        .sizing = core/growW ()
+                    }
+
+        h.step build
+        rti = h.rectOf ti_id orelse /ctrl/fail 'Missing "rtl_ti"
+
+        ;; Click near the right edge of the RTL input to focus and place caret at end of "Hello".
+        h.clickAt (rti.right () - 6.0) (rti.centerY ()) build
+        /testing/expect. last_res.focused
+        /testing/expectEqual (USize 5) last_res.caret_byte
+
+        ;; Verify the emitted caret rect aligns closely with the right end of the emitted glyph run.
+        cmds = h.ctx.commands ()
+        glyph_right = local F32 -1.0
+        caret_x = local F32 -1.0
+        ci = local USize 0
+        while ci < cmds.len.
+            match cmds[ci].
+                .glyph_run gr => do
+                    gs = h.ctx.shapedGlyphs ()
+                    gw = local F32 0.0
+                    gi = local USize gr.glyph_offset
+                    ge = gi + USize gr.glyph_count
+                    while gi < ge.
+                        gw <- gw + gs[gi].x_advance
+                        gi <- gi + 1
+                    glyph_right <- gr.origin[0] + gw
+                .rect rc => do
+                    when rc.bounds.w >= 1.0 and rc.bounds.w <= 2.5 and rc.bounds.h > 8.0.
+                        caret_x <- rc.bounds.x
+                _ => ()
+            ci <- ci + 1
+        /testing/expect. glyph_right > rti.centerX ()
+        /testing/expect. caret_x > 0.0
+        /testing/expect. /math/abs (caret_x - glyph_right) <= 2.5
+
+test with_text_style_font_id_propagates_through_builtin_classes = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 320.0 160.0
+        defer h.deinit ()
+
+        custom_font = core/FontId 7
+        h.step. fun ().
+            core/withTextStyle core/TextStylePatch{ .font_id = custom_font, .font_size = 16.0 }. fun ().
+                core/col core/BoxDesc{ .class = core/class_card, .sizing = core/grow2 () }. fun ().
+                    _ = w/label "Heading" w/LabelDesc{ .class = core/class_heading }
+                    _ = w/button "Action" w/ButtonDesc{ .class = core/class_button_primary }
+
+        cmds = h.ctx.commands ()
+        seen_runs = local U32 0
+        ci = local USize 0
+        while ci < cmds.len.
+            when cmds[ci] is .glyph_run gr.
+                /testing/expectEqual custom_font gr.font_id
+                seen_runs <- seen_runs + 1
+            ci <- ci + 1
+        /testing/expect. seen_runs >= 2
+
+test tight_bounds_preserve_widget_content_width_and_dropdown_expands_for_wide_options = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
+        defer h.deinit ()
+
+        btn_id = core/ElementId.global "tight_btn"
+        dd_id = core/ElementId.global "narrow_dd"
+        opts = local (array 2 (ptr 'Constant slice U8)) [
+            "Hi"
+            "Extremely Wide Dropdown Menu Option Label"
+        ]
+        sel = local USize 0
+
+        build = fun ().
+            ;; Tight 60px column containing a multi-word non-wrapping button: button must still fit its label!
+            core/col core/BoxDesc{ .sizing = core/fixed2 60.0 120.0 }. fun ().
+                _ = w/button "Primary Action" w/ButtonDesc{ .id_raw = btn_id }
+            ;; Dropdown with narrow selected trigger ("Hi") and much wider second option.
+            _ = w/dropdown opts[0 ..< 2] @sel w/DropdownDesc{
+                .id_raw = dd_id
+                .sizing = core/sizing (core/fitMin 60.0) (core/fit ())
+            }
+
+        h.step build
+        rb = h.rectOf btn_id orelse /ctrl/fail 'Missing "tight_btn"
+        ;; "Primary Action" is 14 chars * ~7px + 24px horizontal padding (~122px) > 60px tight parent.
+        /testing/expect. rb.w > 110.0
+
+        ;; Open dropdown and verify floating menu expands wider than the narrow trigger to fit the wide option.
+        rd = h.rectOf dd_id orelse /ctrl/fail 'Missing "narrow_dd"
+        h.clickAt (rd.centerX ()) (rd.centerY ()) build
+        menu_id = core/ElementId.mixKey dd_id 0x4D45_4E55_504F_5000
+        rm = h.rectOf menu_id orelse /ctrl/fail 'Missing "dropdown_menu"
+        /testing/expect. rm.w > rd.w + 100.0
+
+test tab_focus_ring_visible_on_checkbox_toggle_and_radio = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 400.0 200.0
+        defer h.deinit ()
+
+        chk = local false
+        tog = local false
+        rad = local U32 0
+
+        build = fun ().
+            core/col core/BoxDesc{ .sizing = core/grow2 (), .style = core/StylePatch{ .gap = 8.0 } }. fun ().
+                _ = w/checkbox "Check" @chk w/CheckDesc{ .id = "f_chk" }
+                _ = w/toggle "Toggle" @tog w/CheckDesc{ .id = "f_tog" }
+                _ = w/radio "Radio" @rad 0 w/CheckDesc{ .id = "f_rad" }
+
+        h.step build
+        step_i = local U32 0
+        while step_i < 3.
+            h.pressKey core/key_tab core/Modifiers.none build
+            cmds = h.ctx.commands ()
+            has_ring = local false
+            ci = local USize 0
+            while ci < cmds.len.
+                when cmds[ci] is .rect rc.
+                    when
+                        rc.fill[3] < 0.001
+                        rc.border_widths[0] >= 1.9
+                        rc.border_color[3] > 0.5
+                    .
+                        has_ring <- true
+                ci <- ci + 1
+            /testing/expect. has_ring
+            step_i <- step_i + 1
+
+test click_focuses_widgets_clears_on_background_and_overlays_steal_focus = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
+        defer h.deinit ()
+
+        sl_id = core/ElementId.global "cf_slider"
+        pop_btn = core/ElementId.global "cf_pop_btn"
+        pop_id = core/ElementId.global "cf_pop"
+        dd_id = core/ElementId.global "cf_dd"
+        val_f = local F32 50.0
+        pop_open = local false
+        dd_sel = local USize 0
+        dd_sl = test_dd_items[0 ..< 3]
+
+        build = fun ().
+            core/col core/BoxDesc{
+                .sizing = core/grow2 ()
+                .style = core/StylePatch{ .padding = core/pad 12.0, .gap = 10.0 }
+            }. fun ().
+                _ = w/slider @val_f w/SliderDesc{
+                    .id_raw = sl_id
+                    .min_val = 0.0
+                    .max_val = 100.0
+                    .step = 10.0
+                    .sizing = core/sizing (core/fixed 200.0) (core/fixed 24.0)
+                }
+                pb = w/button "Open Popover" w/ButtonDesc{ .id_raw = pop_btn }
+                when pb.clicked. pop_open <- true
+                _ = w/popover pb.id @pop_open w/PopoverDesc{ .id_raw = pop_id }. fun ().
+                    _ = w/label "Popover Body" w/LabelDesc{}
+                _ = w/dropdown dd_sl @dd_sel w/DropdownDesc{ .id_raw = dd_id }
+
+        h.step build
+
+        ;; Clicking the slider immediately gives it keyboard focus so Right arrow steps it without pressing Tab.
+        rsl = h.rectOf sl_id orelse /ctrl/fail 'Missing "cf_slider"
+        h.clickAt (rsl.centerX ()) (rsl.centerY ()) build
+        /testing/expectEqual sl_id (h.ctx.frameOutput ()).focused_id
+        h.pressKey core/key_right core/Modifiers.none build
+        test_drv/expectApprox val_f 60.0 0.05
+
+        ;; Clicking non-interactive background clears keyboard focus.
+        h.clickAt 380.0 280.0 build
+        /testing/expectEqual core/ElementId.none (h.ctx.frameOutput ()).focused_id
+
+        ;; Opening a popover steals focus onto the popover; Escape dismisses it and returns focus to its anchor.
+        rpb = h.rectOf pop_btn orelse /ctrl/fail 'Missing "cf_pop_btn"
+        h.clickAt (rpb.centerX ()) (rpb.centerY ()) build
+        /testing/expect. pop_open
+        /testing/expectEqual pop_id (h.ctx.frameOutput ()).focused_id
+        h.pressKey core/key_escape core/Modifiers.none build
+        /testing/expect. not pop_open
+        /testing/expectEqual pop_btn (h.ctx.frameOutput ()).focused_id
+
+        ;; Clicking dropdown steals focus onto the highlighted option; Down+Enter selects it and restores trigger focus.
+        rdd = h.rectOf dd_id orelse /ctrl/fail 'Missing "cf_dd"
+        menu_id = core/ElementId.mixKey dd_id 0x4D45_4E55_504F_5000
+        opt0_id = core/ElementId.mixKey menu_id 0
+        opt1_id = core/ElementId.mixKey menu_id 1
+        h.clickAt (rdd.centerX ()) (rdd.centerY ()) build
+        /testing/expectEqual opt0_id (h.ctx.frameOutput ()).focused_id
+        h.pressKey core/key_down core/Modifiers.none build
+        /testing/expectEqual opt1_id (h.ctx.frameOutput ()).focused_id
+        h.pressKey core/key_enter core/Modifiers.none build
+        /testing/expectEqual (USize 1) dd_sel
+        /testing/expectEqual dd_id (h.ctx.frameOutput ()).focused_id

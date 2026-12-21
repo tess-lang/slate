@@ -612,10 +612,39 @@ public ShapeRunRequest = struct {
 public TextShaper = effect.
     ;;; Query scaled typographic vertical metrics for `(font_id, font_size)`.
     fontMetrics : fun font_id: FontId, font_size: F32 -> FontMetrics
-    ;;; Shape `text` (whose byte offsets begin at `cluster_base`) and append glyphs to `out`.
+    ;;; Shape `text` (whose byte offsets begin at `cluster_base`) into caller-owned `out` slice,
+    ;;; returning the total glyph count produced (caller grows `out` and retries if return > `out.len`).
     shapeRun : fun
         req: ShapeRunRequest
         text: ptr $Rt slice U8
         cluster_base: U32
-        out: ptr $Ro (/mem/ArrayList $Ra ShapedGlyph)
-    -> () with [/mem/Read Rt, /mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err]
+        out: ptr $Ro slice ShapedGlyph
+    -> U32 with [/mem/Read Rt, /mem/ReadWrite Ro, /ctrl/Err]
+
+;;; Shape `text` via `TextShaper` and append all resulting glyphs into `out`, growing with caller's `Alloc Ra`.
+public shapeRunInto = fun
+    req: ShapeRunRequest
+    text: ptr $Rt slice U8
+    cluster_base: U32
+    out: ptr $Ro (/mem/ArrayList $Ra ShapedGlyph)
+-> () with [
+    TextShaper
+    /mem/Read Rt
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    when text.len == 0. return
+    base_len = out.len ()
+    est = text.len + 16
+    out.resizeFill (base_len + est) ShapedGlyph{}
+    spare = (out.slice ())[base_len ..< base_len + est]
+    needed = TextShaper.shapeRun req text cluster_base spare
+    if USize needed <= est.
+        out.truncate (base_len + USize needed)
+    else
+        out.resizeFill (base_len + USize needed) ShapedGlyph{}
+        spare2 = (out.slice ())[base_len ..< base_len + USize needed]
+        n2 = TextShaper.shapeRun req text cluster_base spare2
+        out.truncate (base_len + /math/min (USize n2) (USize needed))

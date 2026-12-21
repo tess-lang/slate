@@ -5,6 +5,8 @@ types = ~/text/types
 script_mod = ~/text/script
 ttf = ~/font/ttf
 baked = ~/font/baked
+raster = ~/font/raster
+atlas_mod = ~/font/atlas
 ot = ~/text/ot_tables
 buf = ~/text/buffer
 gsub = ~/text/gsub
@@ -253,6 +255,16 @@ public shapeFaceScaled = fun
         }
         i <- i + 1
 
+;;; Atlas placement, UV coordinates, and logical-pixel scaling for one resolved glyph quad.
+public ResolvedAtlasGlyph = struct {
+    ;;; Packed entry inside `GlyphAtlas` (`rect.w == 0` for whitespace/empty glyphs).
+    .entry: atlas_mod/AtlasEntry = atlas_mod/AtlasEntry{}
+    ;;; Normalized `[u0, v0, u1, v1]` UV coordinates inside `GlyphAtlas`.
+    .uv: /math/Vec4 = [0.0, 0.0, 0.0, 0.0]
+    ;;; Logical pixels per atlas texel (`1.0 / scale_factor` for TTF, `font_size / base_size` for baked).
+    .px_scale: F32 = 1.0
+}
+
 ;;; Registered font entry storing either a borrowed TrueType/OpenType face or baked bitmap/SDF font.
 public RegisteredFont = fun Rsrc: Region -> Type. union [/attr/tagged] {
     ;;; TrueType / OpenType font face.
@@ -301,6 +313,122 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
                     lb = local b
                     lb.metricsAt font_size
 
+    ;;; Return `true` when `font_id` refers to a baked SDF font atlas.
+    isSdfFont = fun self: ptr $Rs Self, font_id: types/FontId -> Bool with [
+        /mem/Read Rs
+        /mem/Read R
+    ].
+        idx = USize (font_id.raw ())
+        sl = self.fonts.slice ()
+        when idx >= sl.len. return false
+        match sl[idx].
+            .ttf _ => false
+            .baked b => b.is_sdf
+
+    ;;; Look up or lazily rasterize/insert `(font_id, glyph_id)` into `atlas` with quarter-pixel
+    ;;; horizontal `subpixel_bin` (`0..=3`), returning UVs and logical-pixel scale.
+    ensureGlyphInAtlasSubpixel = fun
+        self: ptr $Rs Self
+        atlas: ptr $Ra (atlas_mod/GlyphAtlas R)
+        font_id: types/FontId
+        glyph_id: U32
+        font_size: F32
+        scale_factor: F32
+        subpixel_bin: U8
+    -> opt ResolvedAtlasGlyph with [
+        /mem/Read Rs
+        /mem/ReadWrite Ra
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /mem/Read Rsrc
+        /ctrl/Err
+    ].
+        idx = USize (font_id.raw ())
+        sl = self.fonts.slice ()
+        when idx >= sl.len. return null
+        sf = if scale_factor > 0.0. scale_factor else 1.0
+        sub_b = subpixel_bin band 3
+        match sl[idx].
+            .ttf f => do
+                px_q4_f = /math/clamp (/math/round (font_size * sf * 4.0)) 4.0 4096.0
+                px_q4 = /instr/floatToIntSat U16 px_q4_f
+                key = atlas_mod/GlyphKey{
+                    .font_id = font_id.raw ()
+                    .glyph_id = glyph_id
+                    .px_size_q4 = px_q4
+                    .subpixel_bin = sub_b
+                }
+                entry = match atlas.get key.
+                    val e => e
+                    null => do
+                        lf = local f
+                        sub_x = /refl/convert F32 sub_b * 0.25
+                        rg = local raster/rasterizeGlyph R @lf glyph_id (/refl/convert F32 px_q4 * 0.25) sub_x
+                        defer rg.deinit ()
+                        atlas.insertGlyph key @rg orelse return null
+                ResolvedAtlasGlyph{
+                    .entry = entry
+                    .uv = atlas.uvRect entry
+                    .px_scale = 1.0 / sf
+                }
+            .baked b => do
+                px_scale = if b.base_size > 0.0. font_size / b.base_size else 1.0
+                key = atlas_mod/GlyphKey{
+                    .font_id = font_id.raw ()
+                    .glyph_id = glyph_id
+                    .px_size_q4 = 0
+                    .subpixel_bin = 0
+                }
+                entry = match atlas.get key.
+                    val e => e
+                    null => do
+                        lb = local b
+                        bg = lb.lookupByGlyphId glyph_id orelse return null
+                        gw = U32 bg.w
+                        gh = U32 bg.h
+                        if gw == 0 or gh == 0.
+                            empty_px = /mem/emptySlice 'Constant U8
+                            atlas.insertBitmap key 0 0 (I32 bg.bearing_x) (I32 bg.bearing_y) b.is_sdf empty_px orelse return null
+                        else do
+                            ;; Extract glyph sub-rectangle from the baked atlas into a temporary contiguous buffer.
+                            sub = local (/mem/ArrayList R U8).empty
+                            defer sub.deinit ()
+                            sub.ensureCapacity (USize gw * USize gh)
+                            src_aw = USize b.atlas_width
+                            row = local USize 0
+                            while row < USize gh.
+                                src_row = (USize bg.y + row) * src_aw + USize bg.x
+                                col = local USize 0
+                                while col < USize gw.
+                                    px = if src_row + col < b.pixels.len. b.pixels[src_row + col] else U8 0
+                                    sub.append px
+                                    col <- col + 1
+                                row <- row + 1
+                            atlas.insertBitmap key gw gh (I32 bg.bearing_x) (I32 bg.bearing_y) b.is_sdf (sub.slice ()) orelse return null
+                ResolvedAtlasGlyph{
+                    .entry = entry
+                    .uv = atlas.uvRect entry
+                    .px_scale = px_scale
+                }
+
+    ;;; Look up or lazily rasterize/insert `(font_id, glyph_id)` into `atlas`, returning UVs and scale.
+    ensureGlyphInAtlas = fun
+        self: ptr $Rs Self
+        atlas: ptr $Ra (atlas_mod/GlyphAtlas R)
+        font_id: types/FontId
+        glyph_id: U32
+        font_size: F32
+        scale_factor: F32
+    -> opt ResolvedAtlasGlyph with [
+        /mem/Read Rs
+        /mem/ReadWrite Ra
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /mem/Read Rsrc
+        /ctrl/Err
+    ].
+        self.ensureGlyphInAtlasSubpixel atlas font_id glyph_id font_size scale_factor 0
+
     ;;; Discharge `effect TextShaper` against this `FontRegistry`.
     run = fun
         self: ptr $Rs Self
@@ -311,11 +439,20 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
             types/TextShaper.shapeRun req text cluster_base out => do
                 idx = USize (req.font_id.raw ())
                 sl = self.fonts.slice ()
-                when idx < sl.len.
-                    match sl[idx].
-                        .ttf f => do
-                            lf = local f
-                            shapeFaceScaled R @lf req text cluster_base out
-                        .baked b => do
-                            lb = local b
-                            lb.shapeText req.font_size req.letter_spacing text cluster_base out
+                when idx >= sl.len. return 0
+                tmp = local (/mem/ArrayList R types/ShapedGlyph).empty
+                defer tmp.deinit ()
+                match sl[idx].
+                    .ttf f => do
+                        lf = local f
+                        shapeFaceScaled R @lf req text cluster_base @tmp
+                    .baked b => do
+                        lb = local b
+                        lb.shapeText req.font_size req.letter_spacing text cluster_base @tmp
+                tsl = tmp.slice ()
+                copy_n = /math/min tsl.len out.len
+                i = local USize 0
+                while i < copy_n.
+                    out[i] <- tsl[i]
+                    i <- i + 1
+                /instr/castWrap U32 tsl.len

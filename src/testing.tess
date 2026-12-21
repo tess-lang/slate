@@ -53,7 +53,7 @@ public MonospaceShaper = newtype struct {
                 self.shape_calls <- self.shape_calls + 1
                 scale = req.font_size / 16.0
                 adv = self.char_w * scale + req.letter_spacing
-                start_len = out.len ()
+                written = local USize 0
 
                 pos = local USize 0
                 while pos < text.len.
@@ -63,12 +63,14 @@ public MonospaceShaper = newtype struct {
                         and text[pos] == U8 'f'
                         and text[pos + 1] == U8 'i'
                     .
-                        out.append t/ShapedGlyph{
-                            .glyph_id = 0xF001
-                            .cluster = cluster_base + /instr/castWrap U32 pos
-                            .x_advance = adv * 1.5
-                            .flags = t/GlyphFlags.none.withFlag t/GlyphFlags.unsafe_to_break
-                        }
+                        when written < out.len.
+                            out[written] <- t/ShapedGlyph{
+                                .glyph_id = 0xF001
+                                .cluster = cluster_base + /instr/castWrap U32 pos
+                                .x_advance = adv * 1.5
+                                .flags = t/GlyphFlags.none.withFlag t/GlyphFlags.unsafe_to_break
+                            }
+                        written <- written + 1
                         pos <- pos + 2
                         continue
 
@@ -79,18 +81,22 @@ public MonospaceShaper = newtype struct {
                         and text[pos] == U8 'x'
                         and text[pos + 1] == U8 'y'
                     .
-                        out.append t/ShapedGlyph{
-                            .glyph_id = 0xF010
-                            .cluster = cluster_base + /instr/castWrap U32 pos
-                            .x_advance = adv * 0.75
-                            .flags = t/GlyphFlags.none.withFlag t/GlyphFlags.unsafe_to_break
-                        }
-                        out.append t/ShapedGlyph{
-                            .glyph_id = 0xF011
-                            .cluster = cluster_base + /instr/castWrap U32 (pos + 1)
-                            .x_advance = adv * 0.75
-                            .flags = t/GlyphFlags.none.withFlag t/GlyphFlags.unsafe_to_break
-                        }
+                        when written < out.len.
+                            out[written] <- t/ShapedGlyph{
+                                .glyph_id = 0xF010
+                                .cluster = cluster_base + /instr/castWrap U32 pos
+                                .x_advance = adv * 0.75
+                                .flags = t/GlyphFlags.none.withFlag t/GlyphFlags.unsafe_to_break
+                            }
+                        written <- written + 1
+                        when written < out.len.
+                            out[written] <- t/ShapedGlyph{
+                                .glyph_id = 0xF011
+                                .cluster = cluster_base + /instr/castWrap U32 (pos + 1)
+                                .x_advance = adv * 0.75
+                                .flags = t/GlyphFlags.none.withFlag t/GlyphFlags.unsafe_to_break
+                            }
+                        written <- written + 1
                         pos <- pos + 2
                         continue
 
@@ -102,25 +108,25 @@ public MonospaceShaper = newtype struct {
                         null => do
                             pos <- pos + 1
                             /unicode/replacement_char
-                    out.append t/ShapedGlyph{
-                        .glyph_id = cp
-                        .cluster = cl
-                        .x_advance = adv
-                    }
+                    when written < out.len.
+                        out[written] <- t/ShapedGlyph{
+                            .glyph_id = cp
+                            .cluster = cl
+                            .x_advance = adv
+                        }
+                    written <- written + 1
 
                 ;; Reverse emitted glyphs for RTL runs to match HarfBuzz visual L->R output order.
-                when req.direction == .rtl.
-                    end_len = out.len ()
-                    when end_len > start_len + 1.
-                        sl = out.slice ()
-                        lo = local start_len
-                        hi = local end_len - 1
-                        while lo < hi.
-                            tmp = sl[lo]
-                            sl[lo] <- sl[hi]
-                            sl[hi] <- tmp
-                            lo <- lo + 1
-                            hi <- hi - 1
+                when req.direction == .rtl and written <= out.len and written > 1.
+                    lo = local USize 0
+                    hi = local written - 1
+                    while lo < hi.
+                        tmp = out[lo]
+                        out[lo] <- out[hi]
+                        out[hi] <- tmp
+                        lo <- lo + 1
+                        hi <- hi - 1
+                /instr/castWrap U32 written
 
 ;;; Headless multi-frame UI test driver wrapping `UiContext R` and a `MonospaceShaper`.
 public TestHarness = fun R: Region -> Type. newtype struct {

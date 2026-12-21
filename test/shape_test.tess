@@ -57,6 +57,6 @@ test text_shaper_effect_with_registry = fun () -> () with [/mem/ReadWrite 'Share
             out = local (/mem/ArrayList 'Shared types/ShapedGlyph).empty
             defer out.deinit ()
             req = types/ShapeRunRequest{ .font_id = fid, .font_size = 16.0 }
-            types/TextShaper.shapeRun req "Slate" 0 @out
+            types/shapeRunInto req "Slate" 0 @out
             /testing/expectEqual (USize 5) (out.len ())
             /testing/expect. (out.slice ())[0].x_advance == 16.0

@@ -69,13 +69,16 @@ public Ui = effect.
     readStateRaw : fun id: t/ElementId, type_hash: U64, dst: ptr $Rd slice U8 -> Bool with [/mem/Write Rd]
     ;;; Write raw bytes `src` into persistent typed widget state slot `(id, type_hash)`.
     writeStateRaw : fun id: t/ElementId, type_hash: U64, src: ptr $Rs slice U8 -> () with [/mem/Read Rs]
-    ;;; Shape and UAX #9 L1/L2-reorder a single-line UTF-8 string for BiDi text widgets.
-    layoutSingleLine : fun
+    ;;; Query scaled typographic vertical metrics for `(font_id, font_size)` via the active `TextShaper`.
+    fontMetrics : fun font_id: t/FontId, font_size: F32 -> t/FontMetrics
+    ;;; Shape `text` (whose byte offsets begin at `cluster_base`) into caller-owned `out` storage
+    ;;; via the active `TextShaper`, returning the total glyph count produced.
+    shapeRun : fun
+        req: t/ShapeRunRequest
         text: ptr $Rt slice U8
-        ts: t/TextStyle
-        dir: t/Direction
-        out: ptr $Ro (inline_mod/SingleLineLayout $Ra)
-    -> () with [/mem/Read Rt, /mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err]
+        cluster_base: U32
+        out: ptr $Ro slice t/ShapedGlyph
+    -> U32 with [/mem/Read Rt, /mem/ReadWrite Ro, /ctrl/Err]
 
 private IdScopeFrame = struct {
     .base_id: t/ElementId = t/ElementId.none
@@ -347,11 +350,15 @@ public UiContext = fun R: Region -> Type. newtype struct {
             .
                 self.store.scrollBy self.hit.scroll_target_id self.input.scroll_dx self.input.scroll_dy
 
-            ;; Update pointer capture (`active_id`) and single-frame `clicked_id`/`released_id` edges.
+            ;; Update pointer capture (`active_id`), mouse-driven keyboard focus, and click/release edges.
             self.clicked_id <- t/ElementId.none
             self.released_id <- t/ElementId.none
             if primary_pressed.
                 self.active_id <- self.hit.hovered_id
+                if self.hit.hovered_id != t/ElementId.none and self.hit.hovered_focusable.
+                    self.store.focus.requestFocus self.hit.hovered_id true
+                else
+                    self.store.focus.releaseFocus ()
             else if primary_released.
                 self.released_id <- self.active_id
                 when self.active_id != t/ElementId.none and self.active_id == self.hit.hovered_id.
@@ -748,13 +755,15 @@ public UiContext = fun R: Region -> Type. newtype struct {
             Ui.copyToClipboard txt => self.output.setClipboardCopy txt
             Ui.requestPaste () => do
                 self.output.request_clipboard_paste <- true
-            Ui.requestFocus id => self.store.focus.requestFocus id false
+            Ui.requestFocus id => self.store.focus.requestFocus id true
             Ui.releaseFocus () => self.store.focus.releaseFocus ()
             Ui.setScrollOffset id sx sy => self.store.setScroll id sx sy self.frame_index
             Ui.readStateRaw id th dst => self.store.readSlotRaw id th dst self.frame_index
             Ui.writeStateRaw id th src => self.store.writeSlotRaw id th src self.frame_index
-            Ui.layoutSingleLine text ts dir out =>
-                inline_mod/layoutSingleLine text ts dir out
+            Ui.fontMetrics font_id font_size =>
+                t/TextShaper.fontMetrics font_id font_size
+            Ui.shapeRun req text cluster_base out =>
+                t/TextShaper.shapeRun req text cluster_base out
 
     ;;; Finalize the frame: execute the 6-pass layout solver, sweep dead state IDs, and return RenderCommands.
     public endFrame = fun self: ptr $Rs Self -> ptr R slice cmds/RenderCommand
@@ -1018,3 +1027,19 @@ public writeState = fun
         val_loc = local value
         src: ptr 'H slice U8 = /unsafe/eraseAction (/mem/asBytes @val_loc)
         Ui.writeStateRaw id (/refl/layoutHash T) src
+
+;;; Shape and UAX #9 L1/L2-reorder a single-line UTF-8 string into `out` using the active `Ui` shaper
+;;; and the caller's concrete `Alloc Ra`.
+public layoutSingleLineUi = fun
+    text: ptr $Rt slice U8
+    ts: t/TextStyle
+    dir: t/Direction
+    out: ptr $Ro (inline_mod/SingleLineLayout $Ra)
+-> () with [Ui, /mem/Read Rt, /mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
+    do
+        inline_mod/layoutSingleLine text ts dir out
+    where
+        t/TextShaper.fontMetrics font_id font_size =>
+            Ui.fontMetrics font_id font_size
+        t/TextShaper.shapeRun req run_text cluster_base dst =>
+            Ui.shapeRun req run_text cluster_base dst

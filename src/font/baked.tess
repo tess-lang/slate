@@ -93,6 +93,21 @@ public BakedFont = fun R: Region -> Type. newtype struct {
                 return gs[mid]
         null
 
+    ;;; Look up a `BakedGlyph` by font glyph index `glyph_id` (O(1) fast path when dense).
+    lookupByGlyphId = fun self: ptr $Rs Self, glyph_id: U32 -> opt BakedGlyph with [
+        /mem/Read Rs
+        /mem/Read R
+    ].
+        gs = self.glyphs
+        idx = USize glyph_id
+        when idx < gs.len, gs[idx].glyph_id == glyph_id.
+            return gs[idx]
+        i = local USize 0
+        while i < gs.len.
+            when gs[i].glyph_id == glyph_id. return gs[i]
+            i <- i + 1
+        null
+
     ;;; Look up pairwise kerning adjustment (in Q8.8 baked pixels) between `left_gid` and `right_gid`.
     lookupKernQ8 = fun self: ptr $Rs Self, left_gid: U32, right_gid: U32 -> I32
         with [/mem/Read Rs, /mem/Read R].

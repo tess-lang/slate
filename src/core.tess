@@ -200,3 +200,4 @@ public overrideClassTree = ~/core/ui_effect/overrideClassTree
 public withTextStyle = ~/core/ui_effect/withTextStyle
 public readState = ~/core/ui_effect/readState
 public writeState = ~/core/ui_effect/writeState
+public layoutSingleLineUi = ~/core/ui_effect/layoutSingleLineUi

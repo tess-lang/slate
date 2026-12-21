@@ -1,0 +1,1035 @@
+;;; Official Unicode 18.0.0 UCD downloader and compact binary table generator for Slate.
+;;;
+;;; Generates deduplicated 3-stage lookup tries and sorted sparse tables under
+;;; `src/text/ucd_data/*.bin` from pinned Unicode 18.0.0 UCD data cached in
+;;; `.tess-cache/ucd/18.0.0/`.
+
+public ucd_version : ptr 'Constant slice U8 = "18.0.0"
+public ucd_base_url : ptr 'Constant slice U8 = "https://www.unicode.org/Public/18.0.0/ucd/"
+
+private max_cp : USize = 0x110000
+
+private CpRange = struct {
+    .lo: U32 = 0
+    .hi: U32 = 0
+}
+
+private PairEntry = struct {
+    .cp: U32 = 0
+    .dst: U32 = 0
+}
+
+private ByteEntry = struct {
+    .cp: U32 = 0
+    .val_: U8 = 0
+}
+
+private ExtEntry = struct {
+    .cp: U32 = 0
+    .off: U16 = 0
+    .len: U8 = 0
+}
+
+private ScriptAlias = struct {
+    .code: array 4 U8 = [U8 ' ', ' ', ' ', ' ']
+    .id: U8 = 0
+}
+
+private parseHexU32 = fun s_in: ptr $R slice U8 -> opt U32 with [/mem/Read R].
+    s = /str/trim s_in
+    when s.len == 0 or s.len > 6. return null
+    acc = local U32 0
+    i = local USize 0
+    while i < s.len.
+        c = s[i]
+        d = if c >= '0' and c <= '9'. U32 (c - '0')
+            else if c >= 'A' and c <= 'F'. U32 (c - 'A' + 10)
+            else if c >= 'a' and c <= 'f'. U32 (c - 'a' + 10)
+            else return null
+        acc <- (acc bshl 4) bor d
+        i <- i + 1
+    acc
+
+private parseCpRange = fun s_in: ptr $R slice U8 -> opt CpRange with [/mem/Read R].
+    s = /str/trim s_in
+    when s.len == 0. return null
+    match /str/indexOf s "..".
+        val idx => do
+            lo = parseHexU32 s[0 ..< idx] orelse return null
+            hi = parseHexU32 s[idx + 2 ..< s.len] orelse return null
+            CpRange{ .lo = lo, .hi = hi }
+        null => do
+            cp = parseHexU32 s orelse return null
+            CpRange{ .lo = cp, .hi = cp }
+
+private stripComment = fun line: ptr $R slice U8 -> ptr R slice U8 with [/mem/Read R].
+    match /str/indexOfByte line (U8 '#').
+        val idx => /str/trim line[0 ..< idx]
+        null => /str/trim line
+
+private nextLine = fun data: ptr $R slice U8, pos: ptr $Rp USize -> opt ptr R slice U8
+    with [/mem/Read R, /mem/ReadWrite Rp].
+        p = pos.*
+        when p >= data.len. return null
+        end = local p
+        while end < data.len and data[end] != '\n'.
+            end <- end + 1
+        line_end = if end > p and data[end - 1] == '\r'. end - 1 else end
+        pos.* <- if end < data.len. end + 1 else end
+        data[p ..< line_end]
+
+private fieldAt = fun line: ptr $R slice U8, idx: USize -> ptr R slice U8 with [/mem/Read R].
+    cur = local USize 0
+    start = local USize 0
+    i = local USize 0
+    while i <= line.len.
+        when i == line.len or line[i] == ';'.
+            when cur == idx. return line[start ..< i]
+            cur <- cur + 1
+            start <- i + 1
+        i <- i + 1
+    line[0 ..< 0]
+
+private ensureUcdFile = fun
+    ctx: ptr $R (/build/BuildCtx R)
+    cache_dir: ptr $Rc slice U8
+    rel_url: ptr 'Constant slice U8
+    local_name: ptr 'Constant slice U8
+-> /mem/ArrayList R U8 with [/mem/Read Rc, ...(/build/NativeBuildEffects R)].
+    p = local (/mem/ArrayList R U8).empty
+    unwind defer p.deinit ()
+    p.appendSlice cache_dir
+    p.append '/'
+    p.appendSlice local_name
+    unless /fs/exists R (p.slice ()).
+        url = local (/mem/ArrayList R U8).empty
+        defer url.deinit ()
+        url.appendSlice ucd_base_url
+        url.appendSlice rel_url
+        ctx.log "Fetching official UCD 18.0.0 file..."
+        cmd = local (/process/Command R).init "curl"
+        defer cmd.deinit ()
+        cmd.arg "-fsSL"
+        cmd.arg "-o"
+        cmd.arg (p.slice ())
+        cmd.arg (url.slice ())
+        ctx.runChecked @cmd "failed to download UCD file from unicode.org"
+    p
+
+private appendU16LE = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U16 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out.append (/instr/castWrap U8 (v band 0xff))
+        out.append (/instr/castWrap U8 ((v bshr 8) band 0xff))
+
+private appendU32LE = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U32 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out.append (/instr/castWrap U8 (v band 0xff))
+        out.append (/instr/castWrap U8 ((v bshr 8) band 0xff))
+        out.append (/instr/castWrap U8 ((v bshr 16) band 0xff))
+        out.append (/instr/castWrap U8 ((v bshr 24) band 0xff))
+
+private writeBlob = fun
+    ctx: ptr $R (/build/BuildCtx R)
+    data_dir: ptr $Rd slice U8
+    fname: ptr 'Constant slice U8
+    bytes: ptr $Rb slice U8
+-> () with [/mem/Read Rd, /mem/Read Rb, ...(/build/NativeBuildEffects R)].
+    _ = ctx
+    out_p = /fs/pathJoin R data_dir fname
+    defer when out_p.len > 0. /mem/free out_p
+    /fs/writeBytes R out_p bytes
+
+private parseBidiClass = fun s: ptr $R slice U8 -> opt U8 with [/mem/Read R].
+    when /str/eql s "L" or /str/eql s "Left_To_Right". return 0
+    when /str/eql s "R" or /str/eql s "Right_To_Left". return 1
+    when /str/eql s "AL" or /str/eql s "Arabic_Letter". return 2
+    when /str/eql s "EN" or /str/eql s "European_Number". return 3
+    when /str/eql s "ES" or /str/eql s "European_Separator". return 4
+    when /str/eql s "ET" or /str/eql s "European_Terminator". return 5
+    when /str/eql s "AN" or /str/eql s "Arabic_Number". return 6
+    when /str/eql s "CS" or /str/eql s "Common_Separator". return 7
+    when /str/eql s "NSM" or /str/eql s "Nonspacing_Mark". return 8
+    when /str/eql s "BN" or /str/eql s "Boundary_Neutral". return 9
+    when /str/eql s "B" or /str/eql s "Paragraph_Separator". return 10
+    when /str/eql s "S" or /str/eql s "Segment_Separator". return 11
+    when /str/eql s "WS" or /str/eql s "White_Space". return 12
+    when /str/eql s "ON" or /str/eql s "Other_Neutral". return 13
+    when /str/eql s "LRE" or /str/eql s "Left_To_Right_Embedding". return 14
+    when /str/eql s "LRO" or /str/eql s "Left_To_Right_Override". return 15
+    when /str/eql s "RLE" or /str/eql s "Right_To_Left_Embedding". return 16
+    when /str/eql s "RLO" or /str/eql s "Right_To_Left_Override". return 17
+    when /str/eql s "PDF" or /str/eql s "Pop_Directional_Format". return 18
+    when /str/eql s "LRI" or /str/eql s "Left_To_Right_Isolate". return 19
+    when /str/eql s "RLI" or /str/eql s "Right_To_Left_Isolate". return 20
+    when /str/eql s "FSI" or /str/eql s "First_Strong_Isolate". return 21
+    when /str/eql s "PDI" or /str/eql s "Pop_Directional_Isolate". return 22
+    null
+
+private parseLineBreak = fun s: ptr $R slice U8 -> U16 with [/mem/Read R].
+    when /str/eql s "XX". return 0
+    when /str/eql s "AI". return 1
+    when /str/eql s "AK". return 2
+    when /str/eql s "AL". return 3
+    when /str/eql s "AP". return 4
+    when /str/eql s "AS". return 5
+    when /str/eql s "B2". return 6
+    when /str/eql s "BA". return 7
+    when /str/eql s "BB". return 8
+    when /str/eql s "BK". return 9
+    when /str/eql s "CB". return 10
+    when /str/eql s "CJ". return 11
+    when /str/eql s "CL". return 12
+    when /str/eql s "CM". return 13
+    when /str/eql s "CP". return 14
+    when /str/eql s "CR". return 15
+    when /str/eql s "EB". return 16
+    when /str/eql s "EM". return 17
+    when /str/eql s "EX". return 18
+    when /str/eql s "GL". return 19
+    when /str/eql s "H2". return 20
+    when /str/eql s "H3". return 21
+    when /str/eql s "HH". return 22
+    when /str/eql s "HL". return 23
+    when /str/eql s "HY". return 24
+    when /str/eql s "ID". return 25
+    when /str/eql s "IN". return 26
+    when /str/eql s "IS". return 27
+    when /str/eql s "JL". return 28
+    when /str/eql s "JT". return 29
+    when /str/eql s "JV". return 30
+    when /str/eql s "LF". return 31
+    when /str/eql s "NL". return 32
+    when /str/eql s "NS". return 33
+    when /str/eql s "NU". return 34
+    when /str/eql s "OP". return 35
+    when /str/eql s "PO". return 36
+    when /str/eql s "PR". return 37
+    when /str/eql s "QU". return 38
+    when /str/eql s "RI". return 39
+    when /str/eql s "SA". return 40
+    when /str/eql s "SG". return 41
+    when /str/eql s "SP". return 42
+    when /str/eql s "SY". return 43
+    when /str/eql s "VF". return 44
+    when /str/eql s "VI". return 45
+    when /str/eql s "WJ". return 46
+    when /str/eql s "ZW". return 47
+    when /str/eql s "ZWJ". return 48
+    0
+
+private parseJoiningType = fun s: ptr $R slice U8 -> U16 with [/mem/Read R].
+    when /str/eql s "C". return 1
+    when /str/eql s "D". return 2
+    when /str/eql s "L". return 3
+    when /str/eql s "R". return 4
+    when /str/eql s "T". return 5
+    0
+
+private parseIndicSyl = fun s: ptr $R slice U8 -> U16 with [/mem/Read R].
+    when /str/eql s "Avagraha". return 1
+    when /str/eql s "Bindu". return 2
+    when /str/eql s "Brahmi_Joining_Number". return 3
+    when /str/eql s "Cantillation_Mark". return 4
+    when /str/eql s "Consonant". return 5
+    when /str/eql s "Consonant_Dead". return 6
+    when /str/eql s "Consonant_Final". return 7
+    when /str/eql s "Consonant_Head_Letter". return 8
+    when /str/eql s "Consonant_Initial_Postfixed". return 9
+    when /str/eql s "Consonant_Killer". return 10
+    when /str/eql s "Consonant_Medial". return 11
+    when /str/eql s "Consonant_Placeholder". return 12
+    when /str/eql s "Consonant_Preceding_Repha". return 13
+    when /str/eql s "Consonant_Prefixed". return 14
+    when /str/eql s "Consonant_Subjoined". return 15
+    when /str/eql s "Consonant_Succeeding_Repha". return 16
+    when /str/eql s "Consonant_With_Stacker". return 17
+    when /str/eql s "Gemination_Mark". return 18
+    when /str/eql s "Invisible_Stacker". return 19
+    when /str/eql s "Joiner". return 20
+    when /str/eql s "Modifying_Letter". return 21
+    when /str/eql s "Non_Joiner". return 22
+    when /str/eql s "Nukta". return 23
+    when /str/eql s "Number". return 24
+    when /str/eql s "Number_Joiner". return 25
+    when /str/eql s "Pure_Killer". return 26
+    when /str/eql s "Register_Shifter". return 27
+    when /str/eql s "Reordering_Killer". return 28
+    when /str/eql s "Syllable_Modifier". return 29
+    when /str/eql s "Tone_Letter". return 30
+    when /str/eql s "Tone_Mark". return 31
+    when /str/eql s "Virama". return 32
+    when /str/eql s "Visarga". return 33
+    when /str/eql s "Vowel". return 34
+    when /str/eql s "Vowel_Dependent". return 35
+    when /str/eql s "Vowel_Independent". return 36
+    0
+
+private parseIndicPos = fun s: ptr $R slice U8 -> U16 with [/mem/Read R].
+    when /str/eql s "Bottom". return 1
+    when /str/eql s "Bottom_And_Left". return 2
+    when /str/eql s "Bottom_And_Right". return 3
+    when /str/eql s "Left". return 4
+    when /str/eql s "Left_And_Right". return 5
+    when /str/eql s "Overstruck". return 6
+    when /str/eql s "Right". return 7
+    when /str/eql s "Top". return 8
+    when /str/eql s "Top_And_Bottom". return 9
+    when /str/eql s "Top_And_Bottom_And_Left". return 10
+    when /str/eql s "Top_And_Bottom_And_Right". return 11
+    when /str/eql s "Top_And_Left". return 12
+    when /str/eql s "Top_And_Left_And_Right". return 13
+    when /str/eql s "Top_And_Right". return 14
+    when /str/eql s "Visual_Order_Left". return 15
+    0
+
+private fixedScriptId = fun full: ptr $R slice U8 -> opt U8 with [/mem/Read R].
+    when /str/eql full "Unknown". return 0
+    when /str/eql full "Common". return 1
+    when /str/eql full "Inherited". return 2
+    when /str/eql full "Latin". return 3
+    when /str/eql full "Greek". return 4
+    when /str/eql full "Cyrillic". return 5
+    when /str/eql full "Arabic". return 6
+    when /str/eql full "Hebrew". return 7
+    when /str/eql full "Syriac". return 8
+    when /str/eql full "Nko". return 9
+    when /str/eql full "Mongolian". return 10
+    when /str/eql full "Devanagari". return 11
+    when /str/eql full "Bengali". return 12
+    when /str/eql full "Gujarati". return 13
+    when /str/eql full "Gurmukhi". return 14
+    when /str/eql full "Kannada". return 15
+    when /str/eql full "Malayalam". return 16
+    when /str/eql full "Oriya". return 17
+    when /str/eql full "Tamil". return 18
+    when /str/eql full "Telugu". return 19
+    when /str/eql full "Sinhala". return 20
+    when /str/eql full "Thai". return 21
+    when /str/eql full "Lao". return 22
+    when /str/eql full "Khmer". return 23
+    when /str/eql full "Myanmar". return 24
+    when /str/eql full "Tibetan". return 25
+    when /str/eql full "Hangul". return 26
+    when /str/eql full "Han". return 27
+    when /str/eql full "Hiragana". return 28
+    when /str/eql full "Katakana". return 29
+    when /str/eql full "Bopomofo". return 30
+    when /str/eql full "Javanese". return 31
+    when /str/eql full "Balinese". return 32
+    when /str/eql full "Sundanese". return 33
+    when /str/eql full "Buginese". return 34
+    when /str/eql full "Cham". return 35
+    when /str/eql full "Batak". return 36
+    when /str/eql full "Tai_Tham". return 37
+    when /str/eql full "New_Tai_Lue". return 38
+    when /str/eql full "Tai_Le". return 39
+    when /str/eql full "Tai_Viet". return 40
+    when /str/eql full "Brahmi". return 41
+    when /str/eql full "Armenian". return 42
+    when /str/eql full "Georgian". return 43
+    when /str/eql full "Ethiopic". return 44
+    when /str/eql full "Cherokee". return 45
+    when /str/eql full "Thaana". return 46
+    when /str/eql full "Adlam". return 47
+    null
+
+private hashU8Slice = fun sl: ptr $R slice U8 -> U64 with [/mem/Read R].
+    h = local /hash/fnv_offset
+    i = local USize 0
+    while i < sl.len.
+        h <- /hash/fnvMixU32 h (U32 sl[i])
+        i <- i + 1
+    h
+
+private u8SliceEql = fun a: ptr $Ra slice U8, b: ptr $Rb slice U8 -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        when a.len != b.len. return false
+        i = local USize 0
+        while i < a.len.
+            when a[i] != b[i]. return false
+            i <- i + 1
+        true
+
+private hashU16Slice = fun sl: ptr $R slice U16 -> U64 with [/mem/Read R].
+    h = local /hash/fnv_offset
+    i = local USize 0
+    while i < sl.len.
+        h <- /hash/fnvMixU32 h (U32 sl[i])
+        i <- i + 1
+    h
+
+private u16SliceEql = fun a: ptr $Ra slice U16, b: ptr $Rb slice U16 -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        when a.len != b.len. return false
+        i = local USize 0
+        while i < a.len.
+            when a[i] != b[i]. return false
+            i <- i + 1
+        true
+
+private sortPairs = fun buf: ptr $R slice PairEntry -> () with [/mem/ReadWrite R].
+    n = buf.len
+    when n <= 1. return
+    gap = local n bshr 1
+    while gap > 0.
+        i = local gap
+        while i < n.
+            tmp = buf[i]
+            j = local i
+            while j >= gap and buf[j - gap].cp > tmp.cp.
+                buf[j] <- buf[j - gap]
+                j <- j - gap
+            buf[j] <- tmp
+            i <- i + 1
+        gap <- gap bshr 1
+
+private sortByteEntries = fun buf: ptr $R slice ByteEntry -> () with [/mem/ReadWrite R].
+    n = buf.len
+    when n <= 1. return
+    gap = local n bshr 1
+    while gap > 0.
+        i = local gap
+        while i < n.
+            tmp = buf[i]
+            j = local i
+            while j >= gap and buf[j - gap].cp > tmp.cp.
+                buf[j] <- buf[j - gap]
+                j <- j - gap
+            buf[j] <- tmp
+            i <- i + 1
+        gap <- gap bshr 1
+
+private sortExtEntries = fun buf: ptr $R slice ExtEntry -> () with [/mem/ReadWrite R].
+    n = buf.len
+    when n <= 1. return
+    gap = local n bshr 1
+    while gap > 0.
+        i = local gap
+        while i < n.
+            tmp = buf[i]
+            j = local i
+            while j >= gap and buf[j - gap].cp > tmp.cp.
+                buf[j] <- buf[j - gap]
+                j <- j - gap
+            buf[j] <- tmp
+            i <- i + 1
+        gap <- gap bshr 1
+
+private compressAndWriteTrieU8 = fun
+    ctx: ptr $R (/build/BuildCtx R)
+    data_dir: ptr $Rd slice U8
+    top_name: ptr 'Constant slice U8
+    mid_name: ptr 'Constant slice U8
+    leaf_name: ptr 'Constant slice U8
+    arr: ptr $Ra slice U8
+-> () with [/mem/Read Rd, /mem/Read Ra, ...(/build/NativeBuildEffects R)].
+    leaf_pool = local (/mem/ArrayList R U8).empty
+    defer leaf_pool.deinit ()
+    leaf_buckets = local (/mem/HashMap R U64 USize).empty
+    defer leaf_buckets.deinit ()
+    leaf_count = local USize 0
+
+    num_leaves = max_cp / 64
+    leaf_indices = /mem/allocZeroed R U16 num_leaves
+    defer /mem/free leaf_indices
+
+    li = local USize 0
+    while li < num_leaves.
+        blk = arr[li * 64 ..< (li + 1) * 64]
+        h = hashU8Slice blk
+        found = local (opt USize) null
+        when leaf_buckets.get h is val cand.
+            lp_sl = leaf_pool.slice ()
+            when u8SliceEql lp_sl[cand * 64 ..< (cand + 1) * 64] blk.
+                found <- cand
+        unless found != null.
+            lp_sl = leaf_pool.slice ()
+            k = local USize 0
+            while k < leaf_count.
+                when u8SliceEql lp_sl[k * 64 ..< (k + 1) * 64] blk.
+                    found <- k
+                    break
+                k <- k + 1
+        idx = match found.
+            val f => f
+            null => do
+                nid: USize = leaf_count
+                leaf_pool.appendSlice blk
+                when leaf_buckets.get h == null.
+                    leaf_buckets.put h nid
+                leaf_count <- nid + 1
+                nid
+        leaf_indices[li] <- /instr/castWrap U16 idx
+        li <- li + 1
+
+    mid_pool = local (/mem/ArrayList R U16).empty
+    defer mid_pool.deinit ()
+    mid_buckets = local (/mem/HashMap R U64 USize).empty
+    defer mid_buckets.deinit ()
+    mid_count = local USize 0
+
+    num_mids = num_leaves / 8
+    top_indices = /mem/allocZeroed R U16 num_mids
+    defer /mem/free top_indices
+
+    mi = local USize 0
+    while mi < num_mids.
+        mblk = leaf_indices[mi * 8 ..< (mi + 1) * 8]
+        h = hashU16Slice mblk
+        found = local (opt USize) null
+        when mid_buckets.get h is val cand.
+            mp_sl = mid_pool.slice ()
+            when u16SliceEql mp_sl[cand * 8 ..< (cand + 1) * 8] mblk.
+                found <- cand
+        unless found != null.
+            mp_sl = mid_pool.slice ()
+            k = local USize 0
+            while k < mid_count.
+                when u16SliceEql mp_sl[k * 8 ..< (k + 1) * 8] mblk.
+                    found <- k
+                    break
+                k <- k + 1
+        idx = match found.
+            val f => f
+            null => do
+                nid: USize = mid_count
+                mid_pool.appendSlice mblk
+                when mid_buckets.get h == null.
+                    mid_buckets.put h nid
+                mid_count <- nid + 1
+                nid
+        top_indices[mi] <- /instr/castWrap U16 idx
+        mi <- mi + 1
+
+    top_bytes = local (/mem/ArrayList R U8).empty
+    defer top_bytes.deinit ()
+    ti = local USize 0
+    while ti < num_mids.
+        appendU16LE @top_bytes top_indices[ti]
+        ti <- ti + 1
+
+    mid_bytes = local (/mem/ArrayList R U8).empty
+    defer mid_bytes.deinit ()
+    mp_sl = mid_pool.slice ()
+    ti <- 0
+    while ti < mp_sl.len.
+        appendU16LE @mid_bytes mp_sl[ti]
+        ti <- ti + 1
+
+    writeBlob ctx data_dir top_name (top_bytes.slice ())
+    writeBlob ctx data_dir mid_name (mid_bytes.slice ())
+    writeBlob ctx data_dir leaf_name (leaf_pool.slice ())
+
+private compressAndWriteTrieU16 = fun
+    ctx: ptr $R (/build/BuildCtx R)
+    data_dir: ptr $Rd slice U8
+    top_name: ptr 'Constant slice U8
+    mid_name: ptr 'Constant slice U8
+    leaf_name: ptr 'Constant slice U8
+    arr: ptr $Ra slice U16
+-> () with [/mem/Read Rd, /mem/Read Ra, ...(/build/NativeBuildEffects R)].
+    leaf_pool = local (/mem/ArrayList R U16).empty
+    defer leaf_pool.deinit ()
+    leaf_buckets = local (/mem/HashMap R U64 USize).empty
+    defer leaf_buckets.deinit ()
+    leaf_count = local USize 0
+
+    num_leaves = max_cp / 64
+    leaf_indices = /mem/allocZeroed R U16 num_leaves
+    defer /mem/free leaf_indices
+
+    li = local USize 0
+    while li < num_leaves.
+        blk = arr[li * 64 ..< (li + 1) * 64]
+        h = hashU16Slice blk
+        found = local (opt USize) null
+        when leaf_buckets.get h is val cand.
+            lp_sl = leaf_pool.slice ()
+            when u16SliceEql lp_sl[cand * 64 ..< (cand + 1) * 64] blk.
+                found <- cand
+        unless found != null.
+            lp_sl = leaf_pool.slice ()
+            k = local USize 0
+            while k < leaf_count.
+                when u16SliceEql lp_sl[k * 64 ..< (k + 1) * 64] blk.
+                    found <- k
+                    break
+                k <- k + 1
+        idx = match found.
+            val f => f
+            null => do
+                nid: USize = leaf_count
+                leaf_pool.appendSlice blk
+                when leaf_buckets.get h == null.
+                    leaf_buckets.put h nid
+                leaf_count <- nid + 1
+                nid
+        leaf_indices[li] <- /instr/castWrap U16 idx
+        li <- li + 1
+
+    mid_pool = local (/mem/ArrayList R U16).empty
+    defer mid_pool.deinit ()
+    mid_buckets = local (/mem/HashMap R U64 USize).empty
+    defer mid_buckets.deinit ()
+    mid_count = local USize 0
+
+    num_mids = num_leaves / 8
+    top_indices = /mem/allocZeroed R U16 num_mids
+    defer /mem/free top_indices
+
+    mi = local USize 0
+    while mi < num_mids.
+        mblk = leaf_indices[mi * 8 ..< (mi + 1) * 8]
+        h = hashU16Slice mblk
+        found = local (opt USize) null
+        when mid_buckets.get h is val cand.
+            mp_sl = mid_pool.slice ()
+            when u16SliceEql mp_sl[cand * 8 ..< (cand + 1) * 8] mblk.
+                found <- cand
+        unless found != null.
+            mp_sl = mid_pool.slice ()
+            k = local USize 0
+            while k < mid_count.
+                when u16SliceEql mp_sl[k * 8 ..< (k + 1) * 8] mblk.
+                    found <- k
+                    break
+                k <- k + 1
+        idx = match found.
+            val f => f
+            null => do
+                nid: USize = mid_count
+                mid_pool.appendSlice mblk
+                when mid_buckets.get h == null.
+                    mid_buckets.put h nid
+                mid_count <- nid + 1
+                nid
+        top_indices[mi] <- /instr/castWrap U16 idx
+        mi <- mi + 1
+
+    top_bytes = local (/mem/ArrayList R U8).empty
+    defer top_bytes.deinit ()
+    ti = local USize 0
+    while ti < num_mids.
+        appendU16LE @top_bytes top_indices[ti]
+        ti <- ti + 1
+
+    mid_bytes = local (/mem/ArrayList R U8).empty
+    defer mid_bytes.deinit ()
+    mp_sl = mid_pool.slice ()
+    ti <- 0
+    while ti < mp_sl.len.
+        appendU16LE @mid_bytes mp_sl[ti]
+        ti <- ti + 1
+
+    leaf_bytes = local (/mem/ArrayList R U8).empty
+    defer leaf_bytes.deinit ()
+    lp_sl = leaf_pool.slice ()
+    ti <- 0
+    while ti < lp_sl.len.
+        appendU16LE @leaf_bytes lp_sl[ti]
+        ti <- ti + 1
+
+    writeBlob ctx data_dir top_name (top_bytes.slice ())
+    writeBlob ctx data_dir mid_name (mid_bytes.slice ())
+    writeBlob ctx data_dir leaf_name (leaf_bytes.slice ())
+
+private setRangeU8 = fun arr: ptr $R slice U8, lo: U32, hi: U32, mask: U8, val_: U8 -> ()
+    with [/mem/ReadWrite R].
+        c = local USize lo
+        end_c = /math/min (USize hi) (max_cp - 1)
+        while c <= end_c.
+            arr[c] <- (arr[c] band bnot mask) bor val_
+            c <- c + 1
+
+private setRangeU16 = fun arr: ptr $R slice U16, lo: U32, hi: U32, mask: U16, val_: U16 -> ()
+    with [/mem/ReadWrite R].
+        c = local USize lo
+        end_c = /math/min (USize hi) (max_cp - 1)
+        while c <= end_c.
+            arr[c] <- (arr[c] band bnot mask) bor val_
+            c <- c + 1
+
+private lookupScriptByFull = fun
+    script_names: ptr $Rn (/mem/ArrayList $R (/mem/ArrayList R U8))
+    script_aliases: ptr $Ra (/mem/ArrayList R ScriptAlias)
+    full: ptr $Rs slice U8
+-> U8 with [/mem/Read Rn, /mem/Read Ra, /mem/Read Rs, /mem/Read R].
+    sn_sl = script_names.slice ()
+    sa_sl = script_aliases.slice ()
+    i = local USize 0
+    while i < sn_sl.len.
+        when /str/eql (sn_sl[i].slice ()) full. return sa_sl[i].id
+        i <- i + 1
+    0
+
+private lookupScriptByShort = fun
+    script_aliases: ptr $Ra (/mem/ArrayList $R ScriptAlias)
+    code: ptr $Rs slice U8
+-> U8 with [/mem/Read Ra, /mem/Read Rs, /mem/Read R].
+    when code.len != 4. return 0
+    sa_sl = script_aliases.slice ()
+    i = local USize 0
+    while i < sa_sl.len.
+        c = sa_sl[i].code
+        when c[0] == code[0] and c[1] == code[1] and c[2] == code[2] and c[3] == code[3].
+            return sa_sl[i].id
+        i <- i + 1
+    0
+
+;;; Download missing Unicode 18.0.0 UCD files and regenerate `src/text/ucd_data/*.bin`.
+public generateSlateUcd = fun ctx: ptr $R (/build/BuildCtx R) -> ()
+    with (/build/NativeBuildEffects R).
+        cache_dir = local (/mem/ArrayList R U8).empty
+        defer cache_dir.deinit ()
+        cache_dir.appendSlice (ctx.cacheDir ())
+        cache_dir.appendSlice "/ucd/"
+        cache_dir.appendSlice ucd_version
+        /fs/mkdir R (cache_dir.slice ())
+
+        p_bidi = local ensureUcdFile ctx (cache_dir.slice ()) "extracted/DerivedBidiClass.txt" "DerivedBidiClass.txt"
+        defer p_bidi.deinit ()
+        p_bbrk = local ensureUcdFile ctx (cache_dir.slice ()) "BidiBrackets.txt" "BidiBrackets.txt"
+        defer p_bbrk.deinit ()
+        p_bmir = local ensureUcdFile ctx (cache_dir.slice ()) "BidiMirroring.txt" "BidiMirroring.txt"
+        defer p_bmir.deinit ()
+        p_lb = local ensureUcdFile ctx (cache_dir.slice ()) "LineBreak.txt" "LineBreak.txt"
+        defer p_lb.deinit ()
+        p_eaw = local ensureUcdFile ctx (cache_dir.slice ()) "EastAsianWidth.txt" "EastAsianWidth.txt"
+        defer p_eaw.deinit ()
+        p_emoji = local ensureUcdFile ctx (cache_dir.slice ()) "emoji/emoji-data.txt" "emoji-data.txt"
+        defer p_emoji.deinit ()
+        p_sc = local ensureUcdFile ctx (cache_dir.slice ()) "Scripts.txt" "Scripts.txt"
+        defer p_sc.deinit ()
+        p_scx = local ensureUcdFile ctx (cache_dir.slice ()) "ScriptExtensions.txt" "ScriptExtensions.txt"
+        defer p_scx.deinit ()
+        p_pva = local ensureUcdFile ctx (cache_dir.slice ()) "PropertyValueAliases.txt" "PropertyValueAliases.txt"
+        defer p_pva.deinit ()
+        p_arab = local ensureUcdFile ctx (cache_dir.slice ()) "ArabicShaping.txt" "ArabicShaping.txt"
+        defer p_arab.deinit ()
+        p_isyl = local ensureUcdFile ctx (cache_dir.slice ()) "IndicSyllabicCategory.txt" "IndicSyllabicCategory.txt"
+        defer p_isyl.deinit ()
+        p_ipos = local ensureUcdFile ctx (cache_dir.slice ()) "IndicPositionalCategory.txt" "IndicPositionalCategory.txt"
+        defer p_ipos.deinit ()
+
+        ;; Also ensure official conformance test suites are cached locally.
+        p_bt = local ensureUcdFile ctx (cache_dir.slice ()) "BidiTest.txt" "BidiTest.txt"
+        defer p_bt.deinit ()
+        p_bct = local ensureUcdFile ctx (cache_dir.slice ()) "BidiCharacterTest.txt" "BidiCharacterTest.txt"
+        defer p_bct.deinit ()
+        p_lbt = local ensureUcdFile ctx (cache_dir.slice ()) "auxiliary/LineBreakTest.txt" "LineBreakTest.txt"
+        defer p_lbt.deinit ()
+
+        ;; Build full script registry from PropertyValueAliases.txt (`sc ; short ; full`).
+        ctx.log "Building Unicode 18.0.0 script registry..."
+        script_names = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        defer do
+            sn_sl = script_names.slice ()
+            si = local USize 0
+            while si < sn_sl.len.
+                sn_sl[si].deinit ()
+                si <- si + 1
+            script_names.deinit ()
+        script_aliases = local (/mem/ArrayList R ScriptAlias).empty
+        defer script_aliases.deinit ()
+        script_tags = local [U8 ' '] ** 1024
+        next_script_id = local U8 48
+
+        pva_data = /fs/readFile R (p_pva.slice ())
+        defer when pva_data.len > 0. /mem/free pva_data
+        pva_pos = local USize 0
+        while nextLine pva_data @pva_pos is val raw_line.
+            line = stripComment raw_line
+            when line.len == 0. continue
+            prop_k = /str/trim (fieldAt line 0)
+            unless /str/eql prop_k "sc". continue
+            short_c = /str/trim (fieldAt line 1)
+            full_n = /str/trim (fieldAt line 2)
+            when short_c.len != 4 or full_n.len == 0. continue
+            ;; Skip meta-alias Katakana_Or_Hiragana (`Hrkt`), which is not assigned in Scripts.txt.
+            when /str/eql short_c "Hrkt". continue
+            sid = match fixedScriptId full_n.
+                val f => f
+                null => do
+                    cur: U8 = next_script_id
+                    next_script_id <- cur + 1
+                    cur
+            base_off = USize sid * 4
+            script_tags[base_off] <- short_c[0]
+            script_tags[base_off + 1] <- short_c[1]
+            script_tags[base_off + 2] <- short_c[2]
+            script_tags[base_off + 3] <- short_c[3]
+
+            sa = local ScriptAlias{ .id = sid }
+            sa.code[0] <- short_c[0]
+            sa.code[1] <- short_c[1]
+            sa.code[2] <- short_c[2]
+            sa.code[3] <- short_c[3]
+            script_aliases.append sa
+
+            owned_name = local (/mem/ArrayList R U8).empty
+            owned_name.appendSlice full_n
+            script_names.append owned_name
+
+        ;; Allocate flat per-codepoint property arrays across 0..0x10FFFF.
+        bidi_arr = /mem/allocZeroed R U8 max_cp
+        defer /mem/free bidi_arr
+        lb_sc_arr = /mem/allocZeroed R U16 max_cp
+        defer /mem/free lb_sc_arr
+        shape_arr = /mem/allocZeroed R U16 max_cp
+        defer /mem/free shape_arr
+
+        ;; Parse DerivedBidiClass.txt (honoring `# @missing:` defaults before explicit ranges).
+        ctx.log "Parsing DerivedBidiClass, BidiBrackets, and BidiMirroring..."
+        bidi_data = /fs/readFile R (p_bidi.slice ())
+        defer when bidi_data.len > 0. /mem/free bidi_data
+        bpos = local USize 0
+        while nextLine bidi_data @bpos is val raw_line.
+            trimmed = /str/trim raw_line
+            when /str/startsWith trimmed "# @missing:".
+                rest = /str/trim trimmed[11 ..< trimmed.len]
+                when /str/indexOfByte rest (U8 ';') is val semi.
+                    when parseCpRange rest[0 ..< semi] is val rng.
+                        when parseBidiClass (/str/trim rest[semi + 1 ..< rest.len]) is val bc.
+                            setRangeU8 bidi_arr rng.lo rng.hi 0x1F bc
+        bpos <- 0
+        while nextLine bidi_data @bpos is val raw_line.
+            line = stripComment raw_line
+            when line.len == 0. continue
+            semi = /str/indexOfByte line (U8 ';') orelse continue
+            rng = parseCpRange line[0 ..< semi] orelse continue
+            when parseBidiClass (/str/trim line[semi + 1 ..< line.len]) is val bc.
+                setRangeU8 bidi_arr rng.lo rng.hi 0x1F bc
+
+        ;; Parse BidiBrackets.txt (type bits 5..6 + sorted pair table).
+        bracket_pairs = local (/mem/ArrayList R PairEntry).empty
+        defer bracket_pairs.deinit ()
+        bbrk_data = /fs/readFile R (p_bbrk.slice ())
+        defer when bbrk_data.len > 0. /mem/free bbrk_data
+        pos = local USize 0
+        while nextLine bbrk_data @pos is val raw_line.
+            line = stripComment raw_line
+            when line.len == 0. continue
+            cp = parseHexU32 (fieldAt line 0) orelse continue
+            paired = parseHexU32 (fieldAt line 1) orelse continue
+            btype_s = /str/trim (fieldAt line 2)
+            btype: U8 = if /str/eql btype_s "o". 1
+                else if /str/eql btype_s "c". 2
+                else 0
+            when btype != 0 and USize cp < max_cp.
+                bidi_arr[USize cp] <- (bidi_arr[USize cp] band bnot U8 3 bshl 5) bor (btype bshl 5)
+                bracket_pairs.append PairEntry{ .cp = cp, .dst = paired }
+        sortPairs (bracket_pairs.slice ())
+
+        ;; Parse BidiMirroring.txt (bit 7 + sorted mirroring table).
+        mirror_pairs = local (/mem/ArrayList R PairEntry).empty
+        defer mirror_pairs.deinit ()
+        bmir_data = /fs/readFile R (p_bmir.slice ())
+        defer when bmir_data.len > 0. /mem/free bmir_data
+        pos <- 0
+        while nextLine bmir_data @pos is val raw_line.
+            line = stripComment raw_line
+            when line.len == 0. continue
+            cp = parseHexU32 (fieldAt line 0) orelse continue
+            dst = parseHexU32 (fieldAt line 1) orelse continue
+            when USize cp < max_cp.
+                bidi_arr[USize cp] <- bidi_arr[USize cp] bor 0x80
+                mirror_pairs.append PairEntry{ .cp = cp, .dst = dst }
+        sortPairs (mirror_pairs.slice ())
+
+        ;; Parse LineBreak.txt (file explicitly lists all reserved ID/PR ranges; everything else defaults to XX=0).
+        ctx.log "Parsing LineBreak, EastAsianWidth, emoji-data, Scripts, and ScriptExtensions..."
+
+        lb_data = /fs/readFile R (p_lb.slice ())
+        defer when lb_data.len > 0. /mem/free lb_data
+        pos <- 0
+        while nextLine lb_data @pos is val raw_line.
+            line = stripComment raw_line
+            when line.len == 0. continue
+            semi = /str/indexOfByte line (U8 ';') orelse continue
+            rng = parseCpRange line[0 ..< semi] orelse continue
+            lbc = parseLineBreak (/str/trim line[semi + 1 ..< line.len])
+            setRangeU16 lb_sc_arr rng.lo rng.hi 0x3F lbc
+
+        ;; EastAsianWidth F/W/H bit (bit 14 of lb_sc_arr) for UAX #14 LB30 East Asian rules.
+        eaw_data = /fs/readFile R (p_eaw.slice ())
+        defer when eaw_data.len > 0. /mem/free eaw_data
+        pos <- 0
+        while nextLine eaw_data @pos is val raw_line.
+            line = stripComment raw_line
+            when line.len == 0. continue
+            semi = /str/indexOfByte line (U8 ';') orelse continue
+            rng = parseCpRange line[0 ..< semi] orelse continue
+            ew = /str/trim line[semi + 1 ..< line.len]
+            when /str/eql ew "F" or /str/eql ew "W" or /str/eql ew "H".
+                setRangeU16 lb_sc_arr rng.lo rng.hi (U16 1 bshl 14) (U16 1 bshl 14)
+
+        ;; Extended_Pictographic bit (bit 14 of shape_arr) for UAX #14 LB30b.
+        emoji_data = /fs/readFile R (p_emoji.slice ())
+        defer when emoji_data.len > 0. /mem/free emoji_data
+        pos <- 0
+        while nextLine emoji_data @pos is val raw_line.
+            line = stripComment raw_line
+            when line.len == 0. continue
+            semi = /str/indexOfByte line (U8 ';') orelse continue
+            rng = parseCpRange line[0 ..< semi] orelse continue
+            prop = /str/trim line[semi + 1 ..< line.len]
+            when /str/eql prop "Extended_Pictographic".
+                setRangeU16 shape_arr rng.lo rng.hi (U16 1 bshl 14) (U16 1 bshl 14)
+
+        ;; Parse Scripts.txt into bits 6..13 of lb_sc_arr.
+        sc_data = /fs/readFile R (p_sc.slice ())
+        defer when sc_data.len > 0. /mem/free sc_data
+        pos <- 0
+        while nextLine sc_data @pos is val raw_line.
+            line = stripComment raw_line
+            when line.len == 0. continue
+            semi = /str/indexOfByte line (U8 ';') orelse continue
+            rng = parseCpRange line[0 ..< semi] orelse continue
+            sid = U16 (lookupScriptByFull @script_names @script_aliases (/str/trim line[semi + 1 ..< line.len]))
+            setRangeU16 lb_sc_arr rng.lo rng.hi (U16 0xFF bshl 6) (sid bshl 6)
+
+        ;; Parse ScriptExtensions.txt into bit 15 + sorted sparse table.
+        ext_entries = local (/mem/ArrayList R ExtEntry).empty
+        defer ext_entries.deinit ()
+        ext_data_buf = local (/mem/ArrayList R U8).empty
+        defer ext_data_buf.deinit ()
+        scx_data = /fs/readFile R (p_scx.slice ())
+        defer when scx_data.len > 0. /mem/free scx_data
+        pos <- 0
+        while nextLine scx_data @pos is val raw_line.
+            line = stripComment raw_line
+            when line.len == 0. continue
+            semi = /str/indexOfByte line (U8 ';') orelse continue
+            rng = parseCpRange line[0 ..< semi] orelse continue
+            codes = /str/trim line[semi + 1 ..< line.len]
+            off = /instr/castWrap U16 (ext_data_buf.len ())
+            cnt = local U8 0
+            ci = local USize 0
+            while ci < codes.len.
+                while ci < codes.len and codes[ci] == ' '. ci <- ci + 1
+                st: USize = ci
+                while ci < codes.len and codes[ci] != ' '. ci <- ci + 1
+                when ci - st == 4.
+                    sid = lookupScriptByShort @script_aliases codes[st ..< ci]
+                    ext_data_buf.append sid
+                    cnt <- cnt + 1
+            when cnt > 0.
+                c = local rng.lo
+                while c <= rng.hi and USize c < max_cp.
+                    lb_sc_arr[USize c] <- lb_sc_arr[USize c] bor (U16 1 bshl 15)
+                    ext_entries.append ExtEntry{ .cp = c, .off = off, .len = cnt }
+                    c <- c + 1
+        sortExtEntries (ext_entries.slice ())
+
+        ;; Parse ArabicShaping.txt (`cp ; name ; joining_type ; joining_group`).
+        ctx.log "Parsing ArabicShaping, IndicSyllabicCategory, and IndicPositionalCategory..."
+        ;; Default transparent joining type (`T` = 5) for Mn/Me/Cf codepoints per Unicode spec.
+        ci = local USize 0
+        while ci < max_cp.
+            gc = /unicode/generalCategory (/instr/castWrap U32 ci)
+            when gc == .mn or gc == .me or gc == .cf.
+                shape_arr[ci] <- (shape_arr[ci] band bnot U16 7) bor 5
+            ci <- ci + 1
+
+        jg_entries = local (/mem/ArrayList R ByteEntry).empty
+        defer jg_entries.deinit ()
+        arab_data = /fs/readFile R (p_arab.slice ())
+        defer when arab_data.len > 0. /mem/free arab_data
+        pos <- 0
+        while nextLine arab_data @pos is val raw_line.
+            line = stripComment raw_line
+            when line.len == 0. continue
+            cp = parseHexU32 (fieldAt line 0) orelse continue
+            when USize cp >= max_cp. continue
+            jt = parseJoiningType (/str/trim (fieldAt line 2))
+            shape_arr[USize cp] <- (shape_arr[USize cp] band bnot U16 7) bor jt
+            jg_s = /str/trim (fieldAt line 3)
+            jg: U8 = if /str/eql jg_s "ALAPH". 1
+                else if /str/eql jg_s "DALATH RISH". 2
+                else 0
+            when jg != 0.
+                shape_arr[USize cp] <- shape_arr[USize cp] bor (U16 1 bshl 15)
+                jg_entries.append ByteEntry{ .cp = cp, .val_ = jg }
+        ;; U+200D ZWJ is Join_Causing (`C` = 1), U+200C ZWNJ is Non_Joining (`U` = 0).
+        shape_arr[0x200D] <- (shape_arr[0x200D] band bnot U16 7) bor 1
+        shape_arr[0x200C] <- shape_arr[0x200C] band bnot U16 7
+        sortByteEntries (jg_entries.slice ())
+
+        ;; Parse IndicSyllabicCategory.txt into bits 3..8 of shape_arr.
+        isyl_data = /fs/readFile R (p_isyl.slice ())
+        defer when isyl_data.len > 0. /mem/free isyl_data
+        pos <- 0
+        while nextLine isyl_data @pos is val raw_line.
+            line = stripComment raw_line
+            when line.len == 0. continue
+            semi = /str/indexOfByte line (U8 ';') orelse continue
+            rng = parseCpRange line[0 ..< semi] orelse continue
+            cat = parseIndicSyl (/str/trim line[semi + 1 ..< line.len])
+            setRangeU16 shape_arr rng.lo rng.hi (U16 0x3F bshl 3) (cat bshl 3)
+
+        ;; Parse IndicPositionalCategory.txt into bits 9..12 of shape_arr.
+        ipos_data = /fs/readFile R (p_ipos.slice ())
+        defer when ipos_data.len > 0. /mem/free ipos_data
+        pos <- 0
+        while nextLine ipos_data @pos is val raw_line.
+            line = stripComment raw_line
+            when line.len == 0. continue
+            semi = /str/indexOfByte line (U8 ';') orelse continue
+            rng = parseCpRange line[0 ..< semi] orelse continue
+            pcat = parseIndicPos (/str/trim line[semi + 1 ..< line.len])
+            setRangeU16 shape_arr rng.lo rng.hi (U16 0x0F bshl 9) (pcat bshl 9)
+
+        ;; Compress and write all binary tables into `src/text/ucd_data/`.
+        ctx.log "Compressing 3-stage UCD tries and sparse side tables..."
+        data_dir = local ctx.path "src/text/ucd_data"
+        defer data_dir.deinit ()
+        /fs/mkdir R (data_dir.slice ())
+
+        compressAndWriteTrieU8 ctx (data_dir.slice ()) "bidi_top.bin" "bidi_mid.bin" "bidi_leaf.bin" bidi_arr
+        compressAndWriteTrieU16 ctx (data_dir.slice ()) "lb_sc_top.bin" "lb_sc_mid.bin" "lb_sc_leaf.bin" lb_sc_arr
+        compressAndWriteTrieU16 ctx (data_dir.slice ()) "shape_top.bin" "shape_mid.bin" "shape_leaf.bin" shape_arr
+
+        packPairs = fun entries: ptr $Rp slice PairEntry -> /mem/ArrayList R U8
+            with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                b = local (/mem/ArrayList R U8).empty
+                unwind defer b.deinit ()
+                i = local USize 0
+                while i < entries.len.
+                    appendU32LE @b entries[i].cp
+                    appendU32LE @b entries[i].dst
+                    i <- i + 1
+                b
+
+        bbrk_bytes = local packPairs (bracket_pairs.slice ())
+        defer bbrk_bytes.deinit ()
+        writeBlob ctx (data_dir.slice ()) "bidi_brackets.bin" (bbrk_bytes.slice ())
+
+        bmir_bytes = local packPairs (mirror_pairs.slice ())
+        defer bmir_bytes.deinit ()
+        writeBlob ctx (data_dir.slice ()) "bidi_mirroring.bin" (bmir_bytes.slice ())
+
+        ext_idx_bytes = local (/mem/ArrayList R U8).empty
+        defer ext_idx_bytes.deinit ()
+        ee_sl = ext_entries.slice ()
+        ei = local USize 0
+        while ei < ee_sl.len.
+            appendU32LE @ext_idx_bytes ee_sl[ei].cp
+            appendU16LE @ext_idx_bytes ee_sl[ei].off
+            ext_idx_bytes.append ee_sl[ei].len
+            ext_idx_bytes.append 0
+            ei <- ei + 1
+        writeBlob ctx (data_dir.slice ()) "script_ext_idx.bin" (ext_idx_bytes.slice ())
+        writeBlob ctx (data_dir.slice ()) "script_ext_data.bin" (ext_data_buf.slice ())
+
+        jg_bytes = local (/mem/ArrayList R U8).empty
+        defer jg_bytes.deinit ()
+        jg_sl = jg_entries.slice ()
+        ji = local USize 0
+        while ji < jg_sl.len.
+            packed = (jg_sl[ji].cp band 0xFFFFFF) bor (U32 jg_sl[ji].val_ bshl 24)
+            appendU32LE @jg_bytes packed
+            ji <- ji + 1
+        writeBlob ctx (data_dir.slice ()) "joining_group.bin" (jg_bytes.slice ())
+
+        writeBlob ctx (data_dir.slice ()) "script_tags.bin" script_tags[0 ..< 1024]
+        ctx.log "Generated compact Unicode 18.0.0 UCD binary tables in src/text/ucd_data/"

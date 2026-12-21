@@ -1,0 +1,327 @@
+;;; Analytical anti-aliased horizontal scanline coverage rasterizer (`~/font/raster`).
+;;;
+;;; Flattens quadratic and cubic Bezier glyph outlines adaptively in device pixel space
+;;; and accumulates exact signed fractional area coverage per pixel (non-zero winding rule),
+;;; producing crisp `R8` (`0..=255`) alpha bitmaps with optional subpixel X shift.
+
+ttf = ~/font/ttf
+
+;;; Rasterized single-channel `R8` glyph bitmap and integer baseline placement offsets.
+public RasterizedGlyph = fun R: Region -> Type. newtype struct {
+    ;;; Bitmap width in pixels.
+    .width: U32 = 0
+    ;;; Bitmap height in pixels.
+    .height: U32 = 0
+    ;;; Horizontal offset in pixels from the glyph origin to the left edge of the bitmap.
+    .bearing_x: I32 = 0
+    ;;; Vertical offset in pixels from the baseline to the top edge of the bitmap (positive upward).
+    .bearing_y: I32 = 0
+    ;;; Tightly packed row-major `width * height` alpha coverage bytes (`0..=255`).
+    .pixels: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+} with
+    ;;; Empty zero-sized glyph bitmap.
+    empty = Self{}
+
+    ;;; Release pixel buffer memory.
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+        self.pixels.deinit ()
+
+private Edge = struct {
+    .x0: F32 = 0.0
+    .y0: F32 = 0.0
+    .x1: F32 = 0.0
+    .y1: F32 = 0.0
+    .dir: F32 = 1.0
+}
+
+private addSegment = fun
+    edges: ptr $Re (/mem/ArrayList $R Edge)
+    ax: F32
+    ay: F32
+    bx: F32
+    by: F32
+-> () with [/mem/ReadWrite Re, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    dy = by - ay
+    when /math/abs dy < 0.000001. return
+    if ay < by.
+        edges.append Edge{ .x0 = ax, .y0 = ay, .x1 = bx, .y1 = by, .dir = 1.0 }
+    else
+        edges.append Edge{ .x0 = bx, .y0 = by, .x1 = ax, .y1 = ay, .dir = -1.0 }
+
+private flattenQuad = fun
+    edges: ptr $Re (/mem/ArrayList $R Edge)
+    x0: F32
+    y0: F32
+    cx: F32
+    cy: F32
+    x1: F32
+    y1: F32
+    depth: U8
+-> () with [/mem/ReadWrite Re, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    mx = (x0 + 2.0 * cx + x1) * 0.25
+    my = (y0 + 2.0 * cy + y1) * 0.25
+    dx = (x0 + x1) * 0.5 - mx
+    dy = (y0 + y1) * 0.5 - my
+    ;; 0.25 px flatness tolerance (squared threshold = 0.0625).
+    when dx * dx + dy * dy <= 0.0625 or depth >= 10.
+        addSegment edges x0 y0 x1 y1
+        return
+    q0x = (x0 + cx) * 0.5
+    q0y = (y0 + cy) * 0.5
+    q1x = (cx + x1) * 0.5
+    q1y = (cy + y1) * 0.5
+    flattenQuad edges x0 y0 q0x q0y mx my (depth + 1)
+    flattenQuad edges mx my q1x q1y x1 y1 (depth + 1)
+
+private flattenCubic = fun
+    edges: ptr $Re (/mem/ArrayList $R Edge)
+    x0: F32
+    y0: F32
+    c1x: F32
+    c1y: F32
+    c2x: F32
+    c2y: F32
+    x1: F32
+    y1: F32
+    depth: U8
+-> () with [/mem/ReadWrite Re, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    d1x = 3.0 * c1x - 2.0 * x0 - x1
+    d1y = 3.0 * c1y - 2.0 * y0 - y1
+    d2x = 3.0 * c2x - 2.0 * x1 - x0
+    d2y = 3.0 * c2y - 2.0 * y1 - y0
+    err = /math/max (d1x * d1x + d1y * d1y) (d2x * d2x + d2y * d2y)
+    ;; Flatness threshold `16 * tol^2` for tol = 0.25 px is 1.0.
+    when err <= 1.0 or depth >= 10.
+        addSegment edges x0 y0 x1 y1
+        return
+    p01x = (x0 + c1x) * 0.5
+    p01y = (y0 + c1y) * 0.5
+    p12x = (c1x + c2x) * 0.5
+    p12y = (c1y + c2y) * 0.5
+    p23x = (c2x + x1) * 0.5
+    p23y = (c2y + y1) * 0.5
+    p012x = (p01x + p12x) * 0.5
+    p012y = (p01y + p12y) * 0.5
+    p123x = (p12x + p23x) * 0.5
+    p123y = (p12y + p23y) * 0.5
+    midx = (p012x + p123x) * 0.5
+    midy = (p012y + p123y) * 0.5
+    flattenCubic edges x0 y0 p01x p01y p012x p012y midx midy (depth + 1)
+    flattenCubic edges midx midy p123x p123y p23x p23y x1 y1 (depth + 1)
+
+;;; Accumulate exact signed trapezoid coverage for a monotonic edge clip within scanline `[row_y, row_y + 1]`.
+private rasterizeEdgeSpan = fun
+    cover: ptr $Rc slice F32
+    area: ptr $Ra slice F32
+    w: USize
+    ax: F32
+    ay: F32
+    bx: F32
+    by: F32
+    dir: F32
+-> () with [/mem/ReadWrite Rc, /mem/ReadWrite Ra].
+    dy = by - ay
+    when dy <= 0.000001. return
+    dx = bx - ax
+    ;; Fast path when edge stays inside a single pixel column.
+    xa = /math/min ax bx
+    xb = /math/max ax bx
+    col_a = /instr/floatToIntSat I32 (/math/floor xa)
+    col_b = /instr/floatToIntSat I32 (/math/floor xb)
+    when col_a == col_b.
+        if col_a < 0.
+            area[0] <- area[0] + dir * dy
+        else when /refl/convert USize col_a < w.
+            cidx = /refl/convert USize col_a
+            col_f = /refl/convert F32 col_a
+            mid_x = (ax + bx) * 0.5 - col_f
+            cover[cidx] <- cover[cidx] + dir * dy * (1.0 - mid_x)
+            when cidx + 1 < w.
+                area[cidx + 1] <- area[cidx + 1] + dir * dy
+        return
+
+    ;; General multi-column crossing: step across each pixel column boundary along the segment.
+    inv_dx = 1.0 / dx
+    step_right = dx > 0.0
+    cur_x = local ax
+    cur_y = local ay
+    cur_col = local /instr/floatToIntSat I32 (/math/floor ax)
+    end_col = /instr/floatToIntSat I32 (/math/floor bx)
+    ;; Guard against floating rounding when starting exactly on a column boundary moving left.
+    when not step_right and cur_x == /refl/convert F32 cur_col.
+        cur_col <- cur_col - 1
+
+    iters = local U32 0
+    while iters < 4096.
+        iters <- iters + 1
+        next_x = if step_right.
+            /math/min bx (/refl/convert F32 (cur_col + 1))
+        else
+            /math/max bx (/refl/convert F32 cur_col)
+        t = /math/clamp ((next_x - ax) * inv_dx) 0.0 1.0
+        next_y = ay + t * dy
+        seg_dy = next_y - cur_y
+        when seg_dy > 0.0.
+            if cur_col < 0.
+                area[0] <- area[0] + dir * seg_dy
+            else when /refl/convert USize cur_col < w.
+                cidx = /refl/convert USize cur_col
+                col_f = /refl/convert F32 cur_col
+                mid_x = (cur_x + next_x) * 0.5 - col_f
+                cover[cidx] <- cover[cidx] + dir * seg_dy * (1.0 - mid_x)
+                when cidx + 1 < w.
+                    area[cidx + 1] <- area[cidx + 1] + dir * seg_dy
+        when next_x == bx or cur_col == end_col. break
+        cur_x <- next_x
+        cur_y <- next_y
+        cur_col <- if step_right. cur_col + 1 else cur_col - 1
+
+;;; Rasterize a `GlyphOutline` (in Y-up design units) at `scale = font_size / units_per_em` and subpixel `sub_x`.
+public rasterizeOutline = fun
+    R: Region
+    outline: ptr $Ro (ttf/GlyphOutline $Rsrc)
+    scale: F32
+    sub_x: F32
+-> RasterizedGlyph R with [/mem/Read Ro, /mem/Read Rsrc, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (RasterizedGlyph R).empty
+    unwind defer out.deinit ()
+    cmds = outline.cmds.slice ()
+    when cmds.len == 0 or scale <= 0.0. return out
+
+    ;; Flatten all contours into device-space Y-down edges (`y_dev = -y_font * scale`).
+    edges = local (/mem/ArrayList R Edge).empty
+    defer edges.deinit ()
+    pen_x = local F32 0.0
+    pen_y = local F32 0.0
+    start_x = local F32 0.0
+    start_y = local F32 0.0
+    has_start = local false
+
+    ci = local USize 0
+    while ci < cmds.len.
+        match cmds[ci].
+            .move_to p => do
+                px = p.x * scale + sub_x
+                py = -p.y * scale
+                pen_x <- px
+                pen_y <- py
+                start_x <- px
+                start_y <- py
+                has_start <- true
+            .line_to p => do
+                nx = p.x * scale + sub_x
+                ny = -p.y * scale
+                addSegment @edges pen_x pen_y nx ny
+                pen_x <- nx
+                pen_y <- ny
+            .quad_to q => do
+                cx = q.cx * scale + sub_x
+                cy = -q.cy * scale
+                nx = q.x * scale + sub_x
+                ny = -q.y * scale
+                flattenQuad @edges pen_x pen_y cx cy nx ny 0
+                pen_x <- nx
+                pen_y <- ny
+            .cubic_to c => do
+                c1x = c.c1x * scale + sub_x
+                c1y = -c.c1y * scale
+                c2x = c.c2x * scale + sub_x
+                c2y = -c.c2y * scale
+                nx = c.x * scale + sub_x
+                ny = -c.y * scale
+                flattenCubic @edges pen_x pen_y c1x c1y c2x c2y nx ny 0
+                pen_x <- nx
+                pen_y <- ny
+            .close => do
+                when has_start.
+                    addSegment @edges pen_x pen_y start_x start_y
+                    pen_x <- start_x
+                    pen_y <- start_y
+                    has_start <- false
+        ci <- ci + 1
+
+    esl = edges.slice ()
+    when esl.len == 0. return out
+
+    ;; Compute tight integer pixel bounding box across flattened device edges.
+    min_x = local esl[0].x0
+    max_x = local esl[0].x0
+    min_y = local esl[0].y0
+    max_y = local esl[0].y0
+    ei = local USize 0
+    while ei < esl.len.
+        e = esl[ei]
+        min_x <- /math/min min_x (/math/min e.x0 e.x1)
+        max_x <- /math/max max_x (/math/max e.x0 e.x1)
+        min_y <- /math/min min_y (/math/min e.y0 e.y1)
+        max_y <- /math/max max_y (/math/max e.y0 e.y1)
+        ei <- ei + 1
+
+    ix0 = /instr/floatToIntSat I32 (/math/floor min_x)
+    iy0 = /instr/floatToIntSat I32 (/math/floor min_y)
+    ix1 = /instr/floatToIntSat I32 (/math/ceil max_x)
+    iy1 = /instr/floatToIntSat I32 (/math/ceil max_y)
+    when ix1 <= ix0 or iy1 <= iy0. return out
+
+    w = /refl/convert USize (ix1 - ix0)
+    h = /refl/convert USize (iy1 - iy0)
+    out.width <- /instr/castWrap U32 w
+    out.height <- /instr/castWrap U32 h
+    out.bearing_x <- ix0
+    out.bearing_y <- -iy0
+
+    out.pixels.ensureCapacity (w * h)
+    cover = /mem/allocZeroed R F32 w
+    defer /mem/free cover
+    area = /mem/allocZeroed R F32 w
+    defer /mem/free area
+
+    ox = /refl/convert F32 ix0
+    oy = /refl/convert F32 iy0
+
+    row = local USize 0
+    while row < h.
+        x = local USize 0
+        while x < w.
+            cover[x] <- 0.0
+            area[x] <- 0.0
+            x <- x + 1
+
+        y_top = oy + /refl/convert F32 row
+        y_bot = y_top + 1.0
+
+        ei <- 0
+        while ei < esl.len.
+            e = esl[ei]
+            when e.y1 > y_top and e.y0 < y_bot.
+                cy0 = /math/max e.y0 y_top
+                cy1 = /math/min e.y1 y_bot
+                inv_dy = 1.0 / (e.y1 - e.y0)
+                cx0 = e.x0 + (cy0 - e.y0) * inv_dy * (e.x1 - e.x0) - ox
+                cx1 = e.x0 + (cy1 - e.y0) * inv_dy * (e.x1 - e.x0) - ox
+                rasterizeEdgeSpan cover area w cx0 (cy0 - y_top) cx1 (cy1 - y_top) e.dir
+            ei <- ei + 1
+
+        acc = local F32 0.0
+        x <- 0
+        while x < w.
+            acc <- acc + area[x]
+            cov = /math/clamp (/math/abs (acc + cover[x])) 0.0 1.0
+            byte_v = /instr/floatToIntSat U8 (/math/round (cov * 255.0))
+            out.pixels.append byte_v
+            x <- x + 1
+        row <- row + 1
+    out
+
+;;; Convenience wrapper extracting `gid`'s outline from `face` and rasterizing at `font_size` and `sub_x`.
+public rasterizeGlyph = fun
+    R: Region
+    face: ptr $Rf (ttf/FontFace $Rsrc)
+    gid: U32
+    font_size: F32
+    sub_x: F32
+-> RasterizedGlyph R with [/mem/Read Rf, /mem/Read Rsrc, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    outline = local face.glyphOutline R gid
+    defer outline.deinit ()
+    scale = font_size / /refl/convert F32 face.units_per_em
+    rasterizeOutline R @outline scale sub_x

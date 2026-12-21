@@ -1,0 +1,35 @@
+;;; Public `/slate/text` facade for Unicode layout algorithms and pure-Tess OpenType shaping.
+
+public types = ~/text/types
+public ucd = ~/text/ucd
+public bidi = ~/text/bidi
+public linebreak = ~/text/linebreak
+public script = ~/text/script
+public ot_tables = ~/text/ot_tables
+public shape_buffer = ~/text/buffer
+public gsub = ~/text/gsub
+public gpos = ~/text/gpos
+public shape_normalize = ~/text/shape_normalize
+public shape_arabic = ~/text/shape_arabic
+public shape_indic = ~/text/shape_indic
+public shape_use = ~/text/shape_use
+public shaper = ~/text/shaper
+
+public Direction = ~/text/types/Direction
+public ResolvedDirection = ~/text/types/ResolvedDirection
+public BidiClass = ~/text/types/BidiClass
+public LineBreakClass = ~/text/types/LineBreakClass
+public BreakKind = ~/text/types/BreakKind
+public Script = ~/text/types/Script
+public FontId = ~/text/types/FontId
+public FontMetrics = ~/text/types/FontMetrics
+public OtTag = ~/text/types/OtTag
+public otTag = ~/text/types/otTag
+public GlyphFlags = ~/text/types/GlyphFlags
+public ShapedGlyph = ~/text/types/ShapedGlyph
+public ShapedGlyphUnits = ~/text/types/ShapedGlyphUnits
+public ShapeRunRequest = ~/text/types/ShapeRunRequest
+public TextShaper = ~/text/types/TextShaper
+public FontRegistry = ~/text/shaper/FontRegistry
+public shapeFaceUnits = ~/text/shaper/shapeFaceUnits
+public shapeFaceScaled = ~/text/shaper/shapeFaceScaled

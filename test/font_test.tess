@@ -1,0 +1,107 @@
+;;; Freestanding unit tests for `/slate/font` (rasterizer, skyline atlas, baked & default font, TTF parser).
+
+font = ~/font
+ttf = ~/font/ttf
+raster = ~/font/raster
+atlas = ~/font/atlas
+default_font = ~/font/default_font
+types = ~/text/types
+
+private test_heap = shared (array 1048576 U8) undefined
+
+private withHeap = fun body: fun () -> () with [
+    /mem/Alloc 'Shared
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+] -> ()
+    with [/mem/ReadWrite 'Shared, /ctrl/Err].
+        fl = local (/mem/FreeListAllocator 'Shared).empty
+        /testing/expect. fl.initSlice test_heap[0 ..< 1048576]
+        fl.run body
+
+test default_font_metrics_and_shaping = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        st = local (default_font/DefaultFontStorage 'Shared).build ()
+        defer st.deinit ()
+        bf = local st.asBakedFont ()
+        m = bf.metricsAt 16.0
+        /testing/expect. m.ascent == 14.0
+        /testing/expect. m.descent == -2.0
+
+        glyphs = local (/mem/ArrayList 'Shared types/ShapedGlyph).empty
+        defer glyphs.deinit ()
+        bf.shapeText 16.0 0.0 "Hi" 0 @glyphs
+        gsl = glyphs.slice ()
+        /testing/expectEqual (USize 2) gsl.len
+        /testing/expect. gsl[0].x_advance == 16.0
+        /testing/expectEqual (U32 0) gsl[0].cluster
+        /testing/expectEqual (U32 1) gsl[1].cluster
+
+test analytical_scanline_square_coverage = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        ;; Axis-aligned 10x10 square in Y-up coordinates: x in [0, 10], y in [0, 10].
+        ol = local (ttf/GlyphOutline 'Shared).empty
+        defer ol.deinit ()
+        ol.cmds.append ttf/OutlineCmd{ .move_to = { .x = 0.0, .y = 0.0 } }
+        ol.cmds.append ttf/OutlineCmd{ .line_to = { .x = 10.0, .y = 0.0 } }
+        ol.cmds.append ttf/OutlineCmd{ .line_to = { .x = 10.0, .y = 10.0 } }
+        ol.cmds.append ttf/OutlineCmd{ .line_to = { .x = 0.0, .y = 10.0 } }
+        ol.cmds.append ttf/OutlineCmd{ .close }
+
+        rg = local raster/rasterizeOutline 'Shared @ol 1.0 0.0
+        defer rg.deinit ()
+        /testing/expectEqual (U32 10) rg.width
+        /testing/expectEqual (U32 10) rg.height
+        /testing/expectEqual (I32 0) rg.bearing_x
+        /testing/expectEqual (I32 10) rg.bearing_y
+        px = rg.pixels.slice ()
+        /testing/expectEqual (USize 100) px.len
+        sum = local U32 0
+        i = local USize 0
+        while i < px.len.
+            /testing/expectEqual (U8 255) px[i]
+            sum <- sum + U32 px[i]
+            i <- i + 1
+        /testing/expectEqual (U32 25500) sum
+
+        ;; Half-pixel shifted 4x4 square should conserve total coverage area (16 * 255 = 4080).
+        ol2 = local (ttf/GlyphOutline 'Shared).empty
+        defer ol2.deinit ()
+        ol2.cmds.append ttf/OutlineCmd{ .move_to = { .x = 0.0, .y = 0.0 } }
+        ol2.cmds.append ttf/OutlineCmd{ .line_to = { .x = 4.0, .y = 0.0 } }
+        ol2.cmds.append ttf/OutlineCmd{ .line_to = { .x = 4.0, .y = 4.0 } }
+        ol2.cmds.append ttf/OutlineCmd{ .line_to = { .x = 0.0, .y = 4.0 } }
+        ol2.cmds.append ttf/OutlineCmd{ .close }
+
+        rg2 = local raster/rasterizeOutline 'Shared @ol2 1.0 0.5
+        defer rg2.deinit ()
+        /testing/expectEqual (U32 5) rg2.width
+        /testing/expectEqual (U32 4) rg2.height
+        px2 = rg2.pixels.slice ()
+        sum2 = local U32 0
+        i <- 0
+        while i < px2.len.
+            sum2 <- sum2 + U32 px2[i]
+            i <- i + 1
+        ;; Edge columns have ~128 coverage (0.5 * 255 = 127.5 -> 128), so total is within 8 of 4080.
+        /testing/expect. sum2 >= 4072 and sum2 <= 4088
+
+test skyline_atlas_pack_grow_and_dirty_rect = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        at = local (atlas/GlyphAtlas 'Shared).init 64 256
+        defer at.deinit ()
+        /testing/expect. at.takeDirtyRect () != null
+        /testing/expect. at.takeDirtyRect () == null
+
+        tile = local [U8 200] ** 900
+        ;; Insert 6 30x30 glyphs, forcing dynamic atlas growth from 64x64 to 128x128.
+        k = local U32 0
+        while k < 6.
+            key = atlas/GlyphKey{ .font_id = 1, .glyph_id = k, .px_size_q4 = 64, .subpixel_bin = 0 }
+            entry = at.insertBitmap key 30 30 0 28 false tile[0 ..< 900]
+            /testing/expect. entry != null
+            /testing/expect. at.get key != null
+            k <- k + 1
+        /testing/expect. at.width >= 128 or at.height >= 128
+        /testing/expect. at.generation >= 2
+        /testing/expect. at.takeDirtyRect () != null

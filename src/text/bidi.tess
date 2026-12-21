@@ -1,0 +1,765 @@
+;;; Full Unicode 18.0.0 UAX #9 Bidirectional Algorithm (BiDi) in pure Tess.
+;;;
+;;; Implements P2-P3 paragraph base direction, X1-X10 explicit embeddings/overrides/isolates
+;;; (up to max depth 125) and isolating run sequences, W1-W7 weak types, BD16/N0 paired
+;;; brackets with canonical equivalence, N1-N2 neutrals, I1-I2 implicit levels, L1 line-end
+;;; whitespace/isolate resets, L2 visual run reordering, and L4 glyph mirroring.
+
+types = ~/text/types
+ucd = ~/text/ucd
+
+;;; Maximum explicit embedding/isolate depth mandated by UAX #9 (`125`).
+public max_depth : U8 = 125
+
+;;; Sentinel level indicating a character removed by UAX #9 Rule X9 (`RLE`/`LRE`/`RLO`/`LRO`/`PDF`/`BN`).
+public level_removed : U8 = 0xFF
+
+private OverrideStatus = enum [/attr/backing U8] {
+    .none = 0
+    .ltr = 1
+    .rtl = 2
+}
+
+private StatusEntry = struct {
+    .level: U8 = 0
+    .override: OverrideStatus = .none
+    .isolate: Bool = false
+}
+
+private LevelRun = struct {
+    .start: USize = 0
+    .end: USize = 0
+    .level: U8 = 0
+    .next_run: I32 = -1
+    .is_continuation: Bool = false
+}
+
+private BracketPair = struct {
+    .open_pos: USize = 0
+    .close_pos: USize = 0
+}
+
+private OpenBracket = struct {
+    .pos: USize = 0
+    .close_cp: U32 = 0
+}
+
+;;; Visual run span used by UAX #9 Rule L2 reordering (supports text runs and `U+FFFC` inline-blocks).
+public VisualRunSpan = struct {
+    ;;; Caller-defined logical index of the run or inline-block.
+    .index: U32 = 0
+    ;;; Resolved UAX #9 embedding level of this run.
+    .level: U8 = 0
+}
+
+;;; Contiguous logical run of identical embedding level inside a resolved paragraph.
+public BidiRun = struct {
+    ;;; Inclusive start UTF-8 byte offset in the input paragraph.
+    .byte_start: USize = 0
+    ;;; Exclusive end UTF-8 byte offset in the input paragraph.
+    .byte_end: USize = 0
+    ;;; Inclusive start codepoint index in `BidiParagraph`.
+    .cp_start: USize = 0
+    ;;; Exclusive end codepoint index in `BidiParagraph`.
+    .cp_end: USize = 0
+    ;;; Resolved UAX #9 embedding level (even = LTR, odd = RTL).
+    .level: U8 = 0
+}
+
+;;; Resolved UAX #9 paragraph state retaining per-codepoint byte offsets, original classes, and levels.
+public BidiParagraph = fun R: Region -> Type. newtype struct {
+    ;;; Resolved paragraph base embedding level (`0` = LTR, `1` = RTL).
+    .para_level: U8 = 0
+    ;;; Decoded scalar codepoints in logical order (empty when resolved from raw `BidiClass` slice).
+    .cps: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+    ;;; Starting UTF-8 byte offset of each codepoint (length equals `levels.len ()`, plus trailing total byte len).
+    .byte_offsets: /mem/ArrayList R USize = (/mem/ArrayList R USize).empty
+    ;;; Original UCD `BidiClass` of each codepoint (needed for Rule L1 line resets).
+    .orig_classes: /mem/ArrayList R types/BidiClass = (/mem/ArrayList R types/BidiClass).empty
+    ;;; Resolved embedding level per codepoint (`level_removed` for X9-removed controls).
+    .levels: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+} with
+    ;;; Release all backing buffers owned by this paragraph.
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+        self.cps.deinit ()
+        self.byte_offsets.deinit ()
+        self.orig_classes.deinit ()
+        self.levels.deinit ()
+
+    ;;; Return the resolved base direction of the paragraph.
+    baseDirection = fun self: ptr $Rs Self -> types/ResolvedDirection with [/mem/Read Rs].
+        if self.para_level band 1 == 0. .ltr else .rtl
+
+    ;;; Return the number of codepoints in the paragraph.
+    len = fun self: ptr $Rs Self -> USize with [/mem/Read Rs].
+        self.levels.len ()
+
+    ;;; Return the resolved level slice across all codepoints.
+    levelSlice = fun self: ptr $Rs Self -> ptr R slice U8 with [/mem/Read Rs].
+        self.levels.slice ()
+
+private isRemovedX9 = fun bc: types/BidiClass -> Bool.
+    bc == .rle or bc == .lre or bc == .rlo or bc == .lro or bc == .pdf or bc == .bn
+
+private isIsolateInitiator = fun bc: types/BidiClass -> Bool.
+    bc == .lri or bc == .rli or bc == .fsi
+
+private isNeutralOrIsolate = fun bc: types/BidiClass -> Bool.
+    bc == .b or bc == .s or bc == .ws or bc == .on or bc == .fsi or bc == .lri or bc == .rli or bc == .pdi
+
+private canonicalBracketCp = fun cp: U32 -> U32.
+    if cp == 0x2329. 0x3008
+    else if cp == 0x232A. 0x3009
+    else cp
+
+private strongDirOf = fun bc: types/BidiClass -> types/BidiClass.
+    if bc == .l. .l
+    else if bc == .r or bc == .en or bc == .an. .r
+    else .on
+
+private firstStrongLevel = fun
+    classes: ptr $Rc slice types/BidiClass
+    start: USize
+    end: USize
+    stop_on_pdi: Bool
+-> U8 with [/mem/Read Rc].
+    depth = local USize 0
+    i = local start
+    while i < end.
+        c = classes[i]
+        if isIsolateInitiator c.
+            depth <- depth + 1
+        else if c == .pdi.
+            if depth > 0.
+                depth <- depth - 1
+            else when stop_on_pdi.
+                return 0
+        else when depth == 0.
+            when c == .l. return 0
+            when c == .r or c == .al. return 1
+        i <- i + 1
+    0
+
+private sortBracketPairs = fun buf: ptr $R slice BracketPair -> () with [/mem/ReadWrite R].
+    n = buf.len
+    when n <= 1. return
+    gap = local n bshr 1
+    while gap > 0.
+        i = local gap
+        while i < n.
+            tmp = buf[i]
+            j = local i
+            while j >= gap and buf[j - gap].open_pos > tmp.open_pos.
+                buf[j] <- buf[j - gap]
+                j <- j - gap
+            buf[j] <- tmp
+            i <- i + 1
+        gap <- gap bshr 1
+
+private resolveN0Brackets = fun
+    R: Region
+    seq: ptr $Rs slice USize
+    cur_types: ptr $Rt slice types/BidiClass
+    orig_types: ptr $Ro slice types/BidiClass
+    cps: ptr $Rp slice U32
+    emb_dir: types/BidiClass
+    sos: types/BidiClass
+-> () with [
+    /mem/Read Rs
+    /mem/ReadWrite Rt
+    /mem/Read Ro
+    /mem/Read Rp
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when cps.len == 0 or seq.len < 2. return
+    ;; UAX #9 BD16 mandates a 63-element open-bracket stack; overflow aborts pair collection.
+    open_stack = local [OpenBracket{}] ** 63
+    stack_len = local USize 0
+    pairs = local (/mem/ArrayList R BracketPair).empty
+    defer pairs.deinit ()
+
+    i = local USize 0
+    while i < seq.len.
+        idx = seq[i]
+        when orig_types[idx] == .on and cur_types[idx] == .on.
+            cp = cps[idx]
+            bt = ucd/bidiBracketType cp
+            if bt == .open.
+                when stack_len >= 63. break
+                paired = ucd/bidiPairedBracket cp orelse 0
+                open_stack[stack_len] <- OpenBracket{ .pos = i, .close_cp = canonicalBracketCp paired }
+                stack_len <- stack_len + 1
+            else when bt == .close.
+                canon = canonicalBracketCp cp
+                k = local stack_len
+                while k > 0.
+                    k <- k - 1
+                    when open_stack[k].close_cp == canon.
+                        pairs.append BracketPair{ .open_pos = open_stack[k].pos, .close_pos = i }
+                        stack_len <- k
+                        break
+        i <- i + 1
+
+    p_sl = pairs.slice ()
+    when p_sl.len == 0. return
+    sortBracketPairs p_sl
+
+    opp_dir: types/BidiClass = if emb_dir == .l. .r else .l
+
+    pi = local USize 0
+    while pi < p_sl.len.
+        pair = p_sl[pi]
+        found_emb = local false
+        found_opp = local false
+        j = local pair.open_pos + 1
+        while j < pair.close_pos.
+            sd = strongDirOf cur_types[seq[j]]
+            if sd == emb_dir.
+                found_emb <- true
+                break
+            else when sd == opp_dir.
+                found_opp <- true
+            j <- j + 1
+
+        resolved = local types/BidiClass .on
+        if found_emb.
+            resolved <- emb_dir
+        else when found_opp.
+            ctx_dir = local sos
+            b = local pair.open_pos
+            while b > 0.
+                b <- b - 1
+                sd = strongDirOf cur_types[seq[b]]
+                when sd != .on.
+                    ctx_dir <- sd
+                    break
+            resolved <- ctx_dir
+
+        when resolved != .on.
+            cur_types[seq[pair.open_pos]] <- resolved
+            cur_types[seq[pair.close_pos]] <- resolved
+            ;; Propagate resolved bracket direction to immediately trailing original NSMs (UAX #9 N0).
+            m = local pair.open_pos + 1
+            while m < seq.len and orig_types[seq[m]] == .nsm.
+                cur_types[seq[m]] <- resolved
+                m <- m + 1
+            m <- pair.close_pos + 1
+            while m < seq.len and orig_types[seq[m]] == .nsm.
+                cur_types[seq[m]] <- resolved
+                m <- m + 1
+        pi <- pi + 1
+
+private resolveIrs = fun
+    R: Region
+    seq: ptr $Rs slice USize
+    cur_types: ptr $Rt slice types/BidiClass
+    orig_types: ptr $Ro slice types/BidiClass
+    cps: ptr $Rp slice U32
+    levels: ptr $Rl slice U8
+    emb_level: U8
+    sos: types/BidiClass
+    eos: types/BidiClass
+-> () with [
+    /mem/Read Rs
+    /mem/ReadWrite Rt
+    /mem/Read Ro
+    /mem/Read Rp
+    /mem/ReadWrite Rl
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    n = seq.len
+    when n == 0. return
+    emb_dir: types/BidiClass = if emb_level band 1 == 0. .l else .r
+
+    ;; W1: NSM inherits previous type (or sos), except after an isolate initiator/PDI where it becomes ON.
+    prev_t = local sos
+    i = local USize 0
+    while i < n.
+        idx = seq[i]
+        t = cur_types[idx]
+        if t == .nsm.
+            nt: types/BidiClass = if isIsolateInitiator prev_t or prev_t == .pdi. .on else prev_t
+            cur_types[idx] <- nt
+            prev_t <- nt
+        else
+            prev_t <- t
+        i <- i + 1
+
+    ;; W2: EN becomes AN when the last strong type (or sos) was AL.
+    last_strong = local sos
+    i <- 0
+    while i < n.
+        idx = seq[i]
+        t = cur_types[idx]
+        if t == .l or t == .r or t == .al.
+            last_strong <- t
+        else when t == .en and last_strong == .al.
+            cur_types[idx] <- .an
+        i <- i + 1
+
+    ;; W3: AL becomes R.
+    i <- 0
+    while i < n.
+        idx = seq[i]
+        when cur_types[idx] == .al.
+            cur_types[idx] <- .r
+        i <- i + 1
+
+    ;; W4: Single ES between EN..EN -> EN; single CS between EN..EN -> EN or AN..AN -> AN.
+    i <- 1
+    while i + 1 < n.
+        idx = seq[i]
+        t = cur_types[idx]
+        prev = cur_types[seq[i - 1]]
+        next = cur_types[seq[i + 1]]
+        if t == .es and prev == .en and next == .en.
+            cur_types[idx] <- .en
+        else when t == .cs.
+            if prev == .en and next == .en.
+                cur_types[idx] <- .en
+            else when prev == .an and next == .an.
+                cur_types[idx] <- .an
+        i <- i + 1
+
+    ;; W5: Contiguous ET runs adjacent to EN become EN.
+    i <- 0
+    while i < n.
+        if cur_types[seq[i]] == .et.
+            run_start: USize = i
+            while i < n and cur_types[seq[i]] == .et.
+                i <- i + 1
+            adj_en = (run_start > 0 and cur_types[seq[run_start - 1]] == .en)
+                or (i < n and cur_types[seq[i]] == .en)
+            when adj_en.
+                k = local run_start
+                while k < i.
+                    cur_types[seq[k]] <- .en
+                    k <- k + 1
+        else
+            i <- i + 1
+
+    ;; W6: Remaining ES, ET, CS become ON.
+    i <- 0
+    while i < n.
+        idx = seq[i]
+        t = cur_types[idx]
+        when t == .es or t == .et or t == .cs.
+            cur_types[idx] <- .on
+        i <- i + 1
+
+    ;; W7: EN becomes L when the last strong type (or sos) was L.
+    last_strong <- sos
+    i <- 0
+    while i < n.
+        idx = seq[i]
+        t = cur_types[idx]
+        if t == .l or t == .r.
+            last_strong <- t
+        else when t == .en and last_strong == .l.
+            cur_types[idx] <- .l
+        i <- i + 1
+
+    ;; N0: Paired bracket resolution.
+    resolveN0Brackets R seq cur_types orig_types cps emb_dir sos
+
+    ;; N1 & N2: Neutrals and isolates take enclosing strong direction if equal, else embedding direction.
+    i <- 0
+    while i < n.
+        if isNeutralOrIsolate cur_types[seq[i]].
+            run_start: USize = i
+            while i < n and isNeutralOrIsolate cur_types[seq[i]].
+                i <- i + 1
+            before = if run_start == 0. sos else strongDirOf cur_types[seq[run_start - 1]]
+            after = if i == n. eos else strongDirOf cur_types[seq[i]]
+            fill = if before == after and before != .on. before else emb_dir
+            k = local run_start
+            while k < i.
+                cur_types[seq[k]] <- fill
+                k <- k + 1
+        else
+            i <- i + 1
+
+    ;; I1 & I2: Implicit embedding level increments.
+    i <- 0
+    while i < n.
+        idx = seq[i]
+        t = cur_types[idx]
+        if emb_level band 1 == 0.
+            if t == .r.
+                levels[idx] <- emb_level + 1
+            else when t == .an or t == .en.
+                levels[idx] <- emb_level + 2
+        else
+            when t == .l or t == .en or t == .an.
+                levels[idx] <- emb_level + 1
+        i <- i + 1
+
+;;; Resolve UAX #9 levels from a raw `BidiClass` slice and optional parallel codepoint slice.
+public resolveClasses = fun
+    R: Region
+    orig_classes: ptr $Rc slice types/BidiClass
+    cps_opt: ptr $Rp slice U32
+    base_dir: types/Direction
+-> BidiParagraph R with [/mem/Read Rc, /mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (BidiParagraph R){}
+    unwind defer out.deinit ()
+
+    n = orig_classes.len
+    para_level: U8 = match base_dir.
+        .ltr => 0
+        .rtl => 1
+        .auto => firstStrongLevel orig_classes 0 n false
+    out.para_level <- para_level
+
+    when n == 0. return out
+
+    out.orig_classes.ensureCapacity n
+    out.levels.ensureCapacity n
+    when cps_opt.len == n.
+        out.cps.ensureCapacity n
+        out.cps.appendSlice cps_opt
+
+    cur_types = /mem/allocZeroed R types/BidiClass n
+    defer /mem/free cur_types
+
+    i = local USize 0
+    while i < n.
+        out.orig_classes.append orig_classes[i]
+        out.levels.append para_level
+        cur_types[i] <- orig_classes[i]
+        i <- i + 1
+
+    lvls = out.levels.slice ()
+
+    ;; X1-X8: Explicit embedding, override, and isolate resolution.
+    stack = local [StatusEntry{}] ** 128
+    stack[0] <- StatusEntry{ .level = para_level, .override = .none, .isolate = false }
+    stack_len = local USize 1
+    overflow_isolate = local U32 0
+    overflow_embed = local U32 0
+    valid_isolate = local U32 0
+
+    i <- 0
+    while i < n.
+        c = orig_classes[i]
+        top = stack[stack_len - 1]
+        if c == .rle or c == .lre or c == .rlo or c == .lro.
+            lvls[i] <- level_removed
+            is_rtl_ctrl = c == .rle or c == .rlo
+            next_lvl = if is_rtl_ctrl.
+                (top.level + 1) bor 1
+            else
+                (top.level + 2) band bnot U8 1
+            if next_lvl <= max_depth and overflow_isolate == 0 and overflow_embed == 0.
+                ov: OverrideStatus = if c == .lro. .ltr else if c == .rlo. .rtl else .none
+                stack[stack_len] <- StatusEntry{ .level = next_lvl, .override = ov, .isolate = false }
+                stack_len <- stack_len + 1
+            else when overflow_isolate == 0.
+                overflow_embed <- overflow_embed + 1
+        else if c == .rli or c == .lri or c == .fsi.
+            lvls[i] <- top.level
+            when top.override == .ltr. cur_types[i] <- .l
+            when top.override == .rtl. cur_types[i] <- .r
+            is_rtl_iso = if c == .rli.
+                true
+            else if c == .lri.
+                false
+            else
+                firstStrongLevel orig_classes (i + 1) n true == 1
+            next_lvl = if is_rtl_iso.
+                (top.level + 1) bor 1
+            else
+                (top.level + 2) band bnot U8 1
+            if next_lvl <= max_depth and overflow_isolate == 0 and overflow_embed == 0.
+                valid_isolate <- valid_isolate + 1
+                stack[stack_len] <- StatusEntry{ .level = next_lvl, .override = .none, .isolate = true }
+                stack_len <- stack_len + 1
+            else
+                overflow_isolate <- overflow_isolate + 1
+        else if c == .pdi.
+            if overflow_isolate > 0.
+                overflow_isolate <- overflow_isolate - 1
+            else when valid_isolate > 0.
+                overflow_embed <- 0
+                while stack_len > 1 and not stack[stack_len - 1].isolate.
+                    stack_len <- stack_len - 1
+                when stack_len > 1.
+                    stack_len <- stack_len - 1
+                valid_isolate <- valid_isolate - 1
+            new_top = stack[stack_len - 1]
+            lvls[i] <- new_top.level
+            when new_top.override == .ltr. cur_types[i] <- .l
+            when new_top.override == .rtl. cur_types[i] <- .r
+        else if c == .pdf.
+            lvls[i] <- level_removed
+            when overflow_isolate == 0.
+                if overflow_embed > 0.
+                    overflow_embed <- overflow_embed - 1
+                else when not top.isolate and stack_len >= 2.
+                    stack_len <- stack_len - 1
+        else if c == .b.
+            lvls[i] <- para_level
+            stack[0] <- StatusEntry{ .level = para_level, .override = .none, .isolate = false }
+            stack_len <- 1
+            overflow_isolate <- 0
+            overflow_embed <- 0
+            valid_isolate <- 0
+        else if c == .bn.
+            lvls[i] <- level_removed
+        else
+            lvls[i] <- top.level
+            when top.override == .ltr. cur_types[i] <- .l
+            when top.override == .rtl. cur_types[i] <- .r
+        i <- i + 1
+
+    ;; Build maximal level runs over non-X9 characters (ignoring B as a run breaker).
+    runs = local (/mem/ArrayList R LevelRun).empty
+    defer runs.deinit ()
+
+    i <- 0
+    while i < n.
+        when lvls[i] == level_removed.
+            i <- i + 1
+            continue
+        run_lvl = lvls[i]
+        r_start: USize = i
+        i <- i + 1
+        while i < n.
+            when lvls[i] == level_removed.
+                i <- i + 1
+                continue
+            when lvls[i] != run_lvl. break
+            i <- i + 1
+        ;; Trim trailing X9 chars from the run end so the last char of the run is concrete.
+        r_end = local i
+        while r_end > r_start and lvls[r_end - 1] == level_removed.
+            r_end <- r_end - 1
+        runs.append LevelRun{ .start = r_start, .end = r_end, .level = run_lvl }
+
+    ;; BD13 / X10: Link each level run ending with an isolate initiator to the matching PDI run at the same level.
+    r_sl = runs.slice ()
+    ri = local USize 0
+    while ri < r_sl.len.
+        last_idx = r_sl[ri].end - 1
+        when isIsolateInitiator orig_classes[last_idx].
+            target_lvl = r_sl[ri].level
+            depth = local USize 1
+            k = local ri + 1
+            while k < r_sl.len.
+                first_k = r_sl[k].start
+                when r_sl[k].level == target_lvl and orig_classes[first_k] == .pdi.
+                    depth <- depth - 1
+                    when depth == 0.
+                        r_sl[ri].next_run <- /instr/castWrap I32 k
+                        r_sl[k].is_continuation <- true
+                        break
+                last_k = r_sl[k].end - 1
+                when r_sl[k].level == target_lvl and isIsolateInitiator orig_classes[last_k].
+                    depth <- depth + 1
+                k <- k + 1
+        ri <- ri + 1
+
+    ;; Resolve W1-W7, N0-N2, and I1-I2 for each Isolating Run Sequence.
+    seq_buf = local (/mem/ArrayList R USize).empty
+    defer seq_buf.deinit ()
+
+    ri <- 0
+    while ri < r_sl.len.
+        when r_sl[ri].is_continuation.
+            ri <- ri + 1
+            continue
+        seq_buf.clear ()
+        emb_lvl = r_sl[ri].level
+        first_run_idx = ri
+        last_run_idx = local ri
+        cur_r = local /instr/castWrap I32 ri
+        while cur_r >= 0.
+            ru = /refl/convert USize cur_r
+            last_run_idx <- ru
+            p = local r_sl[ru].start
+            while p < r_sl[ru].end.
+                when lvls[p] != level_removed.
+                    seq_buf.append p
+                p <- p + 1
+            cur_r <- r_sl[ru].next_run
+
+        ;; Compute sos from the non-X9 char immediately preceding the first run of this IRS.
+        prev_lvl = local para_level
+        when first_run_idx > 0.
+            prev_lvl <- r_sl[first_run_idx - 1].level
+        sos_lvl = /math/max prev_lvl emb_lvl
+        sos: types/BidiClass = if sos_lvl band 1 == 0. .l else .r
+
+        ;; Compute eos from the char following the last run (or para_level if unmatched isolate / end).
+        last_char_idx = r_sl[last_run_idx].end - 1
+        next_lvl = local para_level
+        unless isIsolateInitiator orig_classes[last_char_idx].
+            when last_run_idx + 1 < r_sl.len.
+                next_lvl <- r_sl[last_run_idx + 1].level
+        eos_lvl = /math/max next_lvl emb_lvl
+        eos: types/BidiClass = if eos_lvl band 1 == 0. .l else .r
+
+        resolveIrs R (seq_buf.slice ()) cur_types orig_classes (out.cps.slice ()) lvls emb_lvl sos eos
+        ri <- ri + 1
+
+    out
+
+;;; Decode UTF-8 paragraph `text` and resolve UAX #9 embedding levels across all codepoints.
+public resolveParagraph = fun
+    R: Region
+    text: ptr $Rt slice U8
+    base_dir: types/Direction
+-> BidiParagraph R with [/mem/Read Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    cps = local (/mem/ArrayList R U32).empty
+    defer cps.deinit ()
+    classes = local (/mem/ArrayList R types/BidiClass).empty
+    defer classes.deinit ()
+    offsets = local (/mem/ArrayList R USize).empty
+    defer offsets.deinit ()
+
+    pos = local USize 0
+    while pos < text.len.
+        offsets.append pos
+        match /unicode/decodeUtf8 text pos.
+            val d => do
+                cps.append d.cp
+                classes.append (ucd/bidiClass d.cp)
+                pos <- pos + USize d.len
+            null => do
+                cps.append /unicode/replacement_char
+                classes.append (ucd/bidiClass /unicode/replacement_char)
+                pos <- pos + 1
+    offsets.append text.len
+
+    para = local resolveClasses R (classes.slice ()) (cps.slice ()) base_dir
+    unwind defer para.deinit ()
+    para.byte_offsets.ensureCapacity (offsets.len ())
+    para.byte_offsets.appendSlice (offsets.slice ())
+    para
+
+;;; Apply UAX #9 Rule L1 to `[line_start, line_end)`, writing line-adjusted levels into `out_levels`.
+public resolveLineLevels = fun
+    para: ptr $Rp (BidiParagraph $R)
+    line_start: USize
+    line_end: USize
+    out_levels: ptr $Ro slice U8
+-> () with [/mem/Read Rp, /mem/Read R, /mem/ReadWrite Ro].
+    orig = para.orig_classes.slice ()
+    base_lvls = para.levels.slice ()
+    para_lvl = para.para_level
+    count = line_end - line_start
+
+    i = local USize 0
+    while i < count.
+        out_levels[i] <- base_lvls[line_start + i]
+        i <- i + 1
+
+    reset_run = local true
+    i <- count
+    while i > 0.
+        i <- i - 1
+        c = orig[line_start + i]
+        if c == .b or c == .s.
+            out_levels[i] <- para_lvl
+            reset_run <- true
+        else if isRemovedX9 c.
+            ;; X9-removed controls do not break a trailing L1 whitespace/isolate run.
+            ()
+        else if c == .ws or isIsolateInitiator c or c == .pdi.
+            when reset_run.
+                out_levels[i] <- para_lvl
+        else
+            reset_run <- false
+
+;;; Reorder a slice of `VisualRunSpan`s in-place according to UAX #9 Rule L2.
+public reorderVisualRuns = fun spans: ptr $R slice VisualRunSpan -> () with [/mem/ReadWrite R].
+    n = spans.len
+    when n <= 1. return
+
+    max_lvl = local U8 0
+    min_odd = local U8 255
+    i = local USize 0
+    while i < n.
+        lvl = spans[i].level
+        when lvl != level_removed.
+            when lvl > max_lvl. max_lvl <- lvl
+            when lvl band 1 == 1 and lvl < min_odd. min_odd <- lvl
+        i <- i + 1
+
+    when min_odd > max_lvl. return
+
+    cur_lvl = local max_lvl
+    loop
+        j = local USize 0
+        while j < n.
+            if spans[j].level != level_removed and spans[j].level >= cur_lvl.
+                start: USize = j
+                while j < n and spans[j].level != level_removed and spans[j].level >= cur_lvl.
+                    j <- j + 1
+                lo = local start
+                hi = local j - 1
+                while lo < hi.
+                    tmp = spans[lo]
+                    spans[lo] <- spans[hi]
+                    spans[hi] <- tmp
+                    lo <- lo + 1
+                    hi <- hi - 1
+            else
+                j <- j + 1
+        when cur_lvl == min_odd. break
+        cur_lvl <- cur_lvl - 1
+
+;;; Extract contiguous logical `BidiRun`s over `[line_start, line_end)` after L1 line-level resolution.
+public collectLogicalRuns = fun
+    R: Region
+    para: ptr $Rp (BidiParagraph $Rsrc)
+    line_start: USize
+    line_end: USize
+-> /mem/ArrayList R BidiRun with [
+    /mem/Read Rp
+    /mem/Read Rsrc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    runs = local (/mem/ArrayList R BidiRun).empty
+    unwind defer runs.deinit ()
+    count = line_end - line_start
+    when count == 0. return runs
+
+    line_lvls = /mem/allocZeroed R U8 count
+    defer /mem/free line_lvls
+    resolveLineLevels para line_start line_end line_lvls
+    offs = para.byte_offsets.slice ()
+
+    i = local USize 0
+    while i < count.
+        lvl = line_lvls[i]
+        when lvl == level_removed.
+            i <- i + 1
+            continue
+        r_start: USize = i
+        i <- i + 1
+        while i < count and (line_lvls[i] == lvl or line_lvls[i] == level_removed).
+            i <- i + 1
+        cp_s = line_start + r_start
+        cp_e = line_start + i
+        b_s = if offs.len > cp_s. offs[cp_s] else cp_s
+        b_e = if offs.len > cp_e. offs[cp_e] else cp_e
+        runs.append BidiRun{
+            .byte_start = b_s
+            .byte_end = b_e
+            .cp_start = cp_s
+            .cp_end = cp_e
+            .level = lvl
+        }
+    runs
+
+;;; Apply UAX #9 Rule L4 glyph mirroring when `level` is odd (RTL).
+public mirrorForLevel = fun cp: U32, level: U8 -> U32.
+    when level band 1 == 0. return cp
+    ucd/bidiMirroringGlyph cp orelse cp

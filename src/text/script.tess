@@ -1,0 +1,261 @@
+;;; UAX #24 Unicode Script Itemizer and OpenType Script Tag Mapper in pure Tess.
+;;;
+;;; Splits logical runs into homogeneous `(byte_start, byte_end, script)` segments while
+;;; resolving `Common` and `Inherited` characters using `Script_Extensions` and paired
+;;; bracket context (matching HarfBuzz and Pango script segmentation).
+
+types = ~/text/types
+ucd = ~/text/ucd
+
+;;; A contiguous byte range sharing a single resolved Unicode script.
+public ScriptRun = struct {
+    ;;; Inclusive start UTF-8 byte offset.
+    .byte_start: USize = 0
+    ;;; Exclusive end UTF-8 byte offset.
+    .byte_end: USize = 0
+    ;;; Resolved concrete Unicode script (never `Inherited`; `Common` only if entire text has no concrete script).
+    .script: types/Script = types/Script.latin
+}
+
+;;; Prioritized OpenType 4-byte script tags (up to 3 candidates, e.g. `dev2`, `deva`, `DFLT`).
+public OtScriptTags = struct {
+    ;;; Prioritized tags in preference order.
+    .tags: array 3 types/OtTag = [types/OtTag.none, types/OtTag.none, types/OtTag.none]
+    ;;; Number of populated tags (`1..=3`).
+    .len: U8 = 0
+}
+
+private BracketEntry = struct {
+    .close_cp: U32 = 0
+    .script: types/Script = types/Script.common
+}
+
+private isNeutralScript = fun sc: types/Script -> Bool.
+    sc == types/Script.common or sc == types/Script.inherited or sc == types/Script.unknown
+
+private isCompatible = fun cp: U32, sc: types/Script -> Bool.
+    when isNeutralScript sc. return true
+    base_sc = ucd/scriptOf cp
+    when base_sc == sc. return true
+    when not isNeutralScript base_sc.
+        return ucd/scriptHasExtension cp sc
+    exts = ucd/scriptExtensionsRaw cp
+    when exts.len == 0. return true
+    ucd/scriptHasExtension cp sc
+
+;;; Segment UTF-8 `text` into homogeneous UAX #24 `ScriptRun`s with paired-bracket script inheritance.
+public itemizeScripts = fun
+    R: Region
+    text: ptr $Rt slice U8
+-> /mem/ArrayList R ScriptRun with [/mem/Read Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R ScriptRun).empty
+    unwind defer out.deinit ()
+    when text.len == 0. return out
+
+    ;; Decode codepoints and offsets so leading Common/Inherited prefixes can back-fill cleanly.
+    cps = local (/mem/ArrayList R U32).empty
+    defer cps.deinit ()
+    offs = local (/mem/ArrayList R USize).empty
+    defer offs.deinit ()
+    resolved = local (/mem/ArrayList R types/Script).empty
+    defer resolved.deinit ()
+
+    pos = local USize 0
+    while pos < text.len.
+        offs.append pos
+        cp = match /unicode/decodeUtf8 text pos.
+            val d => do
+                pos <- pos + USize d.len
+                d.cp
+            null => do
+                pos <- pos + 1
+                /unicode/replacement_char
+        cps.append cp
+        resolved.append (ucd/scriptOf cp)
+    offs.append text.len
+
+    cp_sl = cps.slice ()
+    res_sl = resolved.slice ()
+    n = cp_sl.len
+
+    ;; Forward pass with paired-bracket stack to assign scripts to Common/Inherited characters.
+    bstack = local [BracketEntry{}] ** 64
+    btop = local USize 0
+    cur_sc = local types/Script.common
+
+    i = local USize 0
+    while i < n.
+        cp = cp_sl[i]
+        sc = res_sl[i]
+        bt = ucd/bidiBracketType cp
+
+        if bt == .open.
+            when btop < 64.
+                paired = ucd/bidiPairedBracket cp orelse 0
+                bstack[btop] <- BracketEntry{ .close_cp = paired, .script = cur_sc }
+                btop <- btop + 1
+            res_sl[i] <- cur_sc
+        else if bt == .close.
+            matched_sc = local cur_sc
+            k = local btop
+            while k > 0.
+                k <- k - 1
+                when bstack[k].close_cp == cp.
+                    matched_sc <- bstack[k].script
+                    btop <- k
+                    break
+            res_sl[i] <- matched_sc
+            unless isNeutralScript matched_sc.
+                cur_sc <- matched_sc
+        else if isNeutralScript sc.
+            if not isNeutralScript cur_sc and isCompatible cp cur_sc.
+                res_sl[i] <- cur_sc
+            else
+                exts = ucd/scriptExtensionsRaw cp
+                when exts.len > 0.
+                    ;; Prefer first extension script only if no enclosing concrete script exists yet.
+                    when isNeutralScript cur_sc.
+                        first_sc = types/Script exts[0]
+                        res_sl[i] <- first_sc
+        else
+            ;; Concrete script encountered: backfill any immediately preceding neutral characters.
+            when isNeutralScript cur_sc.
+                b = local i
+                while b > 0 and isNeutralScript res_sl[b - 1].
+                    b <- b - 1
+                    res_sl[b] <- sc
+                ;; Update open bracket entries that were pushed before any concrete script appeared.
+                bi = local USize 0
+                while bi < btop.
+                    when isNeutralScript bstack[bi].script.
+                        bstack[bi].script <- sc
+                    bi <- bi + 1
+            cur_sc <- sc
+            res_sl[i] <- sc
+        i <- i + 1
+
+    ;; Merge adjacent identical scripts into contiguous ScriptRuns.
+    off_sl = offs.slice ()
+    run_start = local USize 0
+    run_sc = local res_sl[0]
+    i <- 1
+    while i < n.
+        when res_sl[i] != run_sc.
+            out.append ScriptRun{
+                .byte_start = off_sl[run_start]
+                .byte_end = off_sl[i]
+                .script = run_sc
+            }
+            run_start <- i
+            run_sc <- res_sl[i]
+        i <- i + 1
+    out.append ScriptRun{
+        .byte_start = off_sl[run_start]
+        .byte_end = text.len
+        .script = run_sc
+    }
+    out
+
+private lowerAscii = fun b: U8 -> U8.
+    if b >= 'A' and b <= 'Z'. b + 32 else b
+
+;;; Map a Unicode `Script` to prioritized OpenType 4-byte script tags (preferring v2 Indic/Myanmar tags).
+public otScriptTags = fun sc: types/Script -> OtScriptTags.
+    res = local OtScriptTags{}
+    dflt = types/otTag "DFLT"
+
+    when sc == types/Script.devanagari.
+        res.tags[0] <- types/otTag "dev2"
+        res.tags[1] <- types/otTag "deva"
+        res.tags[2] <- dflt
+        res.len <- 3
+        return res
+    when sc == types/Script.bengali.
+        res.tags[0] <- types/otTag "bng2"
+        res.tags[1] <- types/otTag "beng"
+        res.tags[2] <- dflt
+        res.len <- 3
+        return res
+    when sc == types/Script.gujarati.
+        res.tags[0] <- types/otTag "gjr2"
+        res.tags[1] <- types/otTag "gujr"
+        res.tags[2] <- dflt
+        res.len <- 3
+        return res
+    when sc == types/Script.gurmukhi.
+        res.tags[0] <- types/otTag "gur2"
+        res.tags[1] <- types/otTag "guru"
+        res.tags[2] <- dflt
+        res.len <- 3
+        return res
+    when sc == types/Script.kannada.
+        res.tags[0] <- types/otTag "knd2"
+        res.tags[1] <- types/otTag "knda"
+        res.tags[2] <- dflt
+        res.len <- 3
+        return res
+    when sc == types/Script.malayalam.
+        res.tags[0] <- types/otTag "mlm2"
+        res.tags[1] <- types/otTag "mlym"
+        res.tags[2] <- dflt
+        res.len <- 3
+        return res
+    when sc == types/Script.oriya.
+        res.tags[0] <- types/otTag "ory2"
+        res.tags[1] <- types/otTag "orya"
+        res.tags[2] <- dflt
+        res.len <- 3
+        return res
+    when sc == types/Script.tamil.
+        res.tags[0] <- types/otTag "tml2"
+        res.tags[1] <- types/otTag "taml"
+        res.tags[2] <- dflt
+        res.len <- 3
+        return res
+    when sc == types/Script.telugu.
+        res.tags[0] <- types/otTag "tel2"
+        res.tags[1] <- types/otTag "telu"
+        res.tags[2] <- dflt
+        res.len <- 3
+        return res
+    when sc == types/Script.myanmar.
+        res.tags[0] <- types/otTag "mym2"
+        res.tags[1] <- types/otTag "mymr"
+        res.tags[2] <- dflt
+        res.len <- 3
+        return res
+    when sc == types/Script.lao.
+        res.tags[0] <- types/otTag "lao "
+        res.tags[1] <- dflt
+        res.len <- 2
+        return res
+    when sc == types/Script.nko.
+        res.tags[0] <- types/otTag "nko "
+        res.tags[1] <- dflt
+        res.len <- 2
+        return res
+    when sc == types/Script.han.
+        res.tags[0] <- types/otTag "hani"
+        res.tags[1] <- dflt
+        res.len <- 2
+        return res
+    when sc == types/Script.hiragana or sc == types/Script.katakana.
+        res.tags[0] <- types/otTag "kana"
+        res.tags[1] <- dflt
+        res.len <- 2
+        return res
+
+    when isNeutralScript sc.
+        res.tags[0] <- dflt
+        res.len <- 1
+        return res
+
+    iso = (ucd/scriptIsoTag sc).raw ()
+    b0 = lowerAscii (/instr/castWrap U8 ((iso bshr 24) band 0xff))
+    b1 = lowerAscii (/instr/castWrap U8 ((iso bshr 16) band 0xff))
+    b2 = lowerAscii (/instr/castWrap U8 ((iso bshr 8) band 0xff))
+    b3 = lowerAscii (/instr/castWrap U8 (iso band 0xff))
+    res.tags[0] <- types/OtTag.fromBytes b0 b1 b2 b3
+    res.tags[1] <- dflt
+    res.len <- 2
+    res

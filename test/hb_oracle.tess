@@ -1,0 +1,394 @@
+;;; Pure-Tess differential shaping oracle against `libharfbuzz.so.0` via `/host/dlOpen`.
+;;;
+;;; Compares Slate's pure-Tess OpenType shaper (`shapeFaceUnits`) glyph-for-glyph and
+;;; design-unit-for-design-unit against HarfBuzz across locally installed Noto and DejaVu
+;;; multilingual fonts (Latin, Greek, Cyrillic, Arabic, Syriac, N'Ko, Hebrew, Devanagari,
+;;; Bengali, Tamil, Telugu, Kannada, Malayalam, Thai, Khmer, Myanmar).
+
+types = ~/text/types
+ucd = ~/text/ucd
+ttf = ~/font/ttf
+shaper = ~/text/shaper
+raster = ~/font/raster
+
+private HbGlyphInfo = struct {
+    .codepoint: U32
+    .mask: U32
+    .cluster: U32
+    .var1: U32
+    .var2: U32
+}
+
+private HbGlyphPos = struct {
+    .x_advance: I32
+    .y_advance: I32
+    .x_offset: I32
+    .y_offset: I32
+    .var_: U32
+}
+
+private HbBlobCreateFn = ptr 'C (fun ptr 'C Opaque, U32, U32, opt ptr 'C Opaque, opt ptr 'C Opaque -> opt ptr 'C Opaque with [/host/Interop])
+private HbBlobDestroyFn = ptr 'C (fun ptr 'C Opaque -> () with [/host/Interop])
+private HbFaceCreateFn = ptr 'C (fun ptr 'C Opaque, U32 -> opt ptr 'C Opaque with [/host/Interop])
+private HbFaceDestroyFn = ptr 'C (fun ptr 'C Opaque -> () with [/host/Interop])
+private HbFontCreateFn = ptr 'C (fun ptr 'C Opaque -> opt ptr 'C Opaque with [/host/Interop])
+private HbFontSetScaleFn = ptr 'C (fun ptr 'C Opaque, I32, I32 -> () with [/host/Interop])
+private HbFontDestroyFn = ptr 'C (fun ptr 'C Opaque -> () with [/host/Interop])
+private HbBufCreateFn = ptr 'C (fun () -> opt ptr 'C Opaque with [/host/Interop])
+private HbBufDestroyFn = ptr 'C (fun ptr 'C Opaque -> () with [/host/Interop])
+private HbBufSetDirFn = ptr 'C (fun ptr 'C Opaque, U32 -> () with [/host/Interop])
+private HbBufSetScriptFn = ptr 'C (fun ptr 'C Opaque, U32 -> () with [/host/Interop])
+private HbBufAddUtf8Fn = ptr 'C (fun ptr 'C Opaque, ptr 'C Opaque, I32, U32, I32 -> () with [/host/Interop])
+private HbShapeFn = ptr 'C (fun ptr 'C Opaque, ptr 'C Opaque, opt ptr 'C Opaque, U32 -> () with [/host/Interop])
+private HbBufGetInfosFn = ptr 'C (fun ptr 'C Opaque, ptr 'C U32 -> opt ptr 'C (buffer HbGlyphInfo) with [/host/Interop])
+private HbBufGetPosFn = ptr 'C (fun ptr 'C Opaque, ptr 'C U32 -> opt ptr 'C (buffer HbGlyphPos) with [/host/Interop])
+
+private HbApi = struct {
+    .handle: /host/DynLibHandle
+    .blob_create: HbBlobCreateFn
+    .blob_destroy: HbBlobDestroyFn
+    .face_create: HbFaceCreateFn
+    .face_destroy: HbFaceDestroyFn
+    .font_create: HbFontCreateFn
+    .font_set_scale: HbFontSetScaleFn
+    .font_destroy: HbFontDestroyFn
+    .buf_create: HbBufCreateFn
+    .buf_destroy: HbBufDestroyFn
+    .buf_set_dir: HbBufSetDirFn
+    .buf_set_script: HbBufSetScriptFn
+    .buf_add_utf8: HbBufAddUtf8Fn
+    .shape: HbShapeFn
+    .buf_get_infos: HbBufGetInfosFn
+    .buf_get_pos: HbBufGetPosFn
+}
+
+private loadSym = fun T: Type, h: /host/DynLibHandle, name: ptr 'Constant slice U8 -> T
+    with [/host/Interop, /ctrl/Err].
+        raw = /host/dlSym h name orelse /ctrl/fail 'MissingSymbol "missing libharfbuzz symbol"
+        /unsafe/eraseAction. /refl/bitCast T raw
+
+private loadHarfBuzz = fun () -> HbApi with [/host/Interop, /ctrl/Err].
+    h = /host/dlOpen "libharfbuzz.so.0"
+    when h == null.
+        /ctrl/fail 'MissingHarfBuzz "failed to dlOpen libharfbuzz.so.0"
+    HbApi{
+        .handle = h
+        .blob_create = loadSym HbBlobCreateFn h "hb_blob_create"
+        .blob_destroy = loadSym HbBlobDestroyFn h "hb_blob_destroy"
+        .face_create = loadSym HbFaceCreateFn h "hb_face_create"
+        .face_destroy = loadSym HbFaceDestroyFn h "hb_face_destroy"
+        .font_create = loadSym HbFontCreateFn h "hb_font_create"
+        .font_set_scale = loadSym HbFontSetScaleFn h "hb_font_set_scale"
+        .font_destroy = loadSym HbFontDestroyFn h "hb_font_destroy"
+        .buf_create = loadSym HbBufCreateFn h "hb_buffer_create"
+        .buf_destroy = loadSym HbBufDestroyFn h "hb_buffer_destroy"
+        .buf_set_dir = loadSym HbBufSetDirFn h "hb_buffer_set_direction"
+        .buf_set_script = loadSym HbBufSetScriptFn h "hb_buffer_set_script"
+        .buf_add_utf8 = loadSym HbBufAddUtf8Fn h "hb_buffer_add_utf8"
+        .shape = loadSym HbShapeFn h "hb_shape"
+        .buf_get_infos = loadSym HbBufGetInfosFn h "hb_buffer_get_glyph_infos"
+        .buf_get_pos = loadSym HbBufGetPosFn h "hb_buffer_get_glyph_positions"
+    }
+
+private appendI64 = fun out: ptr $Ro (/mem/ArrayList 'C U8), v_in: I64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+        v = local v_in
+        when v < 0.
+            out.append '-'
+            v <- -v
+        when v == 0.
+            out.append '0'
+            return
+        tmp = local [U8 0] ** 24
+        n = local USize 0
+        while v > 0.
+            tmp[n] <- /instr/castWrap U8 ('0' + (v % 10))
+            n <- n + 1
+            v <- v / 10
+        while n > 0.
+            n <- n - 1
+            out.append tmp[n]
+
+private formatGlyphs = fun
+    out: ptr $Ro (/mem/ArrayList 'C U8)
+    gs: ptr $Rg slice types/ShapedGlyphUnits
+-> () with [/mem/ReadWrite Ro, /mem/Read Rg, /mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+    i = local USize 0
+    while i < gs.len.
+        when i > 0. out.appendSlice " | "
+        g = gs[i]
+        out.appendSlice "g"
+        appendI64 out (I64 g.glyph_id)
+        out.append '='
+        appendI64 out (I64 g.cluster)
+        out.append '@'
+        appendI64 out (I64 g.x_offset)
+        out.append ','
+        appendI64 out (I64 g.y_offset)
+        out.append '+'
+        appendI64 out (I64 g.x_advance)
+        when g.y_advance != 0.
+            out.append ','
+            appendI64 out (I64 g.y_advance)
+        i <- i + 1
+
+private shapeWithHb = fun
+    hb: ptr $Rh HbApi
+    font_bytes: ptr 'C slice U8
+    upem: U16
+    sc: types/Script
+    dir: types/ResolvedDirection
+    text: ptr 'Constant slice U8
+    out: ptr $Ro (/mem/ArrayList 'C types/ShapedGlyphUnits)
+-> () with [
+    /mem/Read Rh
+    /mem/ReadWrite Ro
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /host/Interop
+    /ctrl/Err
+].
+    raw_ptr = /unsafe/eraseAction. /refl/bitCast (ptr 'C Opaque) font_bytes.ptr
+    blob = hb.blob_create raw_ptr (/instr/castWrap U32 font_bytes.len) 1 null null orelse /ctrl/fail 'HbErr "hb_blob_create failed"
+    defer hb.blob_destroy blob
+    face = hb.face_create blob 0 orelse /ctrl/fail 'HbErr "hb_face_create failed"
+    defer hb.face_destroy face
+    font = hb.font_create face orelse /ctrl/fail 'HbErr "hb_font_create failed"
+    defer hb.font_destroy font
+    hb.font_set_scale font (I32 upem) (I32 upem)
+
+    hbuf = hb.buf_create () orelse /ctrl/fail 'HbErr "hb_buffer_create failed"
+    defer hb.buf_destroy hbuf
+    hb_dir: U32 = if dir == .rtl. 5 else 4
+    hb.buf_set_dir hbuf hb_dir
+    hb.buf_set_script hbuf ((ucd/scriptIsoTag sc).raw ())
+
+    tcopy = local (/mem/ArrayList 'C U8).empty
+    defer tcopy.deinit ()
+    tcopy.appendSlice text
+    t_ptr = /unsafe/eraseAction. /refl/bitCast (ptr 'C Opaque) (tcopy.slice ()).ptr
+    tlen = /instr/castWrap I32 text.len
+    hb.buf_add_utf8 hbuf t_ptr tlen 0 tlen
+    hb.shape font hbuf null 0
+
+    n_box = /mem/allocZeroed 'C U32 1
+    defer /mem/free n_box
+    n_ptr = /unsafe/eraseAction. /refl/bitCast (ptr 'C U32) n_box.ptr
+    infos_opt = hb.buf_get_infos hbuf n_ptr
+    pos_opt = hb.buf_get_pos hbuf n_ptr
+    cnt = USize n_box[0]
+    when cnt == 0. return
+    infos = infos_opt orelse return
+    poses = pos_opt orelse return
+
+    out.ensureCapacity (out.len () + cnt)
+    i = local USize 0
+    while i < cnt.
+        info = /unsafe/eraseAction. infos[i]
+        pos = /unsafe/eraseAction. poses[i]
+        out.append types/ShapedGlyphUnits{
+            .glyph_id = info.codepoint
+            .cluster = info.cluster
+            .x_advance = pos.x_advance
+            .y_advance = pos.y_advance
+            .x_offset = pos.x_offset
+            .y_offset = pos.y_offset
+        }
+        i <- i + 1
+
+private OracleCase = struct {
+    .label: ptr 'Constant slice U8
+    .text: ptr 'Constant slice U8
+}
+
+private runFontSuite = fun
+    hb: ptr $Rh HbApi
+    font_path: ptr 'Constant slice U8
+    sc: types/Script
+    dir: types/ResolvedDirection
+    cases: ptr $Rc slice OracleCase
+    total_cases: ptr $Rt USize
+    total_fails: ptr $Tf USize
+-> () with [
+    /mem/Read Rh
+    /mem/Read Rc
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Tf
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /fs/FsRead 'C
+    /host/Interop
+    /ctrl/Err
+].
+    unless /fs/exists 'C font_path. return
+    bytes = /fs/readFile 'C font_path
+    defer when bytes.len > 0. /mem/free bytes
+    face_val = (ttf/FontFace 'C).parse bytes 0 orelse /ctrl/fail 'FontParse "failed to parse system font"
+    face = local face_val
+
+    ;; Also smoke-test rasterizing the first non-zero glyph in this real font.
+    when face.num_glyphs > 3.
+        rg = local raster/rasterizeGlyph 'C @face 3 24.0 0.0
+        rg.deinit ()
+
+    hb_out = local (/mem/ArrayList 'C types/ShapedGlyphUnits).empty
+    defer hb_out.deinit ()
+    sl_out = local (/mem/ArrayList 'C types/ShapedGlyphUnits).empty
+    defer sl_out.deinit ()
+
+    ci = local USize 0
+    while ci < cases.len.
+        c = cases[ci]
+        hb_out.clear ()
+        sl_out.clear ()
+        shapeWithHb hb bytes face.units_per_em sc dir c.text @hb_out
+        req = types/ShapeRunRequest{ .script = sc, .direction = dir }
+        shaper/shapeFaceUnits 'C @face req c.text 0 @sl_out
+
+        hsl = hb_out.slice ()
+        ssl = sl_out.slice ()
+        ok = local hsl.len == ssl.len
+        when ok.
+            k = local USize 0
+            while k < hsl.len.
+                a = hsl[k]
+                b = ssl[k]
+                same = a.glyph_id == b.glyph_id
+                    and a.cluster == b.cluster
+                    and a.x_advance == b.x_advance
+                    and a.y_advance == b.y_advance
+                    and a.x_offset == b.x_offset
+                    and a.y_offset == b.y_offset
+                unless same.
+                    ok <- false
+                    break
+                k <- k + 1
+
+        total_cases.* <- total_cases.* + 1
+        unless ok.
+            total_fails.* <- total_fails.* + 1
+            msg = local (/mem/ArrayList 'C U8).empty
+            defer msg.deinit ()
+            msg.appendSlice "DIFF ["
+            msg.appendSlice c.label
+            msg.appendSlice "]\n  HB   : "
+            formatGlyphs @msg hsl
+            msg.appendSlice "\n  SLATE: "
+            formatGlyphs @msg ssl
+            /io/stderr.println (msg.slice ())
+        ci <- ci + 1
+
+public main = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run. fun ().
+        (/fs/hostFsRead 'C).run. fun ().
+            hb = local loadHarfBuzz ()
+            defer _ = /host/dlClose hb.handle
+
+            cases_n = local USize 0
+            fails_n = local USize 0
+
+            latin_cases = local [
+                OracleCase{ .label = "latin_basic", .text = "Hello, World! 0123456789" }
+                OracleCase{ .label = "latin_ligatures", .text = "office waffle efficient fly" }
+                OracleCase{ .label = "latin_kerning", .text = "AVATAR To Yo We Va LT" }
+                OracleCase{ .label = "latin_diacritics", .text = "cafe\u{0301} re\u{0301}sume\u{0301} nai\u{0308}ve" }
+                OracleCase{ .label = "latin_precomposed", .text = "caf\u{00E9} r\u{00E9}sum\u{00E9} na\u{00EF}ve" }
+                OracleCase{ .label = "greek_polytonic", .text = "\u{0391}\u{03BB}\u{03C6}\u{03B1} \u{03B5}\u{03BB}\u{03BB}\u{03B7}\u{03BD}\u{03B9}\u{03BA}\u{03AC}" }
+                OracleCase{ .label = "cyrillic", .text = "\u{041F}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442} \u{043C}\u{0438}\u{0440}" }
+            ]
+            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf" types/Script.latin .ltr latin_cases[0 ..< 7] @cases_n @fails_n
+            runFontSuite @hb "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf" types/Script.latin .ltr latin_cases[0 ..< 7] @cases_n @fails_n
+
+            arabic_cases = local [
+                OracleCase{ .label = "arabic_salam", .text = "\u{0633}\u{0644}\u{0627}\u{0645}" }
+                OracleCase{ .label = "arabic_marhaba", .text = "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627} \u{0628}\u{0627}\u{0644}\u{0639}\u{0627}\u{0644}\u{0645}" }
+                OracleCase{ .label = "arabic_lam_alef", .text = "\u{0644}\u{0627} \u{0625}\u{0644}\u{0647} \u{0625}\u{0644}\u{0627} \u{0627}\u{0644}\u{0644}\u{0647}" }
+                OracleCase{ .label = "arabic_diacritics", .text = "\u{0627}\u{0644}\u{0639}\u{064E}\u{0631}\u{064E}\u{0628}\u{0650}\u{064A}\u{0651}\u{064E}\u{0629}" }
+                OracleCase{ .label = "arabic_shadda_order", .text = "\u{0628}\u{064E}\u{0651} \u{0628}\u{0651}\u{064E}" }
+                OracleCase{ .label = "arabic_parens", .text = "(\u{0633}\u{0644}\u{0627}\u{0645})" }
+                OracleCase{ .label = "arabic_zwnj_zwj", .text = "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645} \u{0628}\u{200D}" }
+                OracleCase{ .label = "arabic_lam_alef_marks", .text = "\u{0644}\u{064E}\u{0627} \u{0644}\u{064E}\u{0623}\u{064E}" }
+            ]
+            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf" types/Script.arabic .rtl arabic_cases[0 ..< 8] @cases_n @fails_n
+
+            hebrew_cases = local [
+                OracleCase{ .label = "hebrew_shalom", .text = "\u{05E9}\u{05DC}\u{05D5}\u{05DD} \u{05E2}\u{05D5}\u{05DC}\u{05DD}" }
+                OracleCase{ .label = "hebrew_nikud", .text = "\u{05E9}\u{05C1}\u{05B8}\u{05DC}\u{05D5}\u{05B9}\u{05DD}" }
+                OracleCase{ .label = "hebrew_dagesh_order", .text = "\u{05D1}\u{05B8}\u{05BC} \u{05D1}\u{05BC}\u{05B8}" }
+            ]
+            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf" types/Script.hebrew .rtl hebrew_cases[0 ..< 3] @cases_n @fails_n
+
+            deva_cases = local [
+                OracleCase{ .label = "deva_namaste", .text = "\u{0928}\u{092E}\u{0938}\u{094D}\u{0924}\u{0947}" }
+                OracleCase{ .label = "deva_hindi", .text = "\u{0939}\u{093F}\u{0928}\u{094D}\u{0926}\u{0940}" }
+                OracleCase{ .label = "deva_reph", .text = "\u{0915}\u{0930}\u{094D}\u{092E} \u{0927}\u{0930}\u{094D}\u{092E}" }
+                OracleCase{ .label = "deva_ksha", .text = "\u{0915}\u{094D}\u{0937}\u{0924}\u{094D}\u{0930}\u{093F}\u{092F}" }
+                OracleCase{ .label = "deva_nukta_rakar", .text = "\u{092A}\u{094D}\u{0930}\u{0915}\u{093E}\u{0936} \u{0958}\u{0932}\u{092E}" }
+            ]
+            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf" types/Script.devanagari .ltr deva_cases[0 ..< 5] @cases_n @fails_n
+
+            beng_cases = local [
+                OracleCase{ .label = "beng_bangla", .text = "\u{09AC}\u{09BE}\u{0982}\u{09B2}\u{09BE}" }
+                OracleCase{ .label = "beng_split_o", .text = "\u{0995}\u{09CB} \u{0995}\u{09CC}" }
+            ]
+            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf" types/Script.bengali .ltr beng_cases[0 ..< 2] @cases_n @fails_n
+
+            taml_cases = local [
+                OracleCase{ .label = "taml_tamil", .text = "\u{0BA4}\u{0BAE}\u{0BBF}\u{0BB4}\u{0BCD}" }
+                OracleCase{ .label = "taml_split_o", .text = "\u{0B95}\u{0BCA} \u{0B95}\u{0BCB}" }
+            ]
+            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf" types/Script.tamil .ltr taml_cases[0 ..< 2] @cases_n @fails_n
+
+            telu_cases = local [
+                OracleCase{ .label = "telu_basic", .text = "\u{0C24}\u{0C46}\u{0C32}\u{0C41}\u{0C17}\u{0C41}" }
+                OracleCase{ .label = "telu_conjunct", .text = "\u{0C15}\u{0C4D}\u{0C37} \u{0C38}\u{0C4D}\u{0C24}" }
+            ]
+            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansTelugu-Regular.ttf" types/Script.telugu .ltr telu_cases[0 ..< 2] @cases_n @fails_n
+
+            knda_cases = local [
+                OracleCase{ .label = "knda_basic", .text = "\u{0C95}\u{0CA8}\u{0CCD}\u{0CA8}\u{0CA1}" }
+            ]
+            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansKannada-Regular.ttf" types/Script.kannada .ltr knda_cases[0 ..< 1] @cases_n @fails_n
+
+            mlym_cases = local [
+                OracleCase{ .label = "mlym_basic", .text = "\u{0D2E}\u{0D32}\u{0D2F}\u{0D3E}\u{0D33}\u{0D02}" }
+                OracleCase{ .label = "mlym_split_o", .text = "\u{0D15}\u{0D4A} \u{0D15}\u{0D4B}" }
+            ]
+            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansMalayalam-Regular.ttf" types/Script.malayalam .ltr mlym_cases[0 ..< 2] @cases_n @fails_n
+
+            thai_cases = local [
+                OracleCase{ .label = "thai_sawasdee", .text = "\u{0E2A}\u{0E27}\u{0E31}\u{0E2A}\u{0E14}\u{0E35}" }
+                OracleCase{ .label = "thai_sara_am", .text = "\u{0E19}\u{0E49}\u{0E33} \u{0E17}\u{0E33}" }
+            ]
+            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf" types/Script.thai .ltr thai_cases[0 ..< 2] @cases_n @fails_n
+
+            khmr_cases = local [
+                OracleCase{ .label = "khmer_basic", .text = "\u{1781}\u{17D2}\u{1798}\u{17C2}\u{179A}" }
+            ]
+            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf" types/Script.khmer .ltr khmr_cases[0 ..< 1] @cases_n @fails_n
+
+            mymr_cases = local [
+                OracleCase{ .label = "myanmar_basic", .text = "\u{1019}\u{103C}\u{1014}\u{103A}\u{1019}\u{102C}" }
+            ]
+            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansMyanmar-Regular.ttf" types/Script.myanmar .ltr mymr_cases[0 ..< 1] @cases_n @fails_n
+
+            syrc_cases = local [
+                OracleCase{ .label = "syriac_basic", .text = "\u{072B}\u{0720}\u{0721}\u{0710}" }
+            ]
+            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansSyriac-Regular.ttf" types/Script.syriac .rtl syrc_cases[0 ..< 1] @cases_n @fails_n
+
+            nko_cases = local [
+                OracleCase{ .label = "nko_basic", .text = "\u{07D2}\u{07DE}\u{07CF}" }
+            ]
+            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansNKo-Regular.ttf" types/Script.nko .rtl nko_cases[0 ..< 1] @cases_n @fails_n
+
+            summary = local (/mem/ArrayList 'C U8).empty
+            defer summary.deinit ()
+            summary.appendSlice "HarfBuzz oracle: "
+            appendI64 @summary (/refl/convert I64 cases_n)
+            summary.appendSlice " cases, "
+            appendI64 @summary (/refl/convert I64 fails_n)
+            summary.appendSlice " diffs"
+            /io/stdout.println (summary.slice ())
+            when fails_n > 0.
+                /ctrl/fail 'HbOracleDiff "Slate shaper differed from libharfbuzz.so.0"

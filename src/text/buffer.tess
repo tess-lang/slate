@@ -1,0 +1,389 @@
+;;; HarfBuzz-compatible mutable OpenType shaping buffer (`~/text/buffer`).
+;;;
+;;; Tracks per-glyph codepoints, glyph IDs, monotonic cluster offsets, feature masks,
+;;; `GDEF` glyph properties, ligature ID/component indices, syllable IDs, attachment chains,
+;;; and `GlyphFlags.unsafe_to_break` propagation across GSUB and GPOS.
+
+types = ~/text/types
+ot = ~/text/ot_tables
+
+;;; `glyph_props` bit flags matching OpenType/HarfBuzz glyph property encoding.
+public gp_base_glyph : U16 = 0x0002
+public gp_ligature : U16 = 0x0004
+public gp_mark : U16 = 0x0008
+public gp_substituted : U16 = 0x0010
+public gp_ligated : U16 = 0x0020
+public gp_multiplied : U16 = 0x0040
+
+;;; Attachment chain types stored on `ShapeGlyph.attach_type`.
+public attach_none : U8 = 0
+public attach_mark : U8 = 1
+public attach_cursive : U8 = 2
+
+;;; Mutable internal glyph record inside `ShapeBuffer`.
+public ShapeGlyph = struct {
+    ;;; Original Unicode scalar codepoint (`0` if synthesized during decomposition/substitution).
+    .cp: U32 = 0
+    ;;; Active font glyph index (`gid`).
+    .glyph_id: U32 = 0
+    ;;; Logical UTF-8 byte cluster index.
+    .cluster: U32 = 0
+    ;;; Per-glyph feature mask bits (`bit 0` is global mask `1`).
+    .mask: U32 = 1
+    ;;; `GDEF` class flags + substitution/ligation/multiplication bits (`gp_*`) + mark attach class in high byte.
+    .glyph_props: U16 = 0
+    ;;; Packed ligature metadata: bits `5..7` = `lig_comp` (`0..7`), bits `0..4` = `lig_id` (`0..31`).
+    .lig_props: U8 = 0
+    ;;; Syllable identifier (high nibble = syllable type, low nibble = serial counter).
+    .syllable: U8 = 0
+    ;;; Shaper-private scratch byte 1 (for example Indic category or Arabic joining action).
+    .var1: U8 = 0
+    ;;; Shaper-private scratch byte 2 (for example Indic position or canonical combining class).
+    .var2: U8 = 0
+    ;;; Horizontal advance in font design units.
+    .x_advance: I32 = 0
+    ;;; Vertical advance in font design units.
+    .y_advance: I32 = 0
+    ;;; Horizontal drawing offset in font design units.
+    .x_offset: I32 = 0
+    ;;; Vertical drawing offset in font design units.
+    .y_offset: I32 = 0
+    ;;; Relative index delta to attachment parent glyph (`0` = unattached).
+    .attach_chain: I16 = 0
+    ;;; Attachment kind (`attach_none`, `attach_mark`, `attach_cursive`).
+    .attach_type: U8 = 0
+    ;;; Shaping safety flags (`unsafe_to_break`, `unsafe_to_concat`).
+    .flags: types/GlyphFlags = types/GlyphFlags.none
+}
+
+;;; Encode `GDEF` glyph class + mark attach class into `glyph_props`.
+public encodeGdefProps = fun gclass: U16, mark_attach: U16 -> U16.
+    cls_bit: U16 = if gclass == ot/gdef_base. gp_base_glyph
+        else if gclass == ot/gdef_ligature. gp_ligature
+        else if gclass == ot/gdef_mark. gp_mark
+        else 0
+    cls_bit bor ((mark_attach band 0xFF) bshl 8)
+
+;;; Extract the `lig_id` (`0..=31`) stored in `lig_props`.
+public ligIdOf = fun lig_props: U8 -> U8.
+    lig_props band 0x1F
+
+;;; Extract the `lig_comp` (`0..=7`) stored in `lig_props`.
+public ligCompOf = fun lig_props: U8 -> U8.
+    (lig_props bshr 5) band 7
+
+;;; Pack `(lig_id, lig_comp)` into `lig_props`.
+public packLigProps = fun lig_id: U8, lig_comp: U8 -> U8.
+    (lig_id band 0x1F) bor ((lig_comp band 7) bshl 5)
+
+;;; Return `true` when glyph `g` should be skipped under OpenType `lookup_flag` and `mark_filter_set`.
+public shouldSkipGlyph = fun
+    g: ShapeGlyph
+    lookup_flag: U16
+    mark_filter_set: U16
+    gdef: ptr $Rg (ot/GdefTable $Rsrc)
+-> Bool with [/mem/Read Rg, /mem/Read Rsrc].
+    props = g.glyph_props
+    when lookup_flag band ot/lf_ignore_base != 0 and props band gp_base_glyph != 0.
+        return true
+    when lookup_flag band ot/lf_ignore_ligatures != 0 and props band gp_ligature != 0.
+        return true
+    when props band gp_mark != 0.
+        when lookup_flag band ot/lf_ignore_marks != 0.
+            return true
+        attach_cls = (lookup_flag band ot/lf_mark_attachment_mask) bshr 8
+        when attach_cls != 0 and props bshr 8 != attach_cls.
+            return true
+        when lookup_flag band ot/lf_use_mark_filtering_set != 0.
+            unless gdef.inMarkGlyphSet mark_filter_set g.glyph_id.
+                return true
+    false
+
+;;; Mutable OpenType shaping buffer backed by allocator region `R`.
+public ShapeBuffer = fun R: Region -> Type. newtype struct {
+    ;;; Active glyph sequence.
+    .glyphs: /mem/ArrayList R ShapeGlyph = (/mem/ArrayList R ShapeGlyph).empty
+    ;;; Resolved direction of the run being shaped.
+    .direction: types/ResolvedDirection = .ltr
+    ;;; Monotonic ligature ID allocator (`1..=31`, wrapping cleanly).
+    .next_lig_id: U8 = 1
+} with
+    ;;; Create an empty `ShapeBuffer` for direction `dir`.
+    init = fun dir: types/ResolvedDirection -> Self.
+        Self{ .direction = dir, .next_lig_id = 1 }
+
+    ;;; Release buffer memory.
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+        self.glyphs.deinit ()
+
+    ;;; Return the number of glyphs currently in the buffer.
+    len = fun self: ptr $Rs Self -> USize with [/mem/Read Rs].
+        self.glyphs.len ()
+
+    ;;; Return a mutable slice over all glyphs in the buffer.
+    glyphSlice = fun self: ptr $Rs Self -> ptr R slice ShapeGlyph with [/mem/Read Rs].
+        self.glyphs.slice ()
+
+    ;;; Allocate a fresh non-zero 5-bit ligature identifier (`1..=31`).
+    allocLigId = fun self: ptr $Rs Self -> U8 with [/mem/ReadWrite Rs].
+        id = self.next_lig_id
+        self.next_lig_id <- if id >= 31. 1 else id + 1
+        id
+
+    ;;; Decode UTF-8 `text` into initial `ShapeGlyph` entries starting at `cluster_base`.
+    addUtf8 = fun
+        self: ptr $Rs Self
+        text: ptr $Rt slice U8
+        cluster_base: U32
+    -> () with [/mem/ReadWrite Rs, /mem/Read Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        pos = local USize 0
+        while pos < text.len.
+            cl = cluster_base + /instr/castWrap U32 pos
+            cp = match /unicode/decodeUtf8 text pos.
+                val d => do
+                    pos <- pos + USize d.len
+                    d.cp
+                null => do
+                    pos <- pos + 1
+                    /unicode/replacement_char
+            self.glyphs.append ShapeGlyph{
+                .cp = cp
+                .cluster = cl
+                .mask = 1
+                .var2 = /unicode/combiningClass cp
+            }
+
+    ;;; Mark `GlyphFlags.unsafe_to_break` across `[start, end)`.
+    markUnsafe = fun self: ptr $Rs Self, start: USize, end: USize -> ()
+        with [/mem/Read Rs, /mem/ReadWrite R].
+            sl = self.glyphs.slice ()
+            hi = /math/min end sl.len
+            i = local start
+            while i < hi.
+                sl[i].flags <- sl[i].flags.withFlag types/GlyphFlags.unsafe_to_break
+                i <- i + 1
+
+    ;;; Merge clusters across `[start, end)` to their minimum cluster value and mark `unsafe_to_break`.
+    mergeClusters = fun self: ptr $Rs Self, start: USize, end: USize -> ()
+        with [/mem/Read Rs, /mem/ReadWrite R].
+            sl = self.glyphs.slice ()
+            hi = /math/min end sl.len
+            when start + 1 >= hi. return
+            min_cl = local sl[start].cluster
+            i = local start + 1
+            while i < hi.
+                when sl[i].cluster < min_cl. min_cl <- sl[i].cluster
+                i <- i + 1
+            ;; Extend merge range to any neighboring glyphs sharing the boundary clusters (HarfBuzz Level 0).
+            lo = local start
+            while lo > 0 and sl[lo - 1].cluster == sl[start].cluster.
+                lo <- lo - 1
+            ext_hi = local hi
+            while ext_hi < sl.len and sl[ext_hi].cluster == sl[hi - 1].cluster.
+                ext_hi <- ext_hi + 1
+            i <- lo
+            while i < ext_hi.
+                sl[i].cluster <- min_cl
+                sl[i].flags <- sl[i].flags.withFlag types/GlyphFlags.unsafe_to_break
+                i <- i + 1
+
+    ;;; Merge combining marks (`Mn`/`Mc`/`Me` or `ccc > 0`) onto their preceding base cluster
+    ;;; matching HarfBuzz's default `HB_BUFFER_CLUSTER_LEVEL_MONOTONE_GRAPHEMES` policy.
+    formGraphemeClusters = fun self: ptr $Rs Self -> () with [/mem/Read Rs, /mem/ReadWrite R].
+        sl = self.glyphs.slice ()
+        n = sl.len
+        when n <= 1. return
+        base_cl = local sl[0].cluster
+        i = local USize 1
+        while i < n.
+            cp = sl[i].cp
+            gc = /unicode/generalCategory cp
+            ccc = /unicode/combiningClass cp
+            is_ext = gc == .mn or gc == .mc or gc == .me or ccc > 0 or cp == 0x200D or cp == 0x0E33 or cp == 0x0EB3
+            if is_ext.
+                sl[i].cluster <- base_cl
+            else
+                base_cl <- sl[i].cluster
+            i <- i + 1
+
+    ;;; Refresh `GDEF` `glyph_props` for glyph at index `idx`.
+    refreshGlyphProps = fun
+        self: ptr $Rs Self
+        idx: USize
+        gdef: ptr $Rg (ot/GdefTable $Rsrc)
+        extra_bits: U16
+    -> () with [/mem/Read Rs, /mem/ReadWrite R, /mem/Read Rg, /mem/Read Rsrc].
+        sl = self.glyphs.slice ()
+        when idx >= sl.len. return
+        gid = sl[idx].glyph_id
+        if gdef.hasGlyphClasses ().
+            gc = gdef.glyphClass gid
+            ma = gdef.markAttachClass gid
+            sl[idx].glyph_props <- encodeGdefProps gc ma bor extra_bits
+        else
+            ;; Fallback classification from Unicode GeneralCategory when font lacks GDEF.
+            ugc = /unicode/generalCategory sl[idx].cp
+            gcls = if ugc == .mn or ugc == .me. ot/gdef_mark else ot/gdef_base
+            sl[idx].glyph_props <- encodeGdefProps gcls 0 bor extra_bits
+
+    ;;; Refresh `GDEF` `glyph_props` across the entire buffer.
+    refreshAllProps = fun
+        self: ptr $Rs Self
+        gdef: ptr $Rg (ot/GdefTable $Rsrc)
+    -> () with [/mem/Read Rs, /mem/ReadWrite R, /mem/Read Rg, /mem/Read Rsrc].
+        i = local USize 0
+        while i < self.glyphs.len ().
+            self.refreshGlyphProps i gdef 0
+            i <- i + 1
+
+    ;;; Reverse glyphs in `[start, end)` in-place.
+    reverseRange = fun self: ptr $Rs Self, start: USize, end: USize -> ()
+        with [/mem/Read Rs, /mem/ReadWrite R].
+            sl = self.glyphs.slice ()
+            hi = /math/min end sl.len
+            when start + 1 >= hi. return
+            l = local start
+            r = local hi - 1
+            while l < r.
+                tmp = sl[l]
+                sl[l] <- sl[r]
+                sl[r] <- tmp
+                l <- l + 1
+                r <- r - 1
+
+    ;;; Reverse the entire buffer (converting RTL logical order to visual left-to-right order).
+    reverse = fun self: ptr $Rs Self -> () with [/mem/Read Rs, /mem/ReadWrite R].
+        self.reverseRange 0 (self.glyphs.len ())
+
+    ;;; Resolve GPOS cursive and mark attachment chains into final `(x_offset, y_offset)` coordinates.
+    resolveAttachments = fun self: ptr $Rs Self -> () with [/mem/Read Rs, /mem/ReadWrite R].
+        sl = self.glyphs.slice ()
+        n = sl.len
+        ;; Propagate cursive attachment chains iteratively up to bounded depth.
+        pass = local U32 0
+        while pass < 16.
+            changed = local false
+            i = local USize 0
+            while i < n.
+                when sl[i].attach_type == attach_cursive and sl[i].attach_chain != 0.
+                    parent_i = /instr/castWrap I32 i + I32 sl[i].attach_chain
+                    when parent_i >= 0 and USize (/refl/convert USize parent_i) < n.
+                        pi = /refl/convert USize parent_i
+                        when sl[pi].attach_chain == 0 or sl[pi].attach_type != attach_cursive.
+                            sl[i].x_offset <- sl[i].x_offset + sl[pi].x_offset
+                            sl[i].y_offset <- sl[i].y_offset + sl[pi].y_offset
+                            sl[i].attach_chain <- 0
+                            sl[i].attach_type <- attach_none
+                            changed <- true
+                i <- i + 1
+            unless changed. break
+            pass <- pass + 1
+
+        ;; Propagate mark attachment chains (mark-to-base, mark-to-ligature, mark-to-mark).
+        pass <- 0
+        while pass < 16.
+            changed = local false
+            i = local USize 0
+            while i < n.
+                when sl[i].attach_type == attach_mark and sl[i].attach_chain != 0.
+                    parent_i = /instr/castWrap I32 i + I32 sl[i].attach_chain
+                    when parent_i >= 0 and /refl/convert USize parent_i < n.
+                        pi = /refl/convert USize parent_i
+                        when sl[pi].attach_type != attach_mark or sl[pi].attach_chain == 0.
+                            ;; Accumulate advance deltas between parent and child along the visual stream.
+                            dx = local sl[pi].x_offset
+                            dy = local sl[pi].y_offset
+                            if self.direction == .ltr.
+                                if pi < i.
+                                    k = local pi
+                                    while k < i.
+                                        dx <- dx - sl[k].x_advance
+                                        dy <- dy - sl[k].y_advance
+                                        k <- k + 1
+                                else
+                                    k = local i
+                                    while k < pi.
+                                        dx <- dx + sl[k].x_advance
+                                        dy <- dy + sl[k].y_advance
+                                        k <- k + 1
+                            else
+                                ;; In RTL visual order (after buffer reversal), marks appear to the left of their base.
+                                if i < pi.
+                                    k = local i
+                                    while k < pi.
+                                        dx <- dx + sl[k].x_advance
+                                        dy <- dy + sl[k].y_advance
+                                        k <- k + 1
+                                else
+                                    k = local pi
+                                    while k < i.
+                                        dx <- dx - sl[k].x_advance
+                                        dy <- dy - sl[k].y_advance
+                                        k <- k + 1
+                            sl[i].x_offset <- sl[i].x_offset + dx
+                            sl[i].y_offset <- sl[i].y_offset + dy
+                            sl[i].attach_chain <- 0
+                            sl[i].attach_type <- attach_none
+                            changed <- true
+                i <- i + 1
+            unless changed. break
+            pass <- pass + 1
+
+    ;;; Append final unscaled `ShapedGlyphUnits` into `out`.
+    emitUnits = fun
+        self: ptr $Rs Self
+        out: ptr $Ro (/mem/ArrayList $Ra types/ShapedGlyphUnits)
+    -> () with [
+        /mem/Read Rs
+        /mem/Read R
+        /mem/ReadWrite Ro
+        /mem/ReadWrite Ra
+        /mem/Alloc Ra
+        /ctrl/Err
+    ].
+        sl = self.glyphs.slice ()
+        out.ensureCapacity (out.len () + sl.len)
+        i = local USize 0
+        while i < sl.len.
+            g = sl[i]
+            out.append types/ShapedGlyphUnits{
+                .glyph_id = g.glyph_id
+                .cluster = g.cluster
+                .x_advance = g.x_advance
+                .y_advance = g.y_advance
+                .x_offset = g.x_offset
+                .y_offset = g.y_offset
+                .flags = g.flags
+            }
+            i <- i + 1
+
+    ;;; Append final scaled logical-pixel `ShapedGlyph`s into `out`.
+    emitScaled = fun
+        self: ptr $Rs Self
+        scale: F32
+        letter_spacing: F32
+        out: ptr $Ro (/mem/ArrayList $Ra types/ShapedGlyph)
+    -> () with [
+        /mem/Read Rs
+        /mem/Read R
+        /mem/ReadWrite Ro
+        /mem/ReadWrite Ra
+        /mem/Alloc Ra
+        /ctrl/Err
+    ].
+        sl = self.glyphs.slice ()
+        out.ensureCapacity (out.len () + sl.len)
+        i = local USize 0
+        while i < sl.len.
+            g = sl[i]
+            add_ls = if g.glyph_props band gp_mark == 0. letter_spacing else 0.0
+            out.append types/ShapedGlyph{
+                .glyph_id = g.glyph_id
+                .cluster = g.cluster
+                .x_advance = /refl/convert F32 g.x_advance * scale + add_ls
+                .y_advance = /refl/convert F32 g.y_advance * scale
+                .x_offset = /refl/convert F32 g.x_offset * scale
+                .y_offset = /refl/convert F32 g.y_offset * scale
+                .flags = g.flags
+            }
+            i <- i + 1

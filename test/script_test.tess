@@ -1,0 +1,39 @@
+;;; Freestanding unit tests for UAX #24 Script Itemization (`~/text/script`).
+
+sc = ~/text/script
+types = ~/text/types
+
+private test_heap = shared (array 262144 U8) undefined
+
+private withHeap = fun body: fun () -> () with [
+    /mem/Alloc 'Shared
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+] -> ()
+    with [/mem/ReadWrite 'Shared, /ctrl/Err].
+        fl = local (/mem/FreeListAllocator 'Shared).empty
+        /testing/expect. fl.initSlice test_heap[0 ..< 262144]
+        fl.run body
+
+test mixed_script_segmentation_and_brackets = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        ;; "Hello (مرحبا) world" -> Latin "(", Arabic "مرحبا", Latin ") world"
+        runs = local sc/itemizeScripts 'Shared "Hello (\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}) world"
+        defer runs.deinit ()
+        sl = runs.slice ()
+        /testing/expectEqual (USize 3) sl.len
+        /testing/expect. sl[0].script == types/Script.latin
+        /testing/expect. sl[1].script == types/Script.arabic
+        /testing/expect. sl[2].script == types/Script.latin
+
+test opentype_script_tags = fun () -> () with [/ctrl/Err].
+    dev = sc/otScriptTags types/Script.devanagari
+    /testing/expectEqual (U8 3) dev.len
+    /testing/expect. dev.tags[0] == types/otTag "dev2"
+    /testing/expect. dev.tags[1] == types/otTag "deva"
+    /testing/expect. dev.tags[2] == types/otTag "DFLT"
+
+    arab = sc/otScriptTags types/Script.arabic
+    /testing/expectEqual (U8 2) arab.len
+    /testing/expect. arab.tags[0] == types/otTag "arab"
+    /testing/expect. arab.tags[1] == types/otTag "DFLT"

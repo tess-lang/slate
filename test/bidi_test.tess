@@ -1,0 +1,73 @@
+;;; Freestanding unit tests for UAX #9 BiDi (`~/text/bidi`).
+
+bidi = ~/text/bidi
+types = ~/text/types
+
+private test_heap = shared (array 262144 U8) undefined
+
+private withHeap = fun body: fun () -> () with [
+    /mem/Alloc 'Shared
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+] -> ()
+    with [/mem/ReadWrite 'Shared, /ctrl/Err].
+        fl = local (/mem/FreeListAllocator 'Shared).empty
+        /testing/expect. fl.initSlice test_heap[0 ..< 262144]
+        fl.run body
+
+test ltr_and_rtl_paragraphs = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        p_ltr = local bidi/resolveParagraph 'Shared "hello world" .auto
+        defer p_ltr.deinit ()
+        /testing/expect. p_ltr.baseDirection () == .ltr
+        /testing/expectEqual (USize 11) (p_ltr.len ())
+        lvls = p_ltr.levelSlice ()
+        /testing/expectEqual (U8 0) lvls[0]
+
+        ;; Hebrew "שלום" (U+05E9 U+05DC U+05D5 U+05DD)
+        p_rtl = local bidi/resolveParagraph 'Shared "\u{05E9}\u{05DC}\u{05D5}\u{05DD}" .auto
+        defer p_rtl.deinit ()
+        /testing/expect. p_rtl.baseDirection () == .rtl
+        /testing/expectEqual (USize 4) (p_rtl.len ())
+        rlvls = p_rtl.levelSlice ()
+        /testing/expectEqual (U8 1) rlvls[0]
+        /testing/expectEqual (U8 1) rlvls[3]
+
+test mixed_ltr_rtl_and_numbers = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        ;; "abc שלום 123" under LTR base: L=0, R=1, EN following R -> level 2
+        p = local bidi/resolveParagraph 'Shared "abc \u{05E9}\u{05DC} 123" .ltr
+        defer p.deinit ()
+        lvls = p.levelSlice ()
+        /testing/expectEqual (U8 0) lvls[0]
+        /testing/expectEqual (U8 1) lvls[4]
+        /testing/expectEqual (U8 1) lvls[5]
+        /testing/expectEqual (U8 2) lvls[7]
+
+test visual_reordering_and_mirroring = fun () -> () with [/ctrl/Err].
+    spans = local [
+        bidi/VisualRunSpan{ .index = 0, .level = 0 }
+        bidi/VisualRunSpan{ .index = 1, .level = 1 }
+        bidi/VisualRunSpan{ .index = 2, .level = 2 }
+        bidi/VisualRunSpan{ .index = 3, .level = 1 }
+        bidi/VisualRunSpan{ .index = 4, .level = 0 }
+    ]
+    bidi/reorderVisualRuns spans[0 ..< 5]
+    /testing/expectEqual (U32 0) spans[0].index
+    /testing/expectEqual (U32 3) spans[1].index
+    /testing/expectEqual (U32 2) spans[2].index
+    /testing/expectEqual (U32 1) spans[3].index
+    /testing/expectEqual (U32 4) spans[4].index
+
+    /testing/expectEqual (U32 ')') (bidi/mirrorForLevel '(' 1)
+    /testing/expectEqual (U32 '(') (bidi/mirrorForLevel '(' 0)
+
+test inline_block_object_replacement_bidi = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        ;; RTL paragraph with embedded U+FFFC inline-block between Hebrew words
+        p = local bidi/resolveParagraph 'Shared "\u{05E9}\u{05DC} \u{FFFC} \u{05D5}\u{05DD}" .rtl
+        defer p.deinit ()
+        lvls = p.levelSlice ()
+        /testing/expectEqual (U8 1) lvls[0]
+        /testing/expectEqual (U8 1) lvls[3]
+        /testing/expectEqual (U8 1) lvls[5]

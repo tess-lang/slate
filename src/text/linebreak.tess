@@ -1,0 +1,427 @@
+;;; Full Unicode 18.0.0 UAX #14 Line Breaking Algorithm in pure Tess.
+;;;
+;;; Implements LB1-LB31 including Unicode 15.1-18.0 rules (LB15a-d directional quotes and
+;;; decimal marks, LB19a East Asian quotes, LB20a/LB21a hyphens, LB25 numeric sequences,
+;;; LB28a Brahmic orthographic syllables, LB30 East Asian parentheses, LB30a RI pairs,
+;;; LB30b emoji modifiers, and U+FFFC inline-block anchors).
+
+types = ~/text/types
+ucd = ~/text/ucd
+
+;;; A single line-break opportunity at a UTF-8 byte boundary.
+public BreakOpportunity = struct {
+    ;;; Byte offset in the UTF-8 input string (`0 <= byte_offset <= text.len`).
+    .byte_offset: USize = 0
+    ;;; Break classification (`.allowed` or `.mandatory`).
+    .kind: types/BreakKind = .allowed
+}
+
+private LbToken = struct {
+    .cp: U32 = 0
+    .byte_off: USize = 0
+    .raw_cls: types/LineBreakClass = .xx
+    .cls: types/LineBreakClass = .al
+    .gc: /unicode/GeneralCategory = .cn
+    .ea_fwh: Bool = false
+    .ext_pict: Bool = false
+    .is_cm_or_zwj: Bool = false
+}
+
+private isHardBreak = fun c: types/LineBreakClass -> Bool.
+    c == .bk or c == .cr or c == .lf or c == .nl
+
+private isSpaceOrBreak = fun c: types/LineBreakClass -> Bool.
+    isHardBreak c or c == .sp or c == .zw
+
+private isAkOrAsOrDotted = fun t: LbToken -> Bool.
+    t.cls == .ak or t.cls == .as or t.cp == 0x25CC
+
+private isAkOrDotted = fun t: LbToken -> Bool.
+    t.cls == .ak or t.cp == 0x25CC
+
+private isQuPi = fun t: LbToken -> Bool.
+    t.cls == .qu and t.gc == .pi
+
+private isQuPf = fun t: LbToken -> Bool.
+    t.cls == .qu and t.gc == .pf
+
+private isNumSeqTail = fun c: types/LineBreakClass -> Bool.
+    c == .sy or c == .is_
+
+private resolveLb1 = fun raw: types/LineBreakClass, gc: /unicode/GeneralCategory -> types/LineBreakClass.
+    if raw == .ai or raw == .sg or raw == .xx.
+        .al
+    else if raw == .sa.
+        if gc == .mn or gc == .mc. .cm else .al
+    else if raw == .cj.
+        .ns
+    else
+        raw
+
+;;; Return the index of the effective base token at or before `idx` (skipping LB9 CM/ZWJ attachments).
+private lb9BaseIndex = fun toks: ptr $R slice LbToken, idx: USize -> USize with [/mem/Read R].
+    k = local idx
+    while k > 0 and toks[k].is_cm_or_zwj and not isSpaceOrBreak toks[k - 1].cls.
+        k <- k - 1
+    k
+
+;;; Return the effective LB9/LB10 class of token `idx`.
+private effectiveClass = fun toks: ptr $R slice LbToken, idx: USize -> types/LineBreakClass
+    with [/mem/Read R].
+        b = lb9BaseIndex toks idx
+        c = toks[b].cls
+        if c == .cm or c == .zwj. .al else c
+
+;;; Return the effective LB9/LB10 base token of `idx` (for cp/gc/ea_fwh/ext_pict queries).
+private effectiveToken = fun toks: ptr $R slice LbToken, idx: USize -> LbToken with [/mem/Read R].
+    b = lb9BaseIndex toks idx
+    t = local toks[b]
+    when t.cls == .cm or t.cls == .zwj.
+        t.cls <- .al
+    t
+
+;;; Return the previous non-SP effective base index before `idx`, or `null` if at start of text.
+private prevNonSp = fun toks: ptr $R slice LbToken, idx: USize -> opt USize with [/mem/Read R].
+    k = local idx
+    loop
+        b = lb9BaseIndex toks k
+        when toks[b].cls != .sp. return b
+        when b == 0. return null
+        k <- b - 1
+
+;;; Return the next effective base index strictly after `idx` (skipping LB9 CM/ZWJ attached to `idx`), or `null` at eot.
+private nextBaseAfter = fun toks: ptr $R slice LbToken, idx: USize -> opt USize with [/mem/Read R].
+    n = toks.len
+    k = local idx + 1
+    while k < n and toks[k].is_cm_or_zwj and not isSpaceOrBreak toks[k - 1].cls.
+        k <- k + 1
+    if k < n. k else null
+
+;;; Return the previous effective base index strictly before `b` (where `b` is already an LB9 base), or `null` at sot.
+private prevBaseBefore = fun toks: ptr $R slice LbToken, b: USize -> opt USize with [/mem/Read R].
+    when b == 0. return null
+    lb9BaseIndex toks (b - 1)
+
+;;; Evaluate whether `(PR|PO) (OP|HY)? NU` or `(OP|HY) NU` or `NU (SY|IS)* (CL|CP)? (PO|PR)?` matches across boundary `(prev_b, cur_i)` per UAX #14 LB25.
+private matchLb25 = fun toks: ptr $R slice LbToken, prev_b: USize, cur_i: USize -> Bool
+    with [/mem/Read R].
+        a = effectiveClass toks prev_b
+        b = effectiveClass toks cur_i
+        ;; Case 1: NU (SY | IS)* CL/CP? x (PO | PR)
+        when b == .po or b == .pr.
+            p = local (opt USize) prev_b
+            when p is val pi, effectiveClass toks pi == .cl or effectiveClass toks pi == .cp.
+                p <- prevBaseBefore toks pi
+            while p is val pi, isNumSeqTail (effectiveClass toks pi).
+                p <- prevBaseBefore toks pi
+            when p is val pi, effectiveClass toks pi == .nu.
+                return true
+        ;; Case 2: NU (SY | IS)* x (CL | CP | NU | SY | IS)
+        when b == .cl or b == .cp or b == .nu or b == .sy or b == .is_.
+            p = local (opt USize) prev_b
+            while p is val pi, isNumSeqTail (effectiveClass toks pi).
+                p <- prevBaseBefore toks pi
+            when p is val pi, effectiveClass toks pi == .nu.
+                return true
+        ;; Case 3: (PR | PO) x (OP | HY)? NU
+        when a == .pr or a == .po.
+            when b == .nu. return true
+            when b == .op or b == .hy.
+                when nextBaseAfter toks cur_i is val ni, effectiveClass toks ni == .nu.
+                    return true
+        ;; Case 4: (OP | HY | IS) x NU
+        when (a == .op or a == .hy or a == .is_) and b == .nu.
+            return true
+        false
+
+;;; Compute the UAX #14 break decision between `toks[cur_i - 1]` and `toks[cur_i]`.
+private breakBetween = fun toks: ptr $R slice LbToken, cur_i: USize -> types/BreakKind
+    with [/mem/Read R].
+        prev_raw = toks[cur_i - 1]
+        cur_raw = toks[cur_i]
+
+        ;; LB4: Always break after hard line breaks.
+        when prev_raw.cls == .bk. return .mandatory
+        ;; LB5: Treat CR followed by LF, as well as CR, LF, and NL as hard line breaks.
+        when prev_raw.cls == .cr and cur_raw.cls == .lf. return .none
+        when prev_raw.cls == .cr or prev_raw.cls == .lf or prev_raw.cls == .nl. return .mandatory
+
+        ;; LB6: Do not break before hard line breaks.
+        when isHardBreak cur_raw.cls. return .none
+
+        ;; LB7: Do not break before spaces or zero width space.
+        when cur_raw.cls == .sp or cur_raw.cls == .zw. return .none
+
+        ;; LB8: Break before any character following a zero-width space, even if one or more spaces intervene.
+        when prevNonSp toks (cur_i - 1) is val pns, toks[pns].cls == .zw.
+            return .allowed
+
+        ;; LB8a: Do not break after a zero width joiner.
+        when prev_raw.raw_cls == .zwj. return .none
+
+        ;; LB9: Do not break a combining character sequence (treat X (CM|ZWJ)* as X unless X is BK/CR/LF/NL/SP/ZW).
+        when cur_raw.is_cm_or_zwj and not isSpaceOrBreak prev_raw.cls.
+            return .none
+
+        ;; Compute effective LB9/LB10 base tokens on both sides of the boundary.
+        prev_b = lb9BaseIndex toks (cur_i - 1)
+        lt = effectiveToken toks prev_b
+        rt = effectiveToken toks cur_i
+        a = lt.cls
+        b = rt.cls
+
+        ;; LB11: Do not break before or after Word joiner and related characters.
+        when a == .wj or b == .wj. return .none
+
+        ;; LB12: Do not break after NBSP and related characters.
+        when a == .gl. return .none
+        ;; LB12a: Do not break before NBSP and related characters, except after spaces and hyphens.
+        when b == .gl and a != .sp and a != .hy and a != .hh. return .none
+
+        ;; LB13: Do not break before ‘]’ or ‘!’ or ‘/’, even after spaces.
+        when b == .cl or b == .cp or b == .ex or b == .sy. return .none
+
+        ;; LB14: Do not break after ‘[’, even after spaces.
+        when prevNonSp toks (cur_i - 1) is val pns, effectiveClass toks pns == .op.
+            return .none
+
+        ;; LB15a: Do not break after an unresolved initial punctuation that lies at the start of the line,
+        ;; after a space, after opening punctuation, or after an unresolved quotation mark, even after spaces.
+        when prevNonSp toks (cur_i - 1) is val pns, isQuPi (effectiveToken toks pns).
+            ok_before = match prevBaseBefore toks pns.
+                null => true
+                val pb => do
+                    pc = effectiveClass toks pb
+                    isHardBreak pc or pc == .op or pc == .qu or pc == .gl or pc == .sp or pc == .zw
+            when ok_before. return .none
+
+        ;; LB15b: Do not break before an unresolved final punctuation that lies at the end of the line,
+        ;; before a space, before a prohibited break, or before an unresolved quotation mark.
+        when isQuPf rt.
+            ok_after = match nextBaseAfter toks cur_i.
+                null => true
+                val nb => do
+                    nc = effectiveClass toks nb
+                    nc == .sp or nc == .gl or nc == .wj or nc == .cl or nc == .qu or nc == .cp
+                        or nc == .ex or nc == .is_ or nc == .sy or isHardBreak nc or nc == .zw
+            when ok_after. return .none
+
+        ;; LB15c: Break before a decimal mark that follows a space, for instance in ‘subtract .5’.
+        when a == .sp and b == .is_.
+            when nextBaseAfter toks cur_i is val nb, effectiveClass toks nb == .nu.
+                return .allowed
+
+        ;; LB15d: Otherwise, do not break before ‘;’, ‘,’, or ‘.’, even after spaces.
+        when b == .is_. return .none
+
+        ;; LB16: Do not break between closing punctuation and a nonstarter (lb=NS), even with intervening spaces.
+        when b == .ns.
+            when prevNonSp toks (cur_i - 1) is val pns.
+                pc = effectiveClass toks pns
+                when pc == .cl or pc == .cp. return .none
+
+        ;; LB17: Do not break within ‘——’, even with intervening spaces.
+        when b == .b2.
+            when prevNonSp toks (cur_i - 1) is val pns, effectiveClass toks pns == .b2.
+                return .none
+
+        ;; LB18: Break after spaces.
+        when a == .sp. return .allowed
+
+        ;; LB19: Do not break before non-initial unresolved quotation marks, nor after non-final unresolved quotation marks.
+        when b == .qu and not isQuPi rt. return .none
+        when a == .qu and not isQuPf lt. return .none
+
+        ;; LB19a: Unless surrounded by East Asian characters, do not break either side of any unresolved quotation marks.
+        when b == .qu.
+            when not lt.ea_fwh. return .none
+            after_non_ea = match nextBaseAfter toks cur_i.
+                null => true
+                val nb => not (effectiveToken toks nb).ea_fwh
+            when after_non_ea. return .none
+        when a == .qu.
+            when not rt.ea_fwh. return .none
+            before_non_ea = match prevBaseBefore toks prev_b.
+                null => true
+                val pb => not (effectiveToken toks pb).ea_fwh
+            when before_non_ea. return .none
+
+        ;; LB20: Break before and after unresolved CB (including U+FFFC inline-block anchors).
+        when a == .cb or b == .cb. return .allowed
+
+        ;; LB20a: Do not break after a word-initial hyphen.
+        when (a == .hy or a == .hh) and (b == .al or b == .hl).
+            word_initial = match prevBaseBefore toks prev_b.
+                null => true
+                val pb => do
+                    pc = effectiveClass toks pb
+                    isHardBreak pc or pc == .sp or pc == .zw or pc == .cb or pc == .gl
+            when word_initial. return .none
+
+        ;; LB21: Do not break before hyphen-minus, other hyphens, fixed-width spaces, small kana,
+        ;; and other non-starters, or after acute accents.
+        when b == .ba or b == .hh or b == .hy or b == .ns. return .none
+        when a == .bb. return .none
+
+        ;; LB21a: Do not break after Hebrew + Hyphen.
+        when (a == .hy or a == .hh) and b != .hl.
+            when prevBaseBefore toks prev_b is val pb, effectiveClass toks pb == .hl.
+                return .none
+
+        ;; LB21b: Do not break between Solidus and Hebrew letters.
+        when a == .sy and b == .hl. return .none
+
+        ;; LB22: Do not break before ellipses.
+        when b == .in_. return .none
+
+        ;; LB23: Do not break between digits and letters.
+        when (a == .al or a == .hl) and b == .nu. return .none
+        when a == .nu and (b == .al or b == .hl). return .none
+
+        ;; LB23a: Do not break between numeric prefixes and ideographs, or between ideographs and numeric postfixes.
+        when a == .pr and (b == .id or b == .eb or b == .em). return .none
+        when (a == .id or a == .eb or a == .em) and b == .po. return .none
+
+        ;; LB24: Do not break between numeric prefix/postfix and letters, or between letters and prefix/postfix.
+        when (a == .pr or a == .po) and (b == .al or b == .hl). return .none
+        when (a == .al or a == .hl) and (b == .pr or b == .po). return .none
+
+        ;; LB25: Do not break between numeric sequences (Unicode 15.1-18.0).
+        when matchLb25 toks prev_b cur_i. return .none
+
+        ;; LB26: Do not break a Korean syllable.
+        when a == .jl and (b == .jl or b == .jv or b == .h2 or b == .h3). return .none
+        when (a == .jv or a == .h2) and (b == .jv or b == .jt). return .none
+        when (a == .jt or a == .h3) and b == .jt. return .none
+
+        ;; LB27: Treat a Korean Syllable Block the same as ID.
+        when (a == .jl or a == .jv or a == .jt or a == .h2 or a == .h3) and b == .po. return .none
+        when a == .pr and (b == .jl or b == .jv or b == .jt or b == .h2 or b == .h3). return .none
+
+        ;; LB28: Do not break between alphabetics.
+        when (a == .al or a == .hl) and (b == .al or b == .hl). return .none
+
+        ;; LB28a: Do not break inside the orthographic syllables of Brahmic scripts.
+        when a == .ap and isAkOrAsOrDotted rt. return .none
+        when isAkOrAsOrDotted lt and (b == .vf or b == .vi). return .none
+        when a == .vi and isAkOrDotted rt.
+            when prevBaseBefore toks prev_b is val pb, isAkOrAsOrDotted (effectiveToken toks pb).
+                return .none
+        when isAkOrAsOrDotted lt and isAkOrAsOrDotted rt.
+            when nextBaseAfter toks cur_i is val nb, effectiveClass toks nb == .vf.
+                return .none
+
+        ;; LB29: Do not break between numeric punctuation and alphabetics.
+        when a == .is_ and (b == .al or b == .hl). return .none
+
+        ;; LB30: Do not break between letters, numbers, or ordinary symbols and opening or closing parentheses.
+        when (a == .al or a == .hl or a == .nu) and b == .op and not rt.ea_fwh. return .none
+        when a == .cp and not lt.ea_fwh and (b == .al or b == .hl or b == .nu). return .none
+
+        ;; LB30a: Break between two regional indicator symbols if and only if there are an even number
+        ;; of regional indicators preceding the position of the break.
+        when a == .ri and b == .ri.
+            ri_count = local USize 1
+            p = local prevBaseBefore toks prev_b
+            while p is val pi, effectiveClass toks pi == .ri.
+                ri_count <- ri_count + 1
+                p <- prevBaseBefore toks pi
+            when ri_count band 1 == 1. return .none
+
+        ;; LB30b: Do not break between an emoji base (or unassigned Extended_Pictographic) and an emoji modifier.
+        when b == .em.
+            when a == .eb. return .none
+            when lt.ext_pict and lt.gc == .cn. return .none
+
+        ;; LB31: Break everywhere else.
+        .allowed
+
+;;; Compute all UAX #14 line-break opportunities for a decoded codepoint slice (for tests and conformance).
+public findLineBreaksCodepoints = fun
+    R: Region
+    cps: ptr $Rc slice U32
+-> /mem/ArrayList R BreakOpportunity with [/mem/Read Rc, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R BreakOpportunity).empty
+    unwind defer out.deinit ()
+    n = cps.len
+    when n == 0. return out
+
+    toks = local (/mem/ArrayList R LbToken).empty
+    defer toks.deinit ()
+    toks.ensureCapacity n
+
+    i = local USize 0
+    while i < n.
+        cp = cps[i]
+        raw = ucd/lineBreakClass cp
+        gc = /unicode/generalCategory cp
+        cls = resolveLb1 raw gc
+        toks.append LbToken{
+            .cp = cp
+            .byte_off = i
+            .raw_cls = raw
+            .cls = cls
+            .gc = gc
+            .ea_fwh = ucd/isEastAsianFWH cp
+            .ext_pict = ucd/isExtendedPictographic cp
+            .is_cm_or_zwj = cls == .cm or cls == .zwj
+        }
+        i <- i + 1
+
+    tsl = toks.slice ()
+    i <- 1
+    while i < n.
+        bk = breakBetween tsl i
+        when bk != .none.
+            out.append BreakOpportunity{ .byte_offset = i, .kind = bk }
+        i <- i + 1
+    ;; LB3: Always break at end of text.
+    out.append BreakOpportunity{ .byte_offset = n, .kind = .mandatory }
+    out
+
+;;; Compute all UAX #14 line-break opportunities (with UTF-8 byte offsets) across `text`.
+public findLineBreaks = fun
+    R: Region
+    text: ptr $Rt slice U8
+-> /mem/ArrayList R BreakOpportunity with [/mem/Read Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R BreakOpportunity).empty
+    unwind defer out.deinit ()
+    when text.len == 0. return out
+
+    toks = local (/mem/ArrayList R LbToken).empty
+    defer toks.deinit ()
+
+    pos = local USize 0
+    while pos < text.len.
+        off: USize = pos
+        cp = match /unicode/decodeUtf8 text pos.
+            val d => do
+                pos <- pos + USize d.len
+                d.cp
+            null => do
+                pos <- pos + 1
+                /unicode/replacement_char
+        raw = ucd/lineBreakClass cp
+        gc = /unicode/generalCategory cp
+        cls = resolveLb1 raw gc
+        toks.append LbToken{
+            .cp = cp
+            .byte_off = off
+            .raw_cls = raw
+            .cls = cls
+            .gc = gc
+            .ea_fwh = ucd/isEastAsianFWH cp
+            .ext_pict = ucd/isExtendedPictographic cp
+            .is_cm_or_zwj = cls == .cm or cls == .zwj
+        }
+
+    tsl = toks.slice ()
+    i = local USize 1
+    while i < tsl.len.
+        bk = breakBetween tsl i
+        when bk != .none.
+            out.append BreakOpportunity{ .byte_offset = tsl[i].byte_off, .kind = bk }
+        i <- i + 1
+    ;; LB3: Always break at end of text.
+    out.append BreakOpportunity{ .byte_offset = text.len, .kind = .mandatory }
+    out

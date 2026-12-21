@@ -1,0 +1,166 @@
+;;; Pure-Tess build script for the standalone freestanding `slate` UI library.
+;;;
+;;; Usage:
+;;;   tess build --list-steps
+;;;   tess build [ucd-gen|test-native|test-wasm|test-conformance|test-hb-oracle|check|fmt-check|test]
+
+ucd_gen = ~/ucd_gen
+
+private runUcdGen = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ucd_gen/generateSlateUcd ctx
+
+private runTestTarget = fun
+    ctx: ptr $R (/build/BuildCtx R)
+    target: ptr $Rt slice U8
+-> () with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
+    man_p = local ctx.path "package.tess"
+    defer man_p.deinit ()
+    t_ucd = local ctx.path "test/ucd_test.tess"
+    defer t_ucd.deinit ()
+    t_bidi = local ctx.path "test/bidi_test.tess"
+    defer t_bidi.deinit ()
+    t_lb = local ctx.path "test/linebreak_test.tess"
+    defer t_lb.deinit ()
+    t_sc = local ctx.path "test/script_test.tess"
+    defer t_sc.deinit ()
+    t_font = local ctx.path "test/font_test.tess"
+    defer t_font.deinit ()
+    t_shape = local ctx.path "test/shape_test.tess"
+    defer t_shape.deinit ()
+
+    cmd = local ctx.tessCmd ()
+    defer cmd.deinit ()
+    cmd.arg "test"
+    cmd.arg "--target"
+    cmd.arg target
+    cmd.arg "--manifest"
+    cmd.arg (man_p.slice ())
+    ctx.addStdlibFlag @cmd
+    cmd.arg (t_ucd.slice ())
+    cmd.arg (t_bidi.slice ())
+    cmd.arg (t_lb.slice ())
+    cmd.arg (t_sc.slice ())
+    cmd.arg (t_font.slice ())
+    cmd.arg (t_shape.slice ())
+    cmd.setCwd (ctx.rootDir ())
+    ctx.runChecked @cmd "slate unit tests failed"
+
+private testNative = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Running slate freestanding unit tests (native)"
+    runTestTarget ctx "native"
+
+private testWasm = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Running slate freestanding unit tests (wasm32)"
+    runTestTarget ctx "wasm32"
+
+private runNativeDriver = fun
+    ctx: ptr $R (/build/BuildCtx R)
+    src_rel: ptr 'Constant slice U8
+    bin_rel: ptr 'Constant slice U8
+    arg1: ptr $Ra slice U8
+    err_msg: ptr 'Constant slice U8
+-> () with [/mem/Read Ra, ...(/build/NativeBuildEffects R)].
+    man_p = local ctx.path "package.tess"
+    defer man_p.deinit ()
+    drv_src = local ctx.path src_rel
+    defer drv_src.deinit ()
+    bin_dir = local ctx.outPath "bin"
+    defer bin_dir.deinit ()
+    /fs/mkdir R (bin_dir.slice ())
+
+    drv_bin = local ctx.outPath bin_rel
+    defer drv_bin.deinit ()
+
+    cb = local ctx.tessCmd ()
+    defer cb.deinit ()
+    cb.arg "build"
+    cb.arg "--no-build-script"
+    cb.arg "--target=native"
+    cb.arg "--mode"
+    cb.arg (ctx.mode ())
+    cb.arg "--manifest"
+    cb.arg (man_p.slice ())
+    ctx.addStdlibFlag @cb
+    cb.arg "-o"
+    cb.arg (drv_bin.slice ())
+    cb.arg (drv_src.slice ())
+    cb.setCwd (ctx.rootDir ())
+    ctx.runChecked @cb "failed to compile native test driver"
+
+    cr = local (/process/Command R).init (drv_bin.slice ())
+    defer cr.deinit ()
+    when arg1.len > 0.
+        cr.arg arg1
+    cr.setCwd (ctx.rootDir ())
+    ctx.runChecked @cr err_msg
+
+private testConformance = fun ctx: ptr $R (/build/BuildCtx R) -> ()
+    with (/build/NativeBuildEffects R).
+        ctx.log "Running official Unicode 18.0.0 Bidi & LineBreak conformance suites"
+        cache_dir = local (/mem/ArrayList R U8).empty
+        defer cache_dir.deinit ()
+        cache_dir.appendSlice (ctx.cacheDir ())
+        cache_dir.appendSlice "/ucd/18.0.0"
+        runNativeDriver ctx "test/unicode_conformance.tess" "bin/unicode_conformance" (cache_dir.slice ()) "Unicode conformance suite failed"
+
+private testHbOracle = fun ctx: ptr $R (/build/BuildCtx R) -> ()
+    with (/build/NativeBuildEffects R).
+        ctx.log "Running libharfbuzz.so.0 differential shaping oracle"
+        runNativeDriver ctx "test/hb_oracle.tess" "bin/hb_oracle" "" "HarfBuzz differential shaping oracle failed"
+
+private checkTarget = fun
+    ctx: ptr $R (/build/BuildCtx R)
+    target: ptr $Rt slice U8
+-> () with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
+    man_p = local ctx.path "package.tess"
+    defer man_p.deinit ()
+    entry_p = local ctx.path "src/lib.tess"
+    defer entry_p.deinit ()
+
+    cmd = local ctx.tessCmd ()
+    defer cmd.deinit ()
+    cmd.arg "check"
+    cmd.arg "--target"
+    cmd.arg target
+    cmd.arg "--manifest"
+    cmd.arg (man_p.slice ())
+    ctx.addStdlibFlag @cmd
+    cmd.arg (entry_p.slice ())
+    ctx.runChecked @cmd "slate check failed"
+
+private runCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Checking slate/src/lib.tess (native & wasm32)"
+    checkTarget ctx "native"
+    checkTarget ctx "wasm32"
+
+private runFmtCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Checking Tess formatting across slate/"
+    cmd = local ctx.tessCmd ()
+    defer cmd.deinit ()
+    cmd.arg "fmt"
+    cmd.arg "--check"
+    cmd.arg "src"
+    cmd.arg "test"
+    cmd.arg "build"
+    cmd.arg "package.tess"
+    cmd.setCwd (ctx.rootDir ())
+    ctx.runChecked @cmd "slate formatting check failed"
+
+public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEffects R).
+    _ = b.addNamedTask "ucd-gen" "Download Unicode 18.0.0 UCD files and regenerate src/text/ucd_data/*.bin" runUcdGen
+    s_native = b.addNamedTask "test-native" "Run slate freestanding unit tests on native" testNative
+    s_wasm = b.addNamedTask "test-wasm" "Run slate freestanding unit tests on wasm32" testWasm
+    s_conf = b.addNamedTask "test-conformance" "Run official Unicode 18.0.0 BiDi & LineBreak conformance suites" testConformance
+    s_hb = b.addNamedTask "test-hb-oracle" "Run differential shaping oracle against libharfbuzz.so.0" testHbOracle
+    s_check = b.addNamedTask "check" "Typecheck and lower slate/src/lib.tess (native & wasm32)" runCheck
+    s_fmt = b.addNamedTask "fmt-check" "Verify canonical Tess formatting across slate/" runFmtCheck
+
+    s_test = b.step "test" "Run full slate verification suite (native, wasm32, conformance, hb-oracle, check, fmt)"
+    b.dependOn s_test s_native
+    b.dependOn s_test s_wasm
+    b.dependOn s_test s_conf
+    b.dependOn s_test s_hb
+    b.dependOn s_test s_check
+    b.dependOn s_test s_fmt
+
+    _ = b.aliasStep "default" "Default step (runs full slate verification suite)" s_test

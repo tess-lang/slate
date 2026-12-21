@@ -1,0 +1,230 @@
+;;; HarfBuzz-compatible text normalization, mirroring, variation selectors, and modified
+;;; canonical combining class sorting (`~/text/shape_normalize`).
+
+types = ~/text/types
+ucd = ~/text/ucd
+ttf = ~/font/ttf
+buf = ~/text/buffer
+
+;;; Return `true` when `cp` is a Unicode Variation Selector (BMP, Mongolian, or supplementary).
+public isVariationSelector = fun cp: U32 -> Bool.
+    (cp >= 0xFE00 and cp <= 0xFE0F)
+        or (cp >= 0xE0100 and cp <= 0xE01EF)
+        or (cp >= 0x180B and cp <= 0x180D)
+        or cp == 0x180F
+
+;;; Return `true` when `cp` is a default-ignorable format control hidden after GSUB (matching HarfBuzz).
+public isDefaultIgnorableForHide = fun cp: U32 -> Bool.
+    when cp == 0x200C or cp == 0x200D or cp == 0x00AD or cp == 0x034F. return true
+    when cp == 0x061C or cp == 0xFEFF. return true
+    when cp >= 0x200B and cp <= 0x200F. return true
+    when cp >= 0x202A and cp <= 0x202E. return true
+    when cp >= 0x2060 and cp <= 0x206F. return true
+    when isVariationSelector cp. return true
+    /unicode/isDefaultIgnorable cp
+
+;;; Return HarfBuzz's modified canonical combining class for `cp` (matching `hb_unicode_modified_combining_class`).
+public modifiedCombiningClass = fun cp: U32 -> U8.
+    ccc = /unicode/combiningClass cp
+    when ccc == 0. return 0
+    ;; Hebrew nikud and cantillation modified combining classes (matching HarfBuzz `reorder_marks_hebrew`:
+    ;; Shin/Sin dots (05C1/05C2) and Dagesh (05BC) precede vowel points (05B0..05BB, 05C7)).
+    when cp >= 0x0591 and cp <= 0x05C7.
+        when cp == 0x05C1. return 10 ;; SHIN DOT
+        when cp == 0x05C2. return 11 ;; SIN DOT
+        when cp == 0x05BC. return 12 ;; DAGESH
+        when cp == 0x05BF. return 13 ;; RAFE
+        when cp == 0x05B0. return 14 ;; SHEVA
+        when cp == 0x05B1. return 15 ;; HATAF SEGOL
+        when cp == 0x05B2. return 16 ;; HATAF PATAH
+        when cp == 0x05B3. return 17 ;; HATAF QAMATS
+        when cp == 0x05B4. return 18 ;; HIRIQ
+        when cp == 0x05B5. return 19 ;; TSERE
+        when cp == 0x05B6. return 20 ;; SEGOL
+        when cp == 0x05B7. return 21 ;; PATAH
+        when cp == 0x05B8. return 22 ;; QAMATS
+        when cp == 0x05C7. return 22 ;; QAMATS QATAN
+        when cp == 0x05B9. return 23 ;; HOLAM
+        when cp == 0x05BA. return 23 ;; HOLAM HASER FOR VAV
+        when cp == 0x05BB. return 24 ;; QUBUTS
+        when cp == 0x05BD. return 25 ;; METEG
+        when cp == 0x05C4. return 230
+        when cp == 0x05C5. return 220
+    ;; Arabic modified combining classes (fathatan..shadda..sukun + superscript alef).
+    when cp >= 0x0610 and cp <= 0x0670.
+        when cp == 0x064B. return 27 ;; FATHATAN
+        when cp == 0x064C. return 28 ;; DAMMATAN
+        when cp == 0x064D. return 29 ;; KASRATAN
+        when cp == 0x064E. return 30 ;; FATHA
+        when cp == 0x064F. return 31 ;; DAMMA
+        when cp == 0x0650. return 32 ;; KASRA
+        when cp == 0x0651. return 33 ;; SHADDA
+        when cp == 0x0652. return 34 ;; SUKUN
+        when cp == 0x0670. return 35 ;; SUPERSCRIPT ALEF
+        when cp == 0x0618. return 30
+        when cp == 0x0619. return 31
+        when cp == 0x061A. return 32
+    ;; Arabic/Syriac/Tibetan/Telugu/Thai/Lao UCD CCCs pass through directly.
+    ccc
+
+;;; Apply UAX #9 Rule L4 mirroring to codepoints in an RTL buffer before `cmap` mapping.
+public mirrorRtlChars = fun sb: ptr $Rs (buf/ShapeBuffer $R) -> ()
+    with [/mem/Read Rs, /mem/ReadWrite R].
+        when sb.direction != .rtl. return
+        sl = sb.glyphSlice ()
+        i = local USize 0
+        while i < sl.len.
+            when ucd/bidiMirroringGlyph sl[i].cp is val m.
+                sl[i].cp <- m
+            i <- i + 1
+
+;;; Normalize buffer via NFC when the font supports composed glyphs (or NFD when missing),
+;;; sort combining marks by modified combining class, and map codepoints to `glyph_id`s.
+public normalizeAndMapGlyphs = fun
+    sb: ptr $Rs (buf/ShapeBuffer $R)
+    face: ptr $Rf (ttf/FontFace $Rsrc)
+    script: types/Script
+    prefer_composed: Bool
+-> () with [
+    /mem/ReadWrite Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/Read Rf
+    /mem/Read Rsrc
+    /ctrl/Err
+].
+    _ = script
+    ;; Decompose any codepoint missing from `cmap` via `/unicode/normalizeNfd`, or compose adjacent pairs if supported.
+    tmp = local (/mem/ArrayList R buf/ShapeGlyph).empty
+    defer tmp.deinit ()
+    sl = sb.glyphSlice ()
+    tmp.ensureCapacity sl.len
+
+    i = local USize 0
+    while i < sl.len.
+        g = sl[i]
+        ;; Handle Unicode Variation Selector following `g`.
+        when i + 1 < sl.len and isVariationSelector sl[i + 1].cp.
+            when face.variationGlyphIndex g.cp sl[i + 1].cp is val vgid.
+                ng = local g
+                ng.glyph_id <- vgid
+                tmp.append ng
+                i <- i + 2
+                continue
+        gid = face.glyphIndex g.cp
+        if gid != 0 or g.cp < 0x80.
+            ng = local g
+            ng.glyph_id <- gid
+            ng.var2 <- modifiedCombiningClass g.cp
+            tmp.append ng
+        else
+            ;; Try canonical NFD decomposition when the precomposed codepoint has no glyph in the font.
+            utf8 = local [U8 0] ** 4
+            nbytes = /unicode/encodeUtf8 g.cp utf8[0 ..< 4] orelse U8 0
+            if nbytes > 0.
+                nfd = local /unicode/normalizeNfd R utf8[0 ..< USize nbytes]
+                defer nfd.deinit ()
+                nsl = nfd.slice ()
+                p = local USize 0
+                emitted = local USize 0
+                while p < nsl.len.
+                    match /unicode/decodeUtf8 nsl p.
+                        val d => do
+                            ng = local g
+                            ng.cp <- d.cp
+                            ng.glyph_id <- face.glyphIndex d.cp
+                            ng.var2 <- modifiedCombiningClass d.cp
+                            tmp.append ng
+                            emitted <- emitted + 1
+                            p <- p + USize d.len
+                        null => p <- p + 1
+                when emitted == 0.
+                    ng = local g
+                    ng.glyph_id <- 0
+                    ng.var2 <- modifiedCombiningClass g.cp
+                    tmp.append ng
+            else
+                ng = local g
+                ng.glyph_id <- 0
+                ng.var2 <- modifiedCombiningClass g.cp
+                tmp.append ng
+        i <- i + 1
+
+    ;; Sort contiguous combining mark runs (`var2 > 0`) stably by modified combining class.
+    tsl = tmp.slice ()
+    n = tsl.len
+    i <- 0
+    while i < n.
+        if tsl[i].var2 == 0.
+            i <- i + 1
+        else
+            r_start: USize = i
+            while i < n and tsl[i].var2 > 0.
+                i <- i + 1
+            ;; Insertion sort within `[r_start, i)` preserving relative order of equal classes.
+            k = local r_start + 1
+            while k < i.
+                cur = tsl[k]
+                j = local k
+                while j > r_start and tsl[j - 1].var2 > cur.var2.
+                    tsl[j] <- tsl[j - 1]
+                    j <- j - 1
+                tsl[j] <- cur
+                k <- k + 1
+
+    ;; Optional canonical recomposition (NFC) for adjacent starter + combining mark when font has the composed glyph.
+    if prefer_composed and n > 1.
+        sb.glyphs.clear ()
+        sb.glyphs.ensureCapacity n
+        idx = local USize 0
+        while idx < n.
+            g = tsl[idx]
+            ;; Try composing `(starter, mark)` using `/unicode/normalizeNfc` when `g` is a starter followed by a mark.
+            when g.var2 == 0 and idx + 1 < n and tsl[idx + 1].var2 > 0.
+                ;; Only compose when `g` and `tsl[idx+1]` are in a non-Indic/non-Hebrew-nikud pair that NFCs to 1 cp.
+                pair_buf = local [U8 0] ** 8
+                l1 = /unicode/encodeUtf8 g.cp pair_buf[0 ..< 4] orelse U8 0
+                l2 = /unicode/encodeUtf8 tsl[idx + 1].cp pair_buf[USize l1 ..< USize l1 + 4] orelse U8 0
+                when l1 > 0 and l2 > 0.
+                    nfc = local /unicode/normalizeNfc R pair_buf[0 ..< USize l1 + USize l2]
+                    defer nfc.deinit ()
+                    nsl = nfc.slice ()
+                    when
+                        /unicode/decodeUtf8 nsl 0 is val d
+                        USize d.len == nsl.len
+                        d.cp != g.cp
+                    .
+                        cgid = face.glyphIndex d.cp
+                        when cgid != 0.
+                            ng = local g
+                            ng.cp <- d.cp
+                            ng.glyph_id <- cgid
+                            ng.cluster <- /math/min g.cluster tsl[idx + 1].cluster
+                            sb.glyphs.append ng
+                            idx <- idx + 2
+                            continue
+            sb.glyphs.append g
+            idx <- idx + 1
+    else
+        sb.glyphs.clear ()
+        sb.glyphs.ensureCapacity n
+        sb.glyphs.appendSlice tsl
+
+;;; Replace hidden default-ignorable controls with zero-width space glyphs after GSUB (matching HarfBuzz).
+public hideDefaultIgnorables = fun
+    sb: ptr $Rs (buf/ShapeBuffer $R)
+    face: ptr $Rf (ttf/FontFace $Rsrc)
+-> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rf, /mem/Read Rsrc].
+    space_gid = face.glyphIndex ' '
+    sl = sb.glyphSlice ()
+    i = local USize 0
+    while i < sl.len.
+        g = sl[i]
+        ;; Only hide un-substituted default-ignorable codepoints (preserving anything GSUB transformed).
+        when g.glyph_props band buf/gp_substituted == 0 and isDefaultIgnorableForHide g.cp.
+            sl[i].glyph_id <- space_gid
+            sl[i].x_advance <- 0
+            sl[i].y_advance <- 0
+            sl[i].x_offset <- 0
+            sl[i].y_offset <- 0
+        i <- i + 1

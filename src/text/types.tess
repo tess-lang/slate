@@ -1,0 +1,621 @@
+;;; Foundational Unicode, layout, and OpenType shaping types for `/slate/text`.
+;;;
+;;; Freestanding target-invariant types shared across Unicode layout algorithms,
+;;; pure-Tess OpenType shaping, font backends, and the Slate layout solver.
+
+;;; Bidirectional layout direction preference.
+public Direction = enum [/attr/backing U8] {
+    ;;; Left-to-right base direction.
+    .ltr = 0
+    ;;; Right-to-left base direction.
+    .rtl = 1
+    ;;; Infer base direction from the first strong directional character (UAX #9 P2/P3).
+    .auto = 2
+}
+
+;;; Resolved concrete horizontal direction after UAX #9 paragraph resolution.
+public ResolvedDirection = enum [/attr/backing U8] {
+    ;;; Left-to-right reading order.
+    .ltr = 0
+    ;;; Right-to-left reading order.
+    .rtl = 1
+}
+
+;;; UAX #9 Unicode Bidirectional Character Type (`Bidi_Class`).
+public BidiClass = enum [/attr/backing U8] {
+    ;;; Left-to-Right (`L`).
+    .l = 0
+    ;;; Right-to-Left (`R`).
+    .r = 1
+    ;;; Arabic Letter (`AL`).
+    .al = 2
+    ;;; European Number (`EN`).
+    .en = 3
+    ;;; European Separator (`ES`).
+    .es = 4
+    ;;; European Terminator (`ET`).
+    .et = 5
+    ;;; Arabic Number (`AN`).
+    .an = 6
+    ;;; Common Separator (`CS`).
+    .cs = 7
+    ;;; Nonspacing Mark (`NSM`).
+    .nsm = 8
+    ;;; Boundary Neutral (`BN`).
+    .bn = 9
+    ;;; Paragraph Separator (`B`).
+    .b = 10
+    ;;; Segment Separator (`S`).
+    .s = 11
+    ;;; White Space (`WS`).
+    .ws = 12
+    ;;; Other Neutral (`ON`).
+    .on = 13
+    ;;; Left-to-Right Embedding (`LRE`).
+    .lre = 14
+    ;;; Left-to-Right Override (`LRO`).
+    .lro = 15
+    ;;; Right-to-Left Embedding (`RLE`).
+    .rle = 16
+    ;;; Right-to-Left Override (`RLO`).
+    .rlo = 17
+    ;;; Pop Directional Format (`PDF`).
+    .pdf = 18
+    ;;; Left-to-Right Isolate (`LRI`).
+    .lri = 19
+    ;;; Right-to-Left Isolate (`RLI`).
+    .rli = 20
+    ;;; First Strong Isolate (`FSI`).
+    .fsi = 21
+    ;;; Pop Directional Isolate (`PDI`).
+    .pdi = 22
+}
+
+;;; UAX #9 paired bracket classification (`Bidi_Paired_Bracket_Type`).
+public BidiBracketType = enum [/attr/backing U8] {
+    ;;; Not a paired bracket (`n`).
+    .none = 0
+    ;;; Opening paired bracket (`o`).
+    .open = 1
+    ;;; Closing paired bracket (`c`).
+    .close = 2
+}
+
+;;; UAX #14 Unicode Line_Break property values (Unicode 18.0.0).
+public LineBreakClass = enum [/attr/backing U8] {
+    ;;; Unknown (`XX`).
+    .xx = 0
+    ;;; Ambiguous (`AI`).
+    .ai = 1
+    ;;; Aksara (`AK`).
+    .ak = 2
+    ;;; Alphabetic (`AL`).
+    .al = 3
+    ;;; Aksara Pre-Base (`AP`).
+    .ap = 4
+    ;;; Aksara Start (`AS`).
+    .as = 5
+    ;;; Break Opportunity Before and After (`B2`).
+    .b2 = 6
+    ;;; Break After (`BA`).
+    .ba = 7
+    ;;; Break Before (`BB`).
+    .bb = 8
+    ;;; Mandatory Break (`BK`).
+    .bk = 9
+    ;;; Contingent Break Opportunity (`CB`).
+    .cb = 10
+    ;;; Conditional Japanese Starter (`CJ`).
+    .cj = 11
+    ;;; Close Punctuation (`CL`).
+    .cl = 12
+    ;;; Combining Mark (`CM`).
+    .cm = 13
+    ;;; Close Parenthesis (`CP`).
+    .cp = 14
+    ;;; Carriage Return (`CR`).
+    .cr = 15
+    ;;; Emoji Base (`EB`).
+    .eb = 16
+    ;;; Emoji Modifier (`EM`).
+    .em = 17
+    ;;; Exclamation / Interrogation (`EX`).
+    .ex = 18
+    ;;; Non-breaking Glue (`GL`).
+    .gl = 19
+    ;;; Hangul LV Syllable (`H2`).
+    .h2 = 20
+    ;;; Hangul LVT Syllable (`H3`).
+    .h3 = 21
+    ;;; Unambiguous Hyphen (`HH`).
+    .hh = 22
+    ;;; Hebrew Letter (`HL`).
+    .hl = 23
+    ;;; Hyphen (`HY`).
+    .hy = 24
+    ;;; Ideographic (`ID`).
+    .id = 25
+    ;;; Inseparable (`IN`).
+    .in_ = 26
+    ;;; Infix Numeric Separator (`IS`).
+    .is_ = 27
+    ;;; Hangul L Jamo (`JL`).
+    .jl = 28
+    ;;; Hangul T Jamo (`JT`).
+    .jt = 29
+    ;;; Hangul V Jamo (`JV`).
+    .jv = 30
+    ;;; Line Feed (`LF`).
+    .lf = 31
+    ;;; Next Line (`NL`).
+    .nl = 32
+    ;;; Nonstarter (`NS`).
+    .ns = 33
+    ;;; Numeric (`NU`).
+    .nu = 34
+    ;;; Open Punctuation (`OP`).
+    .op = 35
+    ;;; Postfix Numeric (`PO`).
+    .po = 36
+    ;;; Prefix Numeric (`PR`).
+    .pr = 37
+    ;;; Quotation (`QU`).
+    .qu = 38
+    ;;; Regional Indicator (`RI`).
+    .ri = 39
+    ;;; Complex Context Dependent (`SA`).
+    .sa = 40
+    ;;; Surrogate (`SG`).
+    .sg = 41
+    ;;; Space (`SP`).
+    .sp = 42
+    ;;; Break Symbols (`SY`).
+    .sy = 43
+    ;;; Virama Final (`VF`).
+    .vf = 44
+    ;;; Virama (`VI`).
+    .vi = 45
+    ;;; Word Joiner (`WJ`).
+    .wj = 46
+    ;;; Zero Width Space (`ZW`).
+    .zw = 47
+    ;;; Zero Width Joiner (`ZWJ`).
+    .zwj = 48
+}
+
+;;; Classification of a line-break opportunity at a logical UTF-8 byte boundary.
+public BreakKind = enum [/attr/backing U8] {
+    ;;; Breaking is prohibited at this boundary.
+    .none = 0
+    ;;; Breaking is allowed at this boundary.
+    .allowed = 1
+    ;;; Breaking is mandatory at this boundary.
+    .mandatory = 2
+}
+
+;;; Compact Unicode script identifier (`0..=255`) covering all Unicode 18.0.0 scripts.
+public Script = newtype U8 with
+    ;;; Unknown script (`Zzzz`).
+    unknown = Self 0
+    ;;; Common script (`Zyyy`).
+    common = Self 1
+    ;;; Inherited script (`Zinh`).
+    inherited = Self 2
+    ;;; Latin script (`Latn`).
+    latin = Self 3
+    ;;; Greek script (`Grek`).
+    greek = Self 4
+    ;;; Cyrillic script (`Cyrl`).
+    cyrillic = Self 5
+    ;;; Arabic script (`Arab`).
+    arabic = Self 6
+    ;;; Hebrew script (`Hebr`).
+    hebrew = Self 7
+    ;;; Syriac script (`Syrc`).
+    syriac = Self 8
+    ;;; N'Ko script (`Nkoo`).
+    nko = Self 9
+    ;;; Mongolian script (`Mong`).
+    mongolian = Self 10
+    ;;; Devanagari script (`Deva`).
+    devanagari = Self 11
+    ;;; Bengali script (`Beng`).
+    bengali = Self 12
+    ;;; Gujarati script (`Gujr`).
+    gujarati = Self 13
+    ;;; Gurmukhi script (`Guru`).
+    gurmukhi = Self 14
+    ;;; Kannada script (`Knda`).
+    kannada = Self 15
+    ;;; Malayalam script (`Mlym`).
+    malayalam = Self 16
+    ;;; Oriya script (`Orya`).
+    oriya = Self 17
+    ;;; Tamil script (`Taml`).
+    tamil = Self 18
+    ;;; Telugu script (`Telu`).
+    telugu = Self 19
+    ;;; Sinhala script (`Sinh`).
+    sinhala = Self 20
+    ;;; Thai script (`Thai`).
+    thai = Self 21
+    ;;; Lao script (`Laoo`).
+    lao = Self 22
+    ;;; Khmer script (`Khmr`).
+    khmer = Self 23
+    ;;; Myanmar script (`Mymr`).
+    myanmar = Self 24
+    ;;; Tibetan script (`Tibt`).
+    tibetan = Self 25
+    ;;; Hangul script (`Hang`).
+    hangul = Self 26
+    ;;; Han script (`Hani`).
+    han = Self 27
+    ;;; Hiragana script (`Hira`).
+    hiragana = Self 28
+    ;;; Katakana script (`Kana`).
+    katakana = Self 29
+    ;;; Bopomofo script (`Bopo`).
+    bopomofo = Self 30
+    ;;; Javanese script (`Java`).
+    javanese = Self 31
+    ;;; Balinese script (`Bali`).
+    balinese = Self 32
+    ;;; Sundanese script (`Sund`).
+    sundanese = Self 33
+    ;;; Buginese script (`Bugi`).
+    buginese = Self 34
+    ;;; Cham script (`Cham`).
+    cham = Self 35
+    ;;; Batak script (`Batk`).
+    batak = Self 36
+    ;;; Tai Tham script (`Lana`).
+    tai_tham = Self 37
+    ;;; New Tai Lue script (`Talu`).
+    new_tai_lue = Self 38
+    ;;; Tai Le script (`Tale`).
+    tai_le = Self 39
+    ;;; Tai Viet script (`Tavt`).
+    tai_viet = Self 40
+    ;;; Brahmi script (`Brah`).
+    brahmi = Self 41
+    ;;; Armenian script (`Armn`).
+    armenian = Self 42
+    ;;; Georgian script (`Geor`).
+    georgian = Self 43
+    ;;; Ethiopic script (`Ethi`).
+    ethiopic = Self 44
+    ;;; Cherokee script (`Cher`).
+    cherokee = Self 45
+    ;;; Thaana script (`Thaa`).
+    thaana = Self 46
+    ;;; Adlam script (`Adlm`).
+    adlam = Self 47
+
+    ;;; Return the underlying 8-bit script identifier.
+    raw = fun self: Self -> U8. U8 self
+
+    instance /ops/Eq Self.
+        eq = fun a, b. U8 a == U8 b
+
+    instance /ops/Ord Self.
+        lt = fun a, b. U8 a < U8 b
+
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 (U8 self))
+        eql = fun a, b. U8 a == U8 b
+
+;;; Unicode Arabic_Shaping Joining_Type property values.
+public JoiningType = enum [/attr/backing U8] {
+    ;;; Non-joining (`U`).
+    .non_joining = 0
+    ;;; Join-causing (`C`).
+    .join_causing = 1
+    ;;; Dual-joining (`D`).
+    .dual_joining = 2
+    ;;; Left-joining (`L`).
+    .left_joining = 3
+    ;;; Right-joining (`R`).
+    .right_joining = 4
+    ;;; Transparent (`T`).
+    .transparent = 5
+}
+
+;;; Key Arabic/Syriac Joining_Group discriminants used by the contextual joining shaper.
+public JoiningGroup = enum [/attr/backing U8] {
+    ;;; No special joining group.
+    .none = 0
+    ;;; Syriac Alaph (`ALAPH`).
+    .alaph = 1
+    ;;; Syriac Dalath Rish (`DALATH RISH`).
+    .dalath_rish = 2
+}
+
+;;; Unicode Indic_Syllabic_Category property values (Unicode 18.0.0).
+public IndicSyllabicCat = enum [/attr/backing U8] {
+    ;;; Other (`Other`).
+    .other = 0
+    ;;; Avagraha (`Avagraha`).
+    .avagraha = 1
+    ;;; Bindu (`Bindu`).
+    .bindu = 2
+    ;;; Brahmi joining number (`Brahmi_Joining_Number`).
+    .brahmi_joining_number = 3
+    ;;; Cantillation mark (`Cantillation_Mark`).
+    .cantillation_mark = 4
+    ;;; Consonant (`Consonant`).
+    .consonant = 5
+    ;;; Consonant dead (`Consonant_Dead`).
+    .consonant_dead = 6
+    ;;; Consonant final (`Consonant_Final`).
+    .consonant_final = 7
+    ;;; Consonant head letter (`Consonant_Head_Letter`).
+    .consonant_head_letter = 8
+    ;;; Consonant initial postfixed (`Consonant_Initial_Postfixed`).
+    .consonant_initial_postfixed = 9
+    ;;; Consonant killer (`Consonant_Killer`).
+    .consonant_killer = 10
+    ;;; Consonant medial (`Consonant_Medial`).
+    .consonant_medial = 11
+    ;;; Consonant placeholder (`Consonant_Placeholder`).
+    .consonant_placeholder = 12
+    ;;; Consonant preceding repha (`Consonant_Preceding_Repha`).
+    .consonant_preceding_repha = 13
+    ;;; Consonant prefixed (`Consonant_Prefixed`).
+    .consonant_prefixed = 14
+    ;;; Consonant subjoined (`Consonant_Subjoined`).
+    .consonant_subjoined = 15
+    ;;; Consonant succeeding repha (`Consonant_Succeeding_Repha`).
+    .consonant_succeeding_repha = 16
+    ;;; Consonant with stacker (`Consonant_With_Stacker`).
+    .consonant_with_stacker = 17
+    ;;; Gemination mark (`Gemination_Mark`).
+    .gemination_mark = 18
+    ;;; Invisible stacker (`Invisible_Stacker`).
+    .invisible_stacker = 19
+    ;;; Joiner (`Joiner`).
+    .joiner = 20
+    ;;; Modifying letter (`Modifying_Letter`).
+    .modifying_letter = 21
+    ;;; Non-joiner (`Non_Joiner`).
+    .non_joiner = 22
+    ;;; Nukta (`Nukta`).
+    .nukta = 23
+    ;;; Number (`Number`).
+    .number = 24
+    ;;; Number joiner (`Number_Joiner`).
+    .number_joiner = 25
+    ;;; Pure killer (`Pure_Killer`).
+    .pure_killer = 26
+    ;;; Register shifter (`Register_Shifter`).
+    .register_shifter = 27
+    ;;; Reordering killer (`Reordering_Killer`).
+    .reordering_killer = 28
+    ;;; Syllable modifier (`Syllable_Modifier`).
+    .syllable_modifier = 29
+    ;;; Tone letter (`Tone_Letter`).
+    .tone_letter = 30
+    ;;; Tone mark (`Tone_Mark`).
+    .tone_mark = 31
+    ;;; Virama (`Virama`).
+    .virama = 32
+    ;;; Visarga (`Visarga`).
+    .visarga = 33
+    ;;; Vowel (`Vowel`).
+    .vowel = 34
+    ;;; Dependent vowel (`Vowel_Dependent`).
+    .vowel_dependent = 35
+    ;;; Independent vowel (`Vowel_Independent`).
+    .vowel_independent = 36
+}
+
+;;; Unicode Indic_Positional_Category property values (Unicode 18.0.0).
+public IndicPositionalCat = enum [/attr/backing U8] {
+    ;;; Not applicable (`NA`).
+    .na = 0
+    ;;; Bottom (`Bottom`).
+    .bottom = 1
+    ;;; Bottom and left (`Bottom_And_Left`).
+    .bottom_and_left = 2
+    ;;; Bottom and right (`Bottom_And_Right`).
+    .bottom_and_right = 3
+    ;;; Left (`Left`).
+    .left = 4
+    ;;; Left and right (`Left_And_Right`).
+    .left_and_right = 5
+    ;;; Overstruck (`Overstruck`).
+    .overstruck = 6
+    ;;; Right (`Right`).
+    .right = 7
+    ;;; Top (`Top`).
+    .top = 8
+    ;;; Top and bottom (`Top_And_Bottom`).
+    .top_and_bottom = 9
+    ;;; Top, bottom, and left (`Top_And_Bottom_And_Left`).
+    .top_and_bottom_and_left = 10
+    ;;; Top, bottom, and right (`Top_And_Bottom_And_Right`).
+    .top_and_bottom_and_right = 11
+    ;;; Top and left (`Top_And_Left`).
+    .top_and_left = 12
+    ;;; Top, left, and right (`Top_And_Left_And_Right`).
+    .top_and_left_and_right = 13
+    ;;; Top and right (`Top_And_Right`).
+    .top_and_right = 14
+    ;;; Visual order left (`Visual_Order_Left`).
+    .visual_order_left = 15
+}
+
+;;; Opaque identifier referencing a registered font face.
+public FontId = newtype U32 with
+    ;;; Default built-in fallback font identifier (`0`).
+    default = Self 0
+
+    ;;; Return the underlying 32-bit font identifier.
+    raw = fun self: Self -> U32. U32 self
+
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+
+    instance /ops/Ord Self.
+        lt = fun a, b. U32 a < U32 b
+
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+        eql = fun a, b. U32 a == U32 b
+
+;;; Typographic vertical metrics scaled to logical pixels for a `(FontId, font_size)` pair.
+public FontMetrics = struct {
+    ;;; Design units per em (`upem`).
+    .units_per_em: U16 = 1000
+    ;;; Distance above the baseline in logical pixels (positive upward).
+    .ascent: F32 = 0.0
+    ;;; Distance below the baseline in logical pixels (negative downward).
+    .descent: F32 = 0.0
+    ;;; Recommended extra spacing between consecutive lines in logical pixels.
+    .line_gap: F32 = 0.0
+    ;;; Height of lowercase `x` in logical pixels (or estimated fallback).
+    .x_height: F32 = 0.0
+    ;;; Height of uppercase letters in logical pixels (or estimated fallback).
+    .cap_height: F32 = 0.0
+    ;;; Recommended underline offset relative to the baseline in logical pixels.
+    .underline_pos: F32 = 0.0
+    ;;; Recommended underline stroke thickness in logical pixels.
+    .underline_thickness: F32 = 1.0
+}
+
+;;; Big-endian 4-byte OpenType table, script, language, or feature tag.
+public OtTag = newtype U32 with
+    ;;; Zero sentinel tag.
+    none = Self 0
+
+    ;;; Pack four ASCII bytes into a big-endian 32-bit OpenType tag.
+    fromBytes = fun b0: U8, b1: U8, b2: U8, b3: U8 -> Self.
+        Self ((U32 b0 bshl 24) bor (U32 b1 bshl 16) bor (U32 b2 bshl 8) bor U32 b3)
+
+    ;;; Parse a 4-byte ASCII slice into an OpenType tag (padding shorter slices with spaces).
+    fromSlice = fun s: ptr $R slice U8 -> Self with [/mem/Read R].
+        b0 = if s.len > 0. s[0] else U8 ' '
+        b1 = if s.len > 1. s[1] else U8 ' '
+        b2 = if s.len > 2. s[2] else U8 ' '
+        b3 = if s.len > 3. s[3] else U8 ' '
+        fromBytes b0 b1 b2 b3
+
+    ;;; Return the raw 32-bit big-endian tag integer.
+    raw = fun self: Self -> U32. U32 self
+
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+
+    instance /ops/Ord Self.
+        lt = fun a, b. U32 a < U32 b
+
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+        eql = fun a, b. U32 a == U32 b
+
+;;; Construct an OpenType tag from a 4-byte string literal or byte slice.
+public otTag = fun s: ptr $R slice U8 -> OtTag with [/mem/Read R].
+    OtTag.fromSlice s
+
+;;; User-specified OpenType feature override applied to a byte range of a shaping run.
+public OtFeature = struct {
+    ;;; 4-byte OpenType feature tag (for example `liga`, `kern`, `smcp`).
+    .tag: OtTag = OtTag.none
+    ;;; Feature value (`0` disables the feature, `1` enables it, `>= 1` selects alternate index).
+    .value: U32 = 1
+    ;;; Inclusive start cluster byte offset.
+    .start: U32 = 0
+    ;;; Exclusive end cluster byte offset (`0xFFFFFFFF` means through end of run).
+    .end: U32 = 0xFFFFFFFF
+}
+
+;;; Bitflags carried by each shaped glyph matching HarfBuzz glyph flags.
+public GlyphFlags = newtype U8 with
+    ;;; Empty glyph flags.
+    none = Self 0
+    ;;; Breaking a line at this glyph's cluster requires re-shaping boundary slices.
+    unsafe_to_break : U8 = 1
+    ;;; Concatenating slices across this glyph's cluster may change shaping.
+    unsafe_to_concat : U8 = 2
+
+    ;;; Return `true` when `unsafe_to_break` is set.
+    isUnsafeToBreak = fun self: Self -> Bool.
+        U8 self band unsafe_to_break != 0
+
+    ;;; Return a new `GlyphFlags` value with `flag` set.
+    withFlag = fun self: Self, flag: U8 -> Self.
+        Self (U8 self bor flag)
+
+    ;;; Return the raw flag bits.
+    raw = fun self: Self -> U8. U8 self
+
+    instance /ops/Eq Self.
+        eq = fun a, b. U8 a == U8 b
+
+;;; Positioned shaped glyph in unscaled integer font design units (used by shaping and oracles).
+public ShapedGlyphUnits = struct {
+    ;;; Font glyph index (`gid`).
+    .glyph_id: U32 = 0
+    ;;; Logical UTF-8 byte offset of the source cluster.
+    .cluster: U32 = 0
+    ;;; Horizontal pen advance in font design units.
+    .x_advance: I32 = 0
+    ;;; Vertical pen advance in font design units.
+    .y_advance: I32 = 0
+    ;;; Horizontal drawing offset from the current pen position in font design units.
+    .x_offset: I32 = 0
+    ;;; Vertical drawing offset from the current pen position in font design units (positive upward).
+    .y_offset: I32 = 0
+    ;;; Shaping safety flags (`unsafe_to_break`, `unsafe_to_concat`).
+    .flags: GlyphFlags = GlyphFlags.none
+}
+
+;;; Positioned shaped glyph scaled to logical pixels for layout and rendering.
+public ShapedGlyph = struct {
+    ;;; Font glyph index (`gid`).
+    .glyph_id: U32 = 0
+    ;;; Logical UTF-8 byte offset of the source cluster.
+    .cluster: U32 = 0
+    ;;; Horizontal pen advance in logical pixels.
+    .x_advance: F32 = 0.0
+    ;;; Vertical pen advance in logical pixels.
+    .y_advance: F32 = 0.0
+    ;;; Horizontal drawing offset from the current pen position in logical pixels.
+    .x_offset: F32 = 0.0
+    ;;; Vertical drawing offset from the current pen position in logical pixels (positive upward).
+    .y_offset: F32 = 0.0
+    ;;; Shaping safety flags (`unsafe_to_break`, `unsafe_to_concat`).
+    .flags: GlyphFlags = GlyphFlags.none
+}
+
+;;; Parameters describing one homogeneous shaping run.
+public ShapeRunRequest = struct {
+    ;;; Registered font identifier to shape with.
+    .font_id: FontId = FontId.default
+    ;;; Target font size in logical pixels.
+    .font_size: F32 = 16.0
+    ;;; Additional tracking between clusters in logical pixels.
+    .letter_spacing: F32 = 0.0
+    ;;; Resolved Unicode script of this run.
+    .script: Script = Script.latin
+    ;;; Optional OpenType language system tag (`OtTag.none` selects default language system).
+    .language: OtTag = OtTag.none
+    ;;; Resolved horizontal reading direction of this run.
+    .direction: ResolvedDirection = .ltr
+    ;;; True when this run begins at the start of a line or paragraph.
+    .start_of_line: Bool = true
+    ;;; True when this run ends at the end of a line or paragraph.
+    .end_of_line: Bool = true
+}
+
+;;; Pluggable shaping provider decoupling Slate's layout core from font and OpenType internals.
+public TextShaper = effect.
+    ;;; Query scaled typographic vertical metrics for `(font_id, font_size)`.
+    fontMetrics : fun font_id: FontId, font_size: F32 -> FontMetrics
+    ;;; Shape `text` (whose byte offsets begin at `cluster_base`) and append glyphs to `out`.
+    shapeRun : fun
+        req: ShapeRunRequest
+        text: ptr $Rt slice U8
+        cluster_base: U32
+        out: ptr $Ro (/mem/ArrayList $Ra ShapedGlyph)
+    -> () with [/mem/Read Rt, /mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err]

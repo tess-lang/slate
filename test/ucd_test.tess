@@ -1,0 +1,65 @@
+;;; Freestanding unit tests for Slate's Unicode 18.0.0 UCD binary trie tables.
+
+ucd = ~/text/ucd
+types = ~/text/types
+
+test bidi_classes_and_brackets = fun () -> () with [/ctrl/Err].
+    /testing/expect. ucd/bidiClass 'A' == .l
+    /testing/expect. ucd/bidiClass 0x05D0 == .r ;; Hebrew Alef
+    /testing/expect. ucd/bidiClass 0x0627 == .al ;; Arabic Alef
+    /testing/expect. ucd/bidiClass '0' == .en
+    /testing/expect. ucd/bidiClass 0x0660 == .an ;; Arabic-Indic Digit Zero
+    /testing/expect. ucd/bidiClass 0x2066 == .lri
+    /testing/expect. ucd/bidiClass 0x2067 == .rli
+    /testing/expect. ucd/bidiClass 0x2068 == .fsi
+    /testing/expect. ucd/bidiClass 0x2069 == .pdi
+    ;; Unassigned RTL/AL @missing defaults
+    /testing/expect. ucd/bidiClass 0x05FF == .r
+    /testing/expect. ucd/bidiClass 0x0895 == .al
+
+    /testing/expect. ucd/bidiBracketType '(' == .open
+    /testing/expect. ucd/bidiBracketType ')' == .close
+    /testing/expect. ucd/bidiBracketType 'A' == .none
+    /testing/expect. ucd/bidiPairedBracket '(' == U32 ')'
+    /testing/expect. ucd/bidiPairedBracket ')' == U32 '('
+    /testing/expect. ucd/bidiIsMirrored '<'
+    /testing/expect. ucd/bidiMirroringGlyph '<' == U32 '>'
+
+test linebreak_and_scripts = fun () -> () with [/ctrl/Err].
+    /testing/expect. ucd/lineBreakClass ' ' == .sp
+    /testing/expect. ucd/lineBreakClass '\n' == .lf
+    /testing/expect. ucd/lineBreakClass '\r' == .cr
+    /testing/expect. ucd/lineBreakClass 0xFFFC == .cb
+    /testing/expect. ucd/lineBreakClass 0x4E00 == .id
+    /testing/expect. ucd/lineBreakClass 0x20A8 == .pr
+    /testing/expect. ucd/isEastAsianFWH 0x4E00
+    /testing/expect. not ucd/isEastAsianFWH 'A'
+    /testing/expect. ucd/isExtendedPictographic 0x1F600
+
+    /testing/expect. ucd/scriptOf 'A' == types/Script.latin
+    /testing/expect. ucd/scriptOf 0x0628 == types/Script.arabic
+    /testing/expect. ucd/scriptOf 0x05D0 == types/Script.hebrew
+    /testing/expect. ucd/scriptOf 0x0915 == types/Script.devanagari
+    /testing/expect. ucd/scriptOf 0x0E01 == types/Script.thai
+    /testing/expect. ucd/scriptIsoTag types/Script.latin == types/otTag "Latn"
+    /testing/expect. ucd/scriptIsoTag types/Script.arabic == types/otTag "Arab"
+    /testing/expect. ucd/scriptIsoTag types/Script.devanagari == types/otTag "Deva"
+    ;; U+0640 Arabic Tatweel has Script_Extensions including Arab and Syrc.
+    /testing/expect. ucd/scriptHasExtension 0x0640 types/Script.arabic
+    /testing/expect. ucd/scriptHasExtension 0x0640 types/Script.syriac
+
+test arabic_and_indic_properties = fun () -> () with [/ctrl/Err].
+    /testing/expect. ucd/joiningType 0x0628 == .dual_joining ;; Beh
+    /testing/expect. ucd/joiningType 0x0627 == .right_joining ;; Alef
+    /testing/expect. ucd/joiningType 0x0640 == .join_causing ;; Tatweel
+    /testing/expect. ucd/joiningType 0x200D == .join_causing ;; ZWJ
+    /testing/expect. ucd/joiningType 0x200C == .non_joining ;; ZWNJ
+    /testing/expect. ucd/joiningType 0x064E == .transparent ;; Fatha
+    /testing/expect. ucd/joiningGroup 0x0710 == .alaph ;; Syriac Alaph
+    /testing/expect. ucd/joiningGroup 0x0715 == .dalath_rish ;; Syriac Dalath
+
+    /testing/expect. ucd/indicSyllabicCategory 0x0915 == .consonant ;; Devanagari Ka
+    /testing/expect. ucd/indicSyllabicCategory 0x094D == .virama ;; Devanagari Virama
+    /testing/expect. ucd/indicSyllabicCategory 0x093F == .vowel_dependent ;; Devanagari Vowel Sign I
+    /testing/expect. ucd/indicPositionalCategory 0x093F == .left
+    /testing/expect. ucd/indicPositionalCategory 0x0947 == .top

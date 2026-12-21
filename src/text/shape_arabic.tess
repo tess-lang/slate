@@ -1,0 +1,168 @@
+;;; Pure-Tess OpenType Arabic, Syriac, N'Ko, and Mongolian contextual joining shaper (`~/text/shape_arabic`).
+;;;
+;;; Implements the exact Unicode joining automaton over `(JoiningType, JoiningGroup)`
+;;; assigning per-glyph `isol`/`init`/`medi`/`fina`/`med2`/`fin2`/`fin3` masks and running
+;;; the Arabic GSUB/GPOS feature pipeline.
+
+types = ~/text/types
+ucd = ~/text/ucd
+ot = ~/text/ot_tables
+buf = ~/text/buffer
+gsub = ~/text/gsub
+
+;;; Bit masks for Arabic/Syriac positional joining features inside `ShapeGlyph.mask`.
+public mask_isol : U32 = 1 bshl 1
+public mask_init : U32 = 1 bshl 2
+public mask_medi : U32 = 1 bshl 3
+public mask_fina : U32 = 1 bshl 4
+public mask_med2 : U32 = 1 bshl 5
+public mask_fin2 : U32 = 1 bshl 6
+public mask_fin3 : U32 = 1 bshl 7
+
+private action_none : U8 = 0
+private action_isol : U8 = 1
+private action_fina : U8 = 2
+private action_fin2 : U8 = 3
+private action_fin3 : U8 = 4
+private action_medi : U8 = 5
+private action_med2 : U8 = 6
+private action_init : U8 = 7
+
+private joinStateToMask = fun act: U8 -> U32.
+    if act == action_isol. mask_isol
+    else if act == action_init. mask_init
+    else if act == action_medi. mask_medi
+    else if act == action_fina. mask_fina
+    else if act == action_med2. mask_med2
+    else if act == action_fin2. mask_fin2
+    else if act == action_fin3. mask_fin3
+    else 0
+
+private joinsLeft = fun jt: types/JoiningType -> Bool.
+    jt == .dual_joining or jt == .left_joining or jt == .join_causing
+
+private joinsRight = fun jt: types/JoiningType -> Bool.
+    jt == .dual_joining or jt == .right_joining or jt == .join_causing
+
+;;; Run the Unicode/HarfBuzz Arabic & Syriac joining automaton and set positional feature masks.
+public setupJoiningMasks = fun sb: ptr $Rs (buf/ShapeBuffer $R), sc: types/Script -> ()
+    with [/mem/Read Rs, /mem/ReadWrite R].
+        sl = sb.glyphSlice ()
+        n = sl.len
+        when n == 0. return
+        is_syriac = sc == types/Script.syriac
+
+        ;; State tracks whether the previous non-transparent glyph joins to the left (next logical char).
+        prev_idx = local (opt USize) null
+        prev_jt = local types/JoiningType .non_joining
+        prev_jg = local types/JoiningGroup .none
+
+        i = local USize 0
+        while i < n.
+            cp = sl[i].cp
+            jt = ucd/joiningType cp
+            jg = if is_syriac. ucd/joiningGroup cp else .none
+
+            ;; Transparent marks (`T`) do not affect joining state and carry no joining form mask.
+            when jt == .transparent.
+                sl[i].var1 <- action_none
+                i <- i + 1
+                continue
+
+            ;; Non-joining (`U`) breaks the current joining chain.
+            when jt == .non_joining.
+                sl[i].var1 <- action_none
+                prev_idx <- null
+                prev_jt <- .non_joining
+                prev_jg <- .none
+                i <- i + 1
+                continue
+
+            ;; Determine whether current glyph joins backward with `prev_idx`.
+            prev_can_join = prev_idx != null and joinsLeft prev_jt
+            cur_joins_prev = prev_can_join and joinsRight jt
+
+            if cur_joins_prev.
+                ;; Promote previous glyph from `isol -> init` or `fina -> medi` (or `med2` for Syriac Alaph).
+                when prev_idx is val pi.
+                    if sl[pi].var1 == action_isol.
+                        sl[pi].var1 <- action_init
+                    else if sl[pi].var1 == action_fina.
+                        sl[pi].var1 <- action_medi
+                    else if sl[pi].var1 == action_fin2.
+                        sl[pi].var1 <- action_med2
+                    else when sl[pi].var1 == action_fin3.
+                        sl[pi].var1 <- action_med2
+                    sb.markUnsafe pi (i + 1)
+                ;; Current glyph starts in final form (may be promoted to medial by next glyph).
+                if jt == .join_causing.
+                    sl[i].var1 <- action_none
+                else
+                    sl[i].var1 <- action_fina
+            else
+                ;; Syriac Alaph special final forms (`fin2` after Dalath/Rish, `fin3` after other non-left-joining).
+                if is_syriac and jg == .alaph and prev_idx != null.
+                    if prev_jg == .dalath_rish.
+                        sl[i].var1 <- action_fin2
+                    else
+                        sl[i].var1 <- action_fin3
+                else if jt == .join_causing.
+                    sl[i].var1 <- action_none
+                else
+                    sl[i].var1 <- action_isol
+
+            prev_idx <- i
+            prev_jt <- jt
+            prev_jg <- jg
+            i <- i + 1
+
+        ;; Convert final joining actions into `ShapeGlyph.mask` bits (preserving bit 0 global mask).
+        i <- 0
+        while i < n.
+            sl[i].mask <- sl[i].mask bor joinStateToMask sl[i].var1
+            i <- i + 1
+
+;;; Execute Arabic/Syriac/N'Ko/Mongolian GSUB stages in HarfBuzz feature order.
+public applyArabicGsub = fun
+    R: Region
+    sb: ptr $Rs (buf/ShapeBuffer R)
+    gsub_tbl: ptr $Rt (ot/LayoutTable $Rsrc)
+    gdef: ptr $Rg (ot/GdefTable Rsrc)
+    lang_sys_off: USize
+    sc: types/Script
+-> () with [
+    /mem/ReadWrite Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/Read Rt
+    /mem/Read Rsrc
+    /mem/Read Rg
+    /ctrl/Err
+].
+    setupJoiningMasks sb sc
+
+    ;; Stage 1: Required & contextual joining features (`ccmp`, `locl`, `isol`, `fina`, `fin2`, `fin3`, `medi`, `med2`, `init`, `rlig`, `rclt`, `calt`).
+    s1_feats = local [
+        ot/FeatureRequest{ .tag = types/otTag "ccmp", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "locl", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "isol", .mask = mask_isol, .is_global = false }
+        ot/FeatureRequest{ .tag = types/otTag "fina", .mask = mask_fina, .is_global = false }
+        ot/FeatureRequest{ .tag = types/otTag "fin2", .mask = mask_fin2, .is_global = false }
+        ot/FeatureRequest{ .tag = types/otTag "fin3", .mask = mask_fin3, .is_global = false }
+        ot/FeatureRequest{ .tag = types/otTag "medi", .mask = mask_medi, .is_global = false }
+        ot/FeatureRequest{ .tag = types/otTag "med2", .mask = mask_med2, .is_global = false }
+        ot/FeatureRequest{ .tag = types/otTag "init", .mask = mask_init, .is_global = false }
+        ot/FeatureRequest{ .tag = types/otTag "rlig", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "rclt", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "calt", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "liga", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "clig", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "mset", .mask = 0, .is_global = true }
+    ]
+    plan = local ot/compileLookups R gsub_tbl lang_sys_off s1_feats[0 ..< 15] true
+    defer plan.deinit ()
+    psl = plan.slice ()
+    pi = local USize 0
+    while pi < psl.len.
+        gsub/applyLookup sb gsub_tbl gdef psl[pi]
+        pi <- pi + 1

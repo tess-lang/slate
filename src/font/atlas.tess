@@ -1,0 +1,347 @@
+;;; Skyline shelf single-channel (`R8`) glyph texture atlas with dirty-rect tracking (`~/font/atlas`).
+;;;
+;;; Packs rasterized glyphs with 1-pixel gutters, caches entries by `(FontId, glyph_id, px_size_q4,
+;;; subpixel_bin)`, grows dynamically up to `max_size`, and tracks per-frame dirty rectangles for
+;;; minimal GPU texture uploads.
+
+types = ~/text/types
+raster = ~/font/raster
+
+;;; Integer pixel rectangle used for atlas regions and dirty-upload tracking.
+public RectU32 = struct {
+    ;;; Left edge in pixels.
+    .x: U32 = 0
+    ;;; Top edge in pixels.
+    .y: U32 = 0
+    ;;; Width in pixels.
+    .w: U32 = 0
+    ;;; Height in pixels.
+    .h: U32 = 0
+}
+
+;;; Cache lookup key identifying one rasterized glyph variant inside `GlyphAtlas`.
+public GlyphKey = newtype struct {
+    ;;; Registered font identifier.
+    .font_id: U32 = 0
+    ;;; Font glyph index (`gid`).
+    .glyph_id: U32 = 0
+    ;;; Quantized pixel size in quarter-pixels (`round(font_size * scale * 4)`).
+    .px_size_q4: U16 = 0
+    ;;; Horizontal subpixel offset bin (`0..=3`).
+    .subpixel_bin: U8 = 0
+    ;;; Padding byte.
+    ._pad: U8 = 0
+} with
+    instance /hash/Hash Self.
+        hash = fun self.
+            h = /hash/fnvMixU32 /hash/fnv_offset self.font_id
+            h2 = /hash/fnvMixU32 h self.glyph_id
+            /hash/fnvMixU32 h2 ((U32 self.px_size_q4 bshl 8) bor U32 self.subpixel_bin)
+        eql = fun a, b.
+            a.font_id == b.font_id
+                and a.glyph_id == b.glyph_id
+                and a.px_size_q4 == b.px_size_q4
+                and a.subpixel_bin == b.subpixel_bin
+
+;;; Placement and UV metadata for a single cached glyph inside `GlyphAtlas`.
+public AtlasEntry = struct {
+    ;;; Pixel rectangle inside the atlas texture (`w == 0` for whitespace/empty glyphs).
+    .rect: RectU32 = RectU32{}
+    ;;; Horizontal pixel offset from glyph origin to left edge of bitmap.
+    .bearing_x: I32 = 0
+    ;;; Vertical pixel offset from baseline to top edge of bitmap (positive upward).
+    .bearing_y: I32 = 0
+    ;;; True when the entry stores SDF distances rather than coverage alpha.
+    .is_sdf: Bool = false
+}
+
+private SkylineNode = struct {
+    .x: U32 = 0
+    .y: U32 = 0
+    .w: U32 = 0
+}
+
+;;; Growable single-channel `R8` skyline glyph atlas backed by allocator region `R`.
+public GlyphAtlas = fun R: Region -> Type. newtype struct {
+    ;;; Current atlas width in pixels.
+    .width: U32 = 512
+    ;;; Current atlas height in pixels.
+    .height: U32 = 512
+    ;;; Maximum allowed dimension in pixels before atlas reset.
+    .max_size: U32 = 2048
+    ;;; Row-major `R8` pixel data (`width * height` bytes).
+    .pixels: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    ;;; Active bottom-left skyline contour segments.
+    .skyline: /mem/ArrayList R SkylineNode = (/mem/ArrayList R SkylineNode).empty
+    ;;; Cached `GlyphKey -> AtlasEntry` table.
+    .entries: /mem/HashMap R GlyphKey AtlasEntry = (/mem/HashMap R GlyphKey AtlasEntry).empty
+    ;;; Pending dirty bounding rectangle awaiting GPU upload (`null` when clean).
+    .dirty_rect: opt RectU32 = null
+    ;;; Incremented whenever the atlas resizes or clears so GPU backends recreate textures.
+    .generation: U32 = 1
+} with
+    ;;; Allocate a new `GlyphAtlas` with dimensions `initial_size x initial_size` and upper bound `max_size`.
+    init = fun initial_size: U32, max_size: U32 -> Self with [
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        sz = /math/max (U32 64) initial_size
+        msz = /math/max sz max_size
+        a = local Self{
+            .width = sz
+            .height = sz
+            .max_size = msz
+            .generation = 1
+        }
+        unwind defer a.deinit ()
+        total = USize sz * USize sz
+        a.pixels.ensureCapacity total
+        i = local USize 0
+        while i < total.
+            a.pixels.append 0
+            i <- i + 1
+        a.skyline.append SkylineNode{ .x = 1, .y = 1, .w = sz - 2 }
+        a.dirty_rect <- RectU32{ .x = 0, .y = 0, .w = sz, .h = sz }
+        a
+
+    ;;; Release all memory owned by this atlas.
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+        self.pixels.deinit ()
+        self.skyline.deinit ()
+        self.entries.deinit ()
+
+    ;;; Look up an already-cached glyph entry by `key`.
+    get = fun self: ptr $Rs Self, key: GlyphKey -> opt AtlasEntry with [/mem/Read Rs, /mem/Read R].
+        self.entries.get key
+
+    ;;; Consume and clear the pending dirty rectangle for incremental GPU upload.
+    takeDirtyRect = fun self: ptr $Rs Self -> opt RectU32 with [/mem/ReadWrite Rs].
+        d = self.dirty_rect
+        self.dirty_rect <- null
+        d
+
+    ;;; Return the raw `R8` pixel buffer slice (`width * height` bytes).
+    pixelSlice = fun self: ptr $Rs Self -> ptr R slice U8 with [/mem/Read Rs].
+        self.pixels.slice ()
+
+    ;;; Compute normalized `[u0, v0, u1, v1]` UV coordinates for `entry`.
+    uvRect = fun self: ptr $Rs Self, entry: AtlasEntry -> /math/Vec4 with [/mem/Read Rs].
+        inv_w = 1.0 / /refl/convert F32 self.width
+        inv_h = 1.0 / /refl/convert F32 self.height
+        u0 = /refl/convert F32 entry.rect.x * inv_w
+        v0 = /refl/convert F32 entry.rect.y * inv_h
+        u1 = /refl/convert F32 (entry.rect.x + entry.rect.w) * inv_w
+        v1 = /refl/convert F32 (entry.rect.y + entry.rect.h) * inv_h
+        [u0, v0, u1, v1]
+
+    private markDirty = fun self: ptr $Rs Self, r: RectU32 -> () with [/mem/ReadWrite Rs].
+        match self.dirty_rect.
+            null => self.dirty_rect <- r
+            val cur => do
+                x0 = /math/min cur.x r.x
+                y0 = /math/min cur.y r.y
+                x1 = /math/max (cur.x + cur.w) (r.x + r.w)
+                y1 = /math/max (cur.y + cur.h) (r.y + r.h)
+                self.dirty_rect <- RectU32{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 }
+
+    private fitSkyline = fun self: ptr $Rs Self, idx: USize, rw: U32, rh: U32 -> opt U32
+        with [/mem/Read Rs, /mem/Read R].
+            nodes = self.skyline.slice ()
+            x = nodes[idx].x
+            when x + rw > self.width - 1. return null
+            rem = local rw
+            y = local nodes[idx].y
+            i = local idx
+            while rem > 0.
+                when i >= nodes.len. return null
+                when nodes[i].y > y. y <- nodes[i].y
+                when y + rh > self.height - 1. return null
+                if nodes[i].w >= rem.
+                    rem <- 0
+                else
+                    rem <- rem - nodes[i].w
+                i <- i + 1
+            y
+
+    private packRect = fun self: ptr $Rs Self, rw: U32, rh: U32 -> opt RectU32
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            nodes = self.skyline.slice ()
+            best_y = local U32 0xFFFFFFFF
+            best_w = local U32 0xFFFFFFFF
+            best_idx = local (opt USize) null
+
+            i = local USize 0
+            while i < nodes.len.
+                when self.fitSkyline i rw rh is val y.
+                    better = y + rh < best_y or (y + rh == best_y and nodes[i].w < best_w)
+                    when better.
+                        best_y <- y + rh
+                        best_w <- nodes[i].w
+                        best_idx <- i
+                i <- i + 1
+
+            bidx = best_idx orelse return null
+            px = nodes[bidx].x
+            py = best_y - rh
+
+            ;; Rebuild skyline segment list cleanly with the new node `[px, py + rh, rw]`.
+            next_sky = local (/mem/ArrayList R SkylineNode).empty
+            defer next_sky.deinit ()
+            next_sky.ensureCapacity (nodes.len + 2)
+
+            k = local USize 0
+            while k < bidx.
+                next_sky.append nodes[k]
+                k <- k + 1
+            next_sky.append SkylineNode{ .x = px, .y = py + rh, .w = rw }
+
+            new_right = px + rw
+            k <- bidx
+            while k < nodes.len.
+                nd = nodes[k]
+                nd_right = nd.x + nd.w
+                when nd_right > new_right.
+                    if nd.x < new_right.
+                        next_sky.append SkylineNode{
+                            .x = new_right
+                            .y = nd.y
+                            .w = nd_right - new_right
+                        }
+                    else
+                        next_sky.append nd
+                k <- k + 1
+
+            ;; Merge adjacent skyline nodes of equal height.
+            self.skyline.clear ()
+            nsl = next_sky.slice ()
+            k <- 0
+            while k < nsl.len.
+                cur = nsl[k]
+                if self.skyline.len () > 0.
+                    prev_idx = self.skyline.len () - 1
+                    sl = self.skyline.slice ()
+                    if sl[prev_idx].y == cur.y.
+                        sl[prev_idx].w <- sl[prev_idx].w + cur.w
+                    else
+                        self.skyline.append cur
+                else
+                    self.skyline.append cur
+                k <- k + 1
+
+            RectU32{ .x = px, .y = py, .w = rw, .h = rh }
+
+    private growAtlas = fun self: ptr $Rs Self -> Bool
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            when self.width >= self.max_size and self.height >= self.max_size.
+                return false
+            old_w = self.width
+            old_h = self.height
+            new_w = if self.width <= self.height. /math/min (self.width * 2) self.max_size else self.width
+            new_h = if self.height < self.width. /math/min (self.height * 2) self.max_size else self.height
+            when new_w == old_w and new_h == old_h. return false
+
+            new_px = local (/mem/ArrayList R U8).empty
+            unwind defer new_px.deinit ()
+            new_total = USize new_w * USize new_h
+            new_px.ensureCapacity new_total
+            i = local USize 0
+            while i < new_total.
+                new_px.append 0
+                i <- i + 1
+
+            old_sl = self.pixels.slice ()
+            dst_sl = new_px.slice ()
+            row = local USize 0
+            while row < USize old_h.
+                src_off = row * USize old_w
+                dst_off = row * USize new_w
+                col = local USize 0
+                while col < USize old_w.
+                    dst_sl[dst_off + col] <- old_sl[src_off + col]
+                    col <- col + 1
+                row <- row + 1
+
+            self.pixels.deinit ()
+            self.pixels <- new_px
+            when new_w > old_w.
+                self.skyline.append SkylineNode{ .x = old_w - 1, .y = 1, .w = new_w - old_w }
+            self.width <- new_w
+            self.height <- new_h
+            self.generation <- self.generation + 1
+            self.dirty_rect <- RectU32{ .x = 0, .y = 0, .w = new_w, .h = new_h }
+            true
+
+    ;;; Insert raw `R8` bitmap `src_pixels` (`w x h`) under `key`, growing the atlas if needed.
+    insertBitmap = fun
+        self: ptr $Rs Self
+        key: GlyphKey
+        w: U32
+        h: U32
+        bearing_x: I32
+        bearing_y: I32
+        is_sdf: Bool
+        src_pixels: ptr $Rp slice U8
+    -> opt AtlasEntry with [
+        /mem/ReadWrite Rs
+        /mem/Read Rp
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        when w == 0 or h == 0.
+            entry = AtlasEntry{
+                .rect = RectU32{}
+                .bearing_x = bearing_x
+                .bearing_y = bearing_y
+                .is_sdf = is_sdf
+            }
+            self.entries.put key entry
+            return entry
+
+        ;; Reserve 1px right/bottom gutter to prevent bilinear texture bleed.
+        req_w = w + 1
+        req_h = h + 1
+        packed = local self.packRect req_w req_h
+        while packed == null.
+            unless self.growAtlas (). return null
+            packed <- self.packRect req_w req_h
+
+        rect_pad = packed orelse return null
+        rect = RectU32{ .x = rect_pad.x, .y = rect_pad.y, .w = w, .h = h }
+        dst = self.pixels.slice ()
+        aw = USize self.width
+        row = local USize 0
+        while row < USize h.
+            dst_off = (USize rect.y + row) * aw + USize rect.x
+            src_off = row * USize w
+            col = local USize 0
+            while col < USize w.
+                dst[dst_off + col] <- src_pixels[src_off + col]
+                col <- col + 1
+            row <- row + 1
+
+        self.markDirty rect
+        entry = AtlasEntry{
+            .rect = rect
+            .bearing_x = bearing_x
+            .bearing_y = bearing_y
+            .is_sdf = is_sdf
+        }
+        self.entries.put key entry
+        entry
+
+    ;;; Insert a `RasterizedGlyph` into the atlas under `key`.
+    insertGlyph = fun
+        self: ptr $Rs Self
+        key: GlyphKey
+        glyph: ptr $Rg (raster/RasterizedGlyph $Rgmem)
+    -> opt AtlasEntry with [
+        /mem/ReadWrite Rs
+        /mem/Read Rg
+        /mem/Read Rgmem
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        self.insertBitmap key glyph.width glyph.height glyph.bearing_x glyph.bearing_y false (glyph.pixels.slice ())

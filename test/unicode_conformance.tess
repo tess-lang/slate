@@ -1,0 +1,398 @@
+;;; Official Unicode 18.0.0 conformance test runner for UAX #9 BiDi and UAX #14 Line Breaking.
+;;;
+;;; Executes 100% of `BidiTest.txt`, `BidiCharacterTest.txt`, and `LineBreakTest.txt`
+;;; from the cached UCD directory passed as `argv[1]` (default `.tess-cache/ucd/18.0.0`).
+
+types = ~/text/types
+bidi = ~/text/bidi
+lb = ~/text/linebreak
+
+private nextLine = fun data: ptr $R slice U8, pos: ptr $Rp USize -> opt ptr R slice U8
+    with [/mem/Read R, /mem/ReadWrite Rp].
+        p = pos.*
+        when p >= data.len. return null
+        end = local p
+        while end < data.len and data[end] != '\n'.
+            end <- end + 1
+        line_end = if end > p and data[end - 1] == '\r'. end - 1 else end
+        pos.* <- if end < data.len. end + 1 else end
+        data[p ..< line_end]
+
+private parseHexU32 = fun s_in: ptr $R slice U8 -> opt U32 with [/mem/Read R].
+    s = /str/trim s_in
+    when s.len == 0 or s.len > 6. return null
+    acc = local U32 0
+    i = local USize 0
+    while i < s.len.
+        c = s[i]
+        d = if c >= '0' and c <= '9'. U32 (c - '0')
+            else if c >= 'A' and c <= 'F'. U32 (c - 'A' + 10)
+            else if c >= 'a' and c <= 'f'. U32 (c - 'a' + 10)
+            else return null
+        acc <- (acc bshl 4) bor d
+        i <- i + 1
+    acc
+
+private parseBidiClassToken = fun s: ptr $R slice U8 -> opt types/BidiClass with [/mem/Read R].
+    when /str/eql s "L". return .l
+    when /str/eql s "R". return .r
+    when /str/eql s "AL". return .al
+    when /str/eql s "EN". return .en
+    when /str/eql s "ES". return .es
+    when /str/eql s "ET". return .et
+    when /str/eql s "AN". return .an
+    when /str/eql s "CS". return .cs
+    when /str/eql s "NSM". return .nsm
+    when /str/eql s "BN". return .bn
+    when /str/eql s "B". return .b
+    when /str/eql s "S". return .s
+    when /str/eql s "WS". return .ws
+    when /str/eql s "ON". return .on
+    when /str/eql s "LRE". return .lre
+    when /str/eql s "LRO". return .lro
+    when /str/eql s "RLE". return .rle
+    when /str/eql s "RLO". return .rlo
+    when /str/eql s "PDF". return .pdf
+    when /str/eql s "LRI". return .lri
+    when /str/eql s "RLI". return .rli
+    when /str/eql s "FSI". return .fsi
+    when /str/eql s "PDI". return .pdi
+    null
+
+private appendDec = fun out: ptr $Ro (/mem/ArrayList $R U8), v_in: USize -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        when v_in == 0.
+            out.append '0'
+            return
+        tmp = local [U8 0] ** 24
+        n = local USize 0
+        v = local v_in
+        while v > 0.
+            tmp[n] <- /instr/castWrap U8 ('0' + (v % 10))
+            n <- n + 1
+            v <- v / 10
+        while n > 0.
+            n <- n - 1
+            out.append tmp[n]
+
+private printSummary = fun name: ptr 'Constant slice U8, cases: USize, failures: USize -> ()
+    with [/mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
+        b = local (/mem/ArrayList 'C U8).empty
+        defer b.deinit ()
+        b.appendSlice name
+        b.appendSlice ": "
+        appendDec @b cases
+        b.appendSlice " cases, "
+        appendDec @b failures
+        b.appendSlice " failures"
+        /io/stdout.println (b.slice ())
+
+private printFail = fun
+    name: ptr 'Constant slice U8
+    line_no: USize
+    extra: USize
+    line: ptr $R slice U8
+-> () with [/mem/Read R, /mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
+    b = local (/mem/ArrayList 'C U8).empty
+    defer b.deinit ()
+    b.appendSlice "FAIL "
+    b.appendSlice name
+    b.appendSlice " line "
+    appendDec @b line_no
+    b.appendSlice " (mode="
+    appendDec @b extra
+    b.appendSlice "): "
+    b.appendSlice line
+    /io/stderr.println (b.slice ())
+
+private fieldAt = fun line: ptr $R slice U8, idx: USize -> ptr R slice U8 with [/mem/Read R].
+    cur = local USize 0
+    start = local USize 0
+    i = local USize 0
+    while i <= line.len.
+        when i == line.len or line[i] == ';'.
+            when cur == idx. return line[start ..< i]
+            cur <- cur + 1
+            start <- i + 1
+        i <- i + 1
+    line[0 ..< 0]
+
+private verifyBidiReorder = fun
+    R: Region
+    para: ptr $Rp (bidi/BidiParagraph R)
+    expected_levels: ptr $Re slice U8
+    expected_order: ptr $Ro slice U32
+-> Bool with [/mem/Read Rp, /mem/Read Re, /mem/Read Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    n = para.len ()
+    when expected_levels.len != n. return false
+
+    line_lvls = /mem/allocZeroed R U8 n
+    defer /mem/free line_lvls
+    bidi/resolveLineLevels para 0 n line_lvls
+
+    i = local USize 0
+    while i < n.
+        when expected_levels[i] != bidi/level_removed and line_lvls[i] != expected_levels[i].
+            return false
+        i <- i + 1
+
+    spans = local (/mem/ArrayList R bidi/VisualRunSpan).empty
+    defer spans.deinit ()
+    i <- 0
+    while i < n.
+        when expected_levels[i] != bidi/level_removed and line_lvls[i] != bidi/level_removed.
+            spans.append bidi/VisualRunSpan{
+                .index = /instr/castWrap U32 i
+                .level = line_lvls[i]
+            }
+        i <- i + 1
+
+    bidi/reorderVisualRuns (spans.slice ())
+    sp_sl = spans.slice ()
+    when sp_sl.len != expected_order.len. return false
+    i <- 0
+    while i < sp_sl.len.
+        when sp_sl[i].index != expected_order[i]. return false
+        i <- i + 1
+    true
+
+private runBidiTestTxt = fun dir: ptr $Rd slice U8 -> ()
+    with [/mem/Read Rd, /mem/ReadWrite 'C, /mem/Alloc 'C, /fs/FsRead 'C, /host/Interop, /ctrl/Err].
+        p = /fs/pathJoin 'C dir "BidiTest.txt"
+        defer when p.len > 0. /mem/free p
+        data = /fs/readFile 'C p
+        defer when data.len > 0. /mem/free data
+
+        exp_levels = local (/mem/ArrayList 'C U8).empty
+        defer exp_levels.deinit ()
+        exp_order = local (/mem/ArrayList 'C U32).empty
+        defer exp_order.deinit ()
+        classes = local (/mem/ArrayList 'C types/BidiClass).empty
+        defer classes.deinit ()
+        empty_cps = local [U32 0]
+
+        pos = local USize 0
+        line_no = local USize 0
+        cases = local USize 0
+        failures = local USize 0
+
+        while nextLine data @pos is val raw_line.
+            line_no <- line_no + 1
+            line = /str/trim raw_line
+            when line.len == 0 or line[0] == '#'. continue
+            when /str/startsWith line "@Levels:".
+                exp_levels.clear ()
+                rest = /str/trim line[8 ..< line.len]
+                ri = local USize 0
+                while ri < rest.len.
+                    while ri < rest.len and (rest[ri] == ' ' or rest[ri] == '\t'). ri <- ri + 1
+                    st: USize = ri
+                    while ri < rest.len and rest[ri] != ' ' and rest[ri] != '\t'. ri <- ri + 1
+                    when ri > st.
+                        tok = rest[st ..< ri]
+                        if /str/eql tok "x".
+                            exp_levels.append bidi/level_removed
+                        else
+                            v = /str/parseU32 tok catch U32 0
+                            exp_levels.append (/instr/castWrap U8 v)
+                continue
+            when /str/startsWith line "@Reorder:".
+                exp_order.clear ()
+                rest = /str/trim line[9 ..< line.len]
+                ri = local USize 0
+                while ri < rest.len.
+                    while ri < rest.len and (rest[ri] == ' ' or rest[ri] == '\t'). ri <- ri + 1
+                    st: USize = ri
+                    while ri < rest.len and rest[ri] != ' ' and rest[ri] != '\t'. ri <- ri + 1
+                    when ri > st.
+                        v = /str/parseU32 rest[st ..< ri] catch U32 0
+                        exp_order.append v
+                continue
+
+            semi = /str/indexOfByte line (U8 ';') orelse continue
+            cls_s = /str/trim line[0 ..< semi]
+            bitset = /str/parseU32 (/str/trim line[semi + 1 ..< line.len]) catch U32 0
+
+            classes.clear ()
+            ci = local USize 0
+            while ci < cls_s.len.
+                while ci < cls_s.len and cls_s[ci] == ' '. ci <- ci + 1
+                st: USize = ci
+                while ci < cls_s.len and cls_s[ci] != ' '. ci <- ci + 1
+                when ci > st.
+                    when parseBidiClassToken cls_s[st ..< ci] is val bc.
+                        classes.append bc
+
+            bit = local U32 0
+            while bit < 3.
+                when bitset band (U32 1 bshl bit) != 0.
+                    dir_mode: types/Direction = if bit == 0. .auto else if bit == 1. .ltr else .rtl
+                    para = local bidi/resolveClasses 'C (classes.slice ()) empty_cps[0 ..< 0] dir_mode
+                    ok = verifyBidiReorder 'C @para (exp_levels.slice ()) (exp_order.slice ())
+                    para.deinit ()
+                    cases <- cases + 1
+                    unless ok.
+                        failures <- failures + 1
+                        when failures <= 10.
+                            printFail "BidiTest.txt" line_no (USize bit) line
+                bit <- bit + 1
+
+        printSummary "BidiTest.txt" cases failures
+        when failures > 0.
+            /ctrl/fail 'ConformanceFailure "BidiTest.txt conformance failed"
+
+private runBidiCharacterTestTxt = fun dir: ptr $Rd slice U8 -> ()
+    with [/mem/Read Rd, /mem/ReadWrite 'C, /mem/Alloc 'C, /fs/FsRead 'C, /host/Interop, /ctrl/Err].
+        p = /fs/pathJoin 'C dir "BidiCharacterTest.txt"
+        defer when p.len > 0. /mem/free p
+        data = /fs/readFile 'C p
+        defer when data.len > 0. /mem/free data
+
+        cps = local (/mem/ArrayList 'C U32).empty
+        defer cps.deinit ()
+        classes = local (/mem/ArrayList 'C types/BidiClass).empty
+        defer classes.deinit ()
+        exp_levels = local (/mem/ArrayList 'C U8).empty
+        defer exp_levels.deinit ()
+        exp_order = local (/mem/ArrayList 'C U32).empty
+        defer exp_order.deinit ()
+
+        pos = local USize 0
+        line_no = local USize 0
+        cases = local USize 0
+        failures = local USize 0
+
+        while nextLine data @pos is val raw_line.
+            line_no <- line_no + 1
+            line = /str/trim raw_line
+            when line.len == 0 or line[0] == '#'. continue
+
+            f_cps = /str/trim (fieldAt line 0)
+            f_dir = /str/trim (fieldAt line 1)
+            f_plvl = /str/trim (fieldAt line 2)
+            f_lvls = /str/trim (fieldAt line 3)
+            f_ord = /str/trim (fieldAt line 4)
+
+            cps.clear ()
+            classes.clear ()
+            ci = local USize 0
+            while ci < f_cps.len.
+                while ci < f_cps.len and f_cps[ci] == ' '. ci <- ci + 1
+                st: USize = ci
+                while ci < f_cps.len and f_cps[ci] != ' '. ci <- ci + 1
+                when ci > st.
+                    when parseHexU32 f_cps[st ..< ci] is val cp.
+                        cps.append cp
+                        classes.append (~/text/ucd/bidiClass cp)
+
+            dir_v = /str/parseU32 f_dir catch U32 2
+            dir_mode: types/Direction = if dir_v == 0. .ltr else if dir_v == 1. .rtl else .auto
+            exp_para_lvl = /instr/castWrap U8 (/str/parseU32 f_plvl catch U32 0)
+
+            exp_levels.clear ()
+            ci <- 0
+            while ci < f_lvls.len.
+                while ci < f_lvls.len and f_lvls[ci] == ' '. ci <- ci + 1
+                st: USize = ci
+                while ci < f_lvls.len and f_lvls[ci] != ' '. ci <- ci + 1
+                when ci > st.
+                    tok = f_lvls[st ..< ci]
+                    if /str/eql tok "x".
+                        exp_levels.append bidi/level_removed
+                    else
+                        exp_levels.append (/instr/castWrap U8 (/str/parseU32 tok catch U32 0))
+
+            exp_order.clear ()
+            ci <- 0
+            while ci < f_ord.len.
+                while ci < f_ord.len and f_ord[ci] == ' '. ci <- ci + 1
+                st: USize = ci
+                while ci < f_ord.len and f_ord[ci] != ' '. ci <- ci + 1
+                when ci > st.
+                    exp_order.append (/str/parseU32 f_ord[st ..< ci] catch U32 0)
+
+            para = local bidi/resolveClasses 'C (classes.slice ()) (cps.slice ()) dir_mode
+            ok = para.para_level == exp_para_lvl
+                and verifyBidiReorder 'C @para (exp_levels.slice ()) (exp_order.slice ())
+            para.deinit ()
+            cases <- cases + 1
+            unless ok.
+                failures <- failures + 1
+                when failures <= 10.
+                    printFail "BidiCharacterTest.txt" line_no (USize dir_v) line
+
+        printSummary "BidiCharacterTest.txt" cases failures
+        when failures > 0.
+            /ctrl/fail 'ConformanceFailure "BidiCharacterTest.txt conformance failed"
+
+private runLineBreakTestTxt = fun dir: ptr $Rd slice U8 -> ()
+    with [/mem/Read Rd, /mem/ReadWrite 'C, /mem/Alloc 'C, /fs/FsRead 'C, /host/Interop, /ctrl/Err].
+        p = /fs/pathJoin 'C dir "LineBreakTest.txt"
+        defer when p.len > 0. /mem/free p
+        data = /fs/readFile 'C p
+        defer when data.len > 0. /mem/free data
+
+        cps = local (/mem/ArrayList 'C U32).empty
+        defer cps.deinit ()
+        exp_breaks = local (/mem/ArrayList 'C USize).empty
+        defer exp_breaks.deinit ()
+
+        pos = local USize 0
+        line_no = local USize 0
+        cases = local USize 0
+        failures = local USize 0
+
+        while nextLine data @pos is val raw_line.
+            line_no <- line_no + 1
+            body = match /str/indexOfByte raw_line (U8 '#').
+                val idx => /str/trim raw_line[0 ..< idx]
+                null => /str/trim raw_line
+            when body.len == 0. continue
+
+            cps.clear ()
+            exp_breaks.clear ()
+            ci = local USize 0
+            while ci < body.len.
+                while ci < body.len and (body[ci] == ' ' or body[ci] == '\t'). ci <- ci + 1
+                st: USize = ci
+                while ci < body.len and body[ci] != ' ' and body[ci] != '\t'. ci <- ci + 1
+                when ci > st.
+                    tok = body[st ..< ci]
+                    ;; UTF-8 for '÷' is 0xC3 0xB7, '×' is 0xC3 0x97.
+                    if tok.len == 2 and tok[0] == 0xC3 and tok[1] == 0xB7.
+                        exp_breaks.append (cps.len ())
+                    else if tok.len == 2 and tok[0] == 0xC3 and tok[1] == 0x97.
+                        ()
+                    else
+                        when parseHexU32 tok is val cp.
+                            cps.append cp
+
+            got = local lb/findLineBreaksCodepoints 'C (cps.slice ())
+            g_sl = got.slice ()
+            e_sl = exp_breaks.slice ()
+            ok = local g_sl.len == e_sl.len
+            when ok.
+                k = local USize 0
+                while k < g_sl.len.
+                    when g_sl[k].byte_offset != e_sl[k].
+                        ok <- false
+                        break
+                    k <- k + 1
+            got.deinit ()
+            cases <- cases + 1
+            unless ok.
+                failures <- failures + 1
+                when failures <= 15.
+                    printFail "LineBreakTest.txt" line_no 0 raw_line
+
+        printSummary "LineBreakTest.txt" cases failures
+        when failures > 0.
+            /ctrl/fail 'ConformanceFailure "LineBreakTest.txt conformance failed"
+
+public main = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run. fun ().
+        (/fs/hostFsRead 'C).run. fun ().
+            dir = if /host/argsCount () > 1. /host/arg 1 else ".tess-cache/ucd/18.0.0"
+            runBidiTestTxt dir
+            runBidiCharacterTestTxt dir
+            runLineBreakTestTxt dir

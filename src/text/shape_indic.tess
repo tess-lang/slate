@@ -1,0 +1,452 @@
+;;; Pure-Tess OpenType Indic 2 & Indic 1 shaper (`~/text/shape_indic`).
+;;;
+;;; Covers Devanagari, Bengali, Gujarati, Gurmukhi, Kannada, Malayalam, Oriya, Tamil,
+;;; and Telugu with syllable segmentation, initial reordering, basic shaping GSUB
+;;; (`nukt`/`akhn`/`rphf`/`rkrf`/`pref`/`blwf`/`abvf`/`half`/`pstf`/`vatu`/`cjct`),
+;;; final reordering (Reph, pre-base matras, `pref`), and presentation GSUB stages.
+
+types = ~/text/types
+ucd = ~/text/ucd
+ttf = ~/font/ttf
+ot = ~/text/ot_tables
+buf = ~/text/buffer
+gsub = ~/text/gsub
+
+;;; Per-glyph Indic feature masks stored in `ShapeGlyph.mask`.
+private mask_rphf : U32 = 1 bshl 1
+private mask_pref : U32 = 1 bshl 2
+private mask_blwf : U32 = 1 bshl 3
+private mask_abvf : U32 = 1 bshl 4
+private mask_half : U32 = 1 bshl 5
+private mask_pstf : U32 = 1 bshl 6
+private mask_cfar : U32 = 1 bshl 7
+private mask_init : U32 = 1 bshl 8
+
+;;; Indic glyph category values stored in `ShapeGlyph.var1`.
+private ic_x : U8 = 0
+private ic_c : U8 = 1 ;; Consonant
+private ic_v : U8 = 2 ;; Independent vowel
+private ic_n : U8 = 3 ;; Nukta
+private ic_h : U8 = 4 ;; Halant / Virama
+private ic_zwnj : U8 = 5
+private ic_zwj : U8 = 6
+private ic_m : U8 = 7 ;; Dependent vowel (matra)
+private ic_sm : U8 = 8 ;; Syllable modifier / Bindu / Visarga
+private ic_a : U8 = 9 ;; Vedic accent / cantillation
+private ic_ph : U8 = 10 ;; Placeholder / dotted circle
+private ic_ra : U8 = 11 ;; Script Ra consonant
+private ic_cm : U8 = 12 ;; Consonant medial
+
+;;; Indic ordering positions stored in `ShapeGlyph.var2`.
+private ip_start : U8 = 0
+private ip_ra_to_reph : U8 = 1
+private ip_pre_m : U8 = 2
+private ip_pre_c : U8 = 3
+private ip_base_c : U8 = 4
+private ip_after_main : U8 = 5
+private ip_above_c : U8 = 6
+private ip_before_sub : U8 = 7
+private ip_below_c : U8 = 8
+private ip_after_sub : U8 = 9
+private ip_before_post : U8 = 10
+private ip_post_c : U8 = 11
+private ip_after_post : U8 = 12
+private ip_final_c : U8 = 13
+private ip_smvd : U8 = 14
+private ip_end : U8 = 15
+
+;;; Return `true` when `sc` uses the OpenType Indic shaper.
+public isIndicScript = fun sc: types/Script -> Bool.
+    sc == types/Script.devanagari
+        or sc == types/Script.bengali
+        or sc == types/Script.gujarati
+        or sc == types/Script.gurmukhi
+        or sc == types/Script.kannada
+        or sc == types/Script.malayalam
+        or sc == types/Script.oriya
+        or sc == types/Script.tamil
+        or sc == types/Script.telugu
+
+private isScriptRa = fun cp: U32 -> Bool.
+    cp == 0x0930 ;; Devanagari Ra
+        or cp == 0x09B0 ;; Bengali Ra
+        or cp == 0x09F0 ;; Assamese Ra
+        or cp == 0x0AB0 ;; Gujarati Ra
+        or cp == 0x0B30 ;; Oriya Ra
+        or cp == 0x0BB0 ;; Tamil Ra
+        or cp == 0x0C30 ;; Telugu Ra
+        or cp == 0x0CB0 ;; Kannada Ra
+        or cp == 0x0D30 ;; Malayalam Ra
+
+private hasReph = fun sc: types/Script -> Bool.
+    sc != types/Script.gurmukhi and sc != types/Script.tamil
+
+private isConsonantCat = fun c: U8 -> Bool.
+    c == ic_c or c == ic_ra
+
+private classifyIndic = fun cp: U32 -> struct { .cat: U8, .pos: U8 }.
+    when cp == 0x200C. return { .cat = ic_zwnj, .pos = ip_end }
+    when cp == 0x200D. return { .cat = ic_zwj, .pos = ip_end }
+    when cp == 0x25CC. return { .cat = ic_ph, .pos = ip_base_c }
+    when isScriptRa cp. return { .cat = ic_ra, .pos = ip_base_c }
+
+    syl = ucd/indicSyllabicCategory cp
+    pcat = ucd/indicPositionalCategory cp
+
+    pos = match pcat.
+        .left => ip_pre_m
+        .visual_order_left => ip_pre_m
+        .top => ip_above_c
+        .bottom => ip_below_c
+        .right => ip_post_c
+        .top_and_right => ip_post_c
+        .top_and_bottom => ip_after_post
+        .left_and_right => ip_post_c
+        .top_and_left => ip_pre_m
+        .top_and_left_and_right => ip_post_c
+        .bottom_and_right => ip_post_c
+        .bottom_and_left => ip_pre_m
+        _ => ip_after_post
+
+    if syl == .consonant or syl == .consonant_dead or syl == .consonant_with_stacker.
+        { .cat = ic_c, .pos = ip_base_c }
+    else if syl == .vowel_independent.
+        { .cat = ic_v, .pos = ip_base_c }
+    else if syl == .nukta.
+        { .cat = ic_n, .pos = ip_after_main }
+    else if syl == .virama or syl == .pure_killer or syl == .invisible_stacker.
+        { .cat = ic_h, .pos = ip_after_main }
+    else if syl == .vowel_dependent.
+        { .cat = ic_m, .pos = pos }
+    else if syl == .bindu or syl == .visarga or syl == .syllable_modifier or syl == .avagraha.
+        { .cat = ic_sm, .pos = ip_smvd }
+    else if syl == .cantillation_mark or syl == .tone_mark.
+        { .cat = ic_a, .pos = ip_smvd }
+    else if syl == .consonant_medial.
+        { .cat = ic_cm, .pos = pos }
+    else if syl == .consonant_placeholder.
+        { .cat = ic_ph, .pos = ip_base_c }
+    else
+        { .cat = ic_x, .pos = ip_end }
+
+;;; Decompose two-part Indic split matras (for example Devanagari/Bengali/Tamil/Malayalam/Oriya)
+;;; when the font's cmap or GSUB expects split components.
+private decomposeSplitMatras = fun
+    sb: ptr $Rs (buf/ShapeBuffer $R)
+    face: ptr $Rf (ttf/FontFace $Rsrc)
+-> () with [
+    /mem/ReadWrite Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/Read Rf
+    /mem/Read Rsrc
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R buf/ShapeGlyph).empty
+    defer out.deinit ()
+    sl = sb.glyphSlice ()
+    out.ensureCapacity sl.len
+
+    i = local USize 0
+    while i < sl.len.
+        g = sl[i]
+        p1 = local U32 0
+        p2 = local U32 0
+        ;; Canonical 2-part Indic split vowels (Unicode `Decomposition_Mapping` in UCD).
+        if g.cp == 0x09CB. do p1 <- 0x09C7; p2 <- 0x09BE
+        else if g.cp == 0x09CC. do p1 <- 0x09C7; p2 <- 0x09D7
+        else if g.cp == 0x0B48. do p1 <- 0x0B47; p2 <- 0x0B56
+        else if g.cp == 0x0B4B. do p1 <- 0x0B47; p2 <- 0x0B3E
+        else if g.cp == 0x0B4C. do p1 <- 0x0B47; p2 <- 0x0B57
+        else if g.cp == 0x0BCA. do p1 <- 0x0BC6; p2 <- 0x0BBE
+        else if g.cp == 0x0BCB. do p1 <- 0x0BC7; p2 <- 0x0BBE
+        else if g.cp == 0x0BCC. do p1 <- 0x0BC6; p2 <- 0x0BD7
+        else if g.cp == 0x0C48. do p1 <- 0x0C46; p2 <- 0x0C56
+        else if g.cp == 0x0CC0. do p1 <- 0x0CBF; p2 <- 0x0CD5
+        else if g.cp == 0x0CC7. do p1 <- 0x0CC6; p2 <- 0x0CD5
+        else if g.cp == 0x0CC8. do p1 <- 0x0CC6; p2 <- 0x0CD6
+        else if g.cp == 0x0CCA. do p1 <- 0x0CC6; p2 <- 0x0CC2
+        else if g.cp == 0x0CCB. do p1 <- 0x0CC6; p2 <- 0x0CC2
+        else if g.cp == 0x0D4A. do p1 <- 0x0D46; p2 <- 0x0D3E
+        else if g.cp == 0x0D4B. do p1 <- 0x0D47; p2 <- 0x0D3E
+        else when g.cp == 0x0D4C. do p1 <- 0x0D46; p2 <- 0x0D57
+
+        if p1 != 0 and face.glyphIndex p1 != 0 and face.glyphIndex p2 != 0.
+            g1 = local g
+            g1.cp <- p1
+            g1.glyph_id <- face.glyphIndex p1
+            g2 = local g
+            g2.cp <- p2
+            g2.glyph_id <- face.glyphIndex p2
+            out.append g1
+            out.append g2
+            when g.cp == 0x0CCB and face.glyphIndex 0x0CD5 != 0.
+                g3 = local g
+                g3.cp <- 0x0CD5
+                g3.glyph_id <- face.glyphIndex 0x0CD5
+                out.append g3
+        else
+            out.append g
+        i <- i + 1
+
+    sb.glyphs.clear ()
+    sb.glyphs.appendSlice (out.slice ())
+
+private stableSortByPos = fun sl: ptr $R slice buf/ShapeGlyph, start: USize, end: USize -> ()
+    with [/mem/ReadWrite R].
+        k = local start + 1
+        while k < end.
+            cur = sl[k]
+            j = local k
+            while j > start and sl[j - 1].var2 > cur.var2.
+                sl[j] <- sl[j - 1]
+                j <- j - 1
+            sl[j] <- cur
+            k <- k + 1
+
+;;; Segment buffer into Indic syllables and perform OpenType Indic initial reordering.
+private initialReorderSyllable = fun
+    sb: ptr $Rs (buf/ShapeBuffer $R)
+    start: USize
+    end: USize
+    sc: types/Script
+    is_indic2: Bool
+-> () with [/mem/Read Rs, /mem/ReadWrite R].
+    sl = sb.glyphSlice ()
+    when end <= start. return
+
+    ;; Find the base consonant: scan backward from syllable end for the last consonant
+    ;; (for scripts with post-base/below-base consonants after halant, pick the rightmost base).
+    has_reph = hasReph sc
+        and end - start >= 3
+        and sl[start].var1 == ic_ra
+        and sl[start + 1].var1 == ic_h
+        and isConsonantCat sl[start + 2].var1
+
+    ;; Base consonant selection: for Devanagari/Bengali/Gujarati/Gurmukhi/Oriya/Tamil/Malayalam,
+    ;; the rightmost consonant (excluding trailing halant-only or explicit reph) is typically base.
+    base = local end
+    search_lo = if has_reph. start + 2 else start
+    k = local end
+    while k > search_lo.
+        k <- k - 1
+        when isConsonantCat sl[k].var1 or sl[k].var1 == ic_v or sl[k].var1 == ic_ph.
+            ;; In Indic2, skip a consonant that is preceded by Halant when an earlier consonant exists
+            ;; only for scripts with below-base/post-base forms (Telugu, Kannada, Malayalam, Oriya, Bengali Ya-phala).
+            if sc == types/Script.telugu or sc == types/Script.kannada.
+                ;; Telugu/Kannada base is the FIRST consonant in the cluster (after optional Reph).
+                base <- k
+            else
+                when base == end.
+                    base <- k
+    when base == end.
+        ;; Fallback if only Reph + Halant appeared without another consonant.
+        base <- start
+
+    ;; Assign ordering positions and feature masks across the syllable.
+    i = local start
+    while i < end.
+        c = sl[i].var1
+        if i == base.
+            sl[i].var2 <- ip_base_c
+        else if has_reph and (i == start or i == start + 1).
+            sl[i].var2 <- ip_ra_to_reph
+            sl[i].mask <- sl[i].mask bor mask_rphf
+        else if i < base.
+            sl[i].var2 <- ip_pre_c
+            sl[i].mask <- sl[i].mask bor mask_half
+        else
+            ;; Post-base glyphs: keep pre-base matras tagged `ip_pre_m` so they sort before base!
+            if c == ic_m and sl[i].var2 == ip_pre_m.
+                ()
+            else if c == ic_n.
+                sl[i].var2 <- ip_after_main
+            else when isConsonantCat c or c == ic_h.
+                sl[i].var2 <- ip_below_c
+                if is_indic2.
+                    sl[i].mask <- sl[i].mask bor mask_blwf bor mask_pstf bor mask_pref
+                else
+                    sl[i].mask <- sl[i].mask bor mask_blwf bor mask_pstf bor mask_pref bor mask_half
+        i <- i + 1
+
+    ;; Move pre-base matras to `ip_pre_m` before the base consonant (or before pre-base consonants in Indic2).
+    when end - start > 1.
+        ;; Reorder only pre-base matras (`ip_pre_m`) to just before the base/syllable start while preserving consonant order!
+        i <- base + 1
+        while i < end.
+            when sl[i].var1 == ic_m and sl[i].var2 == ip_pre_m.
+                ;; Move this left-side matra to `target` (start of syllable after Reph in Devanagari/Bengali/Gujarati/Oriya/Gurmukhi, or before base in Tamil/Malayalam).
+                target = if sc == types/Script.tamil or sc == types/Script.malayalam.
+                    base
+                else if has_reph.
+                    start + 2
+                else
+                    start
+                when i > target.
+                    sb.mergeClusters target (i + 1)
+                    matra = sl[i]
+                    j = local i
+                    while j > target.
+                        sl[j] <- sl[j - 1]
+                        j <- j - 1
+                    sl[target] <- matra
+                    base <- base + 1
+            i <- i + 1
+
+private finalReorderSyllable = fun
+    sb: ptr $Rs (buf/ShapeBuffer $R)
+    start: USize
+    end: USize
+    sc: types/Script
+-> () with [/mem/Read Rs, /mem/ReadWrite R].
+    sl = sb.glyphSlice ()
+    when end <= start + 1. return
+
+    ;; Move formed Reph (`var2 == ip_ra_to_reph` and substituted by `rphf`) to its script-specific final position.
+    when sl[start].var2 == ip_ra_to_reph and sl[start].glyph_props band buf/gp_substituted != 0.
+        ;; Find destination: after base + post-base matras/consonants, before syllable modifiers (`ip_smvd`).
+        dest = local end
+        while dest > start + 1 and sl[dest - 1].var2 >= ip_smvd.
+            dest <- dest - 1
+        when sc == types/Script.telugu or sc == types/Script.kannada.
+            ;; Telugu/Kannada place Reph after the entire syllable (before SMVD).
+            ()
+        when dest > start + 1.
+            sb.mergeClusters start dest
+            reph = sl[start]
+            j = local start
+            while j + 1 < dest.
+                sl[j] <- sl[j + 1]
+                j <- j + 1
+            sl[dest - 1] <- reph
+
+    ;; Word-initial `init` feature for Bengali/Devanagari left-side matras at word boundaries.
+    at_word_start = if start == 0.
+        true
+    else
+        not (/unicode/isLetter sl[start - 1].cp or /unicode/isMark sl[start - 1].cp or /unicode/isNumber sl[start - 1].cp)
+    when at_word_start and sl[start].var1 == ic_m and sl[start].var2 == ip_pre_m.
+        sl[start].mask <- sl[start].mask bor mask_init
+
+;;; Segment `sb` into Indic syllables (assigning syllable IDs in `ShapeGlyph.syllable`) and run Indic GSUB stages.
+public applyIndicGsub = fun
+    R: Region
+    sb: ptr $Rs (buf/ShapeBuffer R)
+    face: ptr $Rf (ttf/FontFace $Rsrc)
+    gsub_tbl: ptr $Rt (ot/LayoutTable Rsrc)
+    gdef: ptr $Rg (ot/GdefTable Rsrc)
+    lang_sys_off: USize
+    sc: types/Script
+    is_indic2: Bool
+-> () with [
+    /mem/ReadWrite Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/Read Rf
+    /mem/Read Rt
+    /mem/Read Rsrc
+    /mem/Read Rg
+    /ctrl/Err
+].
+    decomposeSplitMatras sb face
+    sb.refreshAllProps gdef
+
+    ;; Classify all glyphs and segment into syllables.
+    sl = sb.glyphSlice ()
+    n = sl.len
+    i = local USize 0
+    while i < n.
+        cls = classifyIndic sl[i].cp
+        sl[i].var1 <- cls.cat
+        sl[i].var2 <- cls.pos
+        i <- i + 1
+
+    ;; Simple Indic syllable segmentation: `C (N)? (H (ZWJ|ZWNJ)? C (N)?)* (H (ZWJ|ZWNJ)?)? M* SM* A*`.
+    syl_id = local U8 1
+    i <- 0
+    while i < n.
+        s_start: USize = i
+        c = sl[i].var1
+        if isConsonantCat c or c == ic_v or c == ic_ph.
+            i <- i + 1
+            when i < n and sl[i].var1 == ic_n. i <- i + 1
+            ;; Consume halant-linked conjunct consonants.
+            while i < n and sl[i].var1 == ic_h.
+                i <- i + 1
+                when i < n and (sl[i].var1 == ic_zwj or sl[i].var1 == ic_zwnj).
+                    i <- i + 1
+                if i < n and isConsonantCat sl[i].var1.
+                    i <- i + 1
+                    when i < n and sl[i].var1 == ic_n. i <- i + 1
+                else
+                    break
+            ;; Consume trailing matras, medials, nuktas, modifiers, and accents.
+            while
+                i < n
+                sl[i].var1 == ic_m or sl[i].var1 == ic_cm or sl[i].var1 == ic_n or sl[i].var1 == ic_sm or sl[i].var1 == ic_a or sl[i].var1 == ic_h
+            .
+                i <- i + 1
+        else
+            i <- i + 1
+
+        k = local s_start
+        while k < i.
+            sl[k].syllable <- syl_id
+            k <- k + 1
+        initialReorderSyllable sb s_start i sc is_indic2
+        syl_id <- if syl_id >= 250. 1 else syl_id + 1
+
+    ;; Stage 1 (Basic shaping GSUB): `locl`, `ccmp`, `nukt`, `akhn`, `rphf`, `rkrf`, `pref`, `blwf`, `abvf`, `half`, `pstf`, `vatu`, `cjct`, `cfar`.
+    basic_feats = local [
+        ot/FeatureRequest{ .tag = types/otTag "locl", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "ccmp", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "nukt", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "akhn", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "rphf", .mask = mask_rphf, .is_global = false }
+        ot/FeatureRequest{ .tag = types/otTag "rkrf", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "pref", .mask = mask_pref, .is_global = false }
+        ot/FeatureRequest{ .tag = types/otTag "blwf", .mask = mask_blwf, .is_global = false }
+        ot/FeatureRequest{ .tag = types/otTag "abvf", .mask = mask_abvf, .is_global = false }
+        ot/FeatureRequest{ .tag = types/otTag "half", .mask = mask_half, .is_global = false }
+        ot/FeatureRequest{ .tag = types/otTag "pstf", .mask = mask_pstf, .is_global = false }
+        ot/FeatureRequest{ .tag = types/otTag "vatu", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "cjct", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "cfar", .mask = mask_cfar, .is_global = false }
+    ]
+    p1 = local ot/compileLookups R gsub_tbl lang_sys_off basic_feats[0 ..< 14] true
+    defer p1.deinit ()
+    p1_sl = p1.slice ()
+    pi = local USize 0
+    while pi < p1_sl.len.
+        gsub/applyLookup sb gsub_tbl gdef p1_sl[pi]
+        pi <- pi + 1
+
+    ;; Final reordering per syllable after basic GSUB substitutions.
+    fsl = sb.glyphSlice ()
+    fn_ = fsl.len
+    i <- 0
+    while i < fn_.
+        sid = fsl[i].syllable
+        s_start: USize = i
+        while i < fn_ and fsl[i].syllable == sid.
+            i <- i + 1
+        finalReorderSyllable sb s_start i sc
+
+    ;; Stage 2 (Presentation GSUB): `init`, `pres`, `abvs`, `blws`, `psts`, `haln`, `calt`, `clig`.
+    pres_feats = local [
+        ot/FeatureRequest{ .tag = types/otTag "init", .mask = mask_init, .is_global = false }
+        ot/FeatureRequest{ .tag = types/otTag "pres", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "abvs", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "blws", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "psts", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "haln", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "calt", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "clig", .mask = 0, .is_global = true }
+    ]
+    p2 = local ot/compileLookups R gsub_tbl lang_sys_off pres_feats[0 ..< 8] false
+    defer p2.deinit ()
+    p2_sl = p2.slice ()
+    pi <- 0
+    while pi < p2_sl.len.
+        gsub/applyLookup sb gsub_tbl gdef p2_sl[pi]
+        pi <- pi + 1

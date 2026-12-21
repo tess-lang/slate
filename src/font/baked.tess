@@ -1,0 +1,158 @@
+;;; Baked bitmap / SDF font atlas loader and shaper adapter (`~/font/baked`).
+;;;
+;;; Provides a lightweight zero-TTF binary/struct font format for pre-baked bitmap or SDF
+;;; atlases (including Slate's embedded default ASCII font).
+
+types = ~/text/types
+
+;;; Metrics and atlas coordinates for a single baked glyph.
+public BakedGlyph = struct {
+    ;;; Unicode codepoint represented by this glyph.
+    .cp: U32 = 0
+    ;;; Glyph index (`gid`).
+    .glyph_id: U32 = 0
+    ;;; Pixel X origin inside the baked atlas.
+    .x: U16 = 0
+    ;;; Pixel Y origin inside the baked atlas.
+    .y: U16 = 0
+    ;;; Glyph bitmap width in pixels.
+    .w: U16 = 0
+    ;;; Glyph bitmap height in pixels.
+    .h: U16 = 0
+    ;;; Horizontal bearing in baked pixels.
+    .bearing_x: I16 = 0
+    ;;; Vertical bearing above baseline in baked pixels.
+    .bearing_y: I16 = 0
+    ;;; Horizontal advance in baked pixels (fixed Q8.8 or integer px * 256).
+    .advance_q8: I32 = 0
+}
+
+;;; Pairwise kerning override for a `BakedFont` (in Q8.8 baked pixels).
+public BakedKern = struct {
+    ;;; Left glyph ID.
+    .left_gid: U32 = 0
+    ;;; Right glyph ID.
+    .right_gid: U32 = 0
+    ;;; Kerning adjustment in Q8.8 baked pixels.
+    .adjust_q8: I32 = 0
+}
+
+;;; Self-contained baked bitmap or SDF font backed by borrowed slices in region `R`.
+public BakedFont = fun R: Region -> Type. newtype struct {
+    ;;; Native baked pixel size (for example `12.0` or `32.0`).
+    .base_size: F32 = 12.0
+    ;;; Ascender in baked pixels (positive upward).
+    .ascent: F32 = 10.0
+    ;;; Descender in baked pixels (negative downward).
+    .descent: F32 = -2.0
+    ;;; Line gap in baked pixels.
+    .line_gap: F32 = 2.0
+    ;;; True when `pixels` stores signed distance field values instead of coverage alpha.
+    .is_sdf: Bool = false
+    ;;; Atlas width in pixels.
+    .atlas_width: U32 = 0
+    ;;; Atlas height in pixels.
+    .atlas_height: U32 = 0
+    ;;; Sorted glyph table (ascending by `cp`).
+    .glyphs: ptr R slice BakedGlyph
+    ;;; Sorted kerning pair table (ascending by `(left_gid, right_gid)`).
+    .kerns: ptr R slice BakedKern
+    ;;; Row-major `R8` atlas pixel buffer (`atlas_width * atlas_height` bytes).
+    .pixels: ptr R slice U8
+} with
+    ;;; Return scaled `FontMetrics` for target logical size `font_size`.
+    metricsAt = fun self: ptr $Rs Self, font_size: F32 -> types/FontMetrics with [/mem/Read Rs].
+        scale = if self.base_size > 0.0. font_size / self.base_size else 1.0
+        types/FontMetrics{
+            .units_per_em = /instr/floatToIntSat U16 (self.base_size * 256.0)
+            .ascent = self.ascent * scale
+            .descent = self.descent * scale
+            .line_gap = self.line_gap * scale
+            .x_height = self.ascent * 0.55 * scale
+            .cap_height = self.ascent * 0.75 * scale
+            .underline_pos = self.descent * 0.5 * scale
+            .underline_thickness = /math/max 1.0 (scale * 1.0)
+        }
+
+    ;;; Look up a `BakedGlyph` by Unicode codepoint `cp` using binary search.
+    lookupGlyph = fun self: ptr $Rs Self, cp: U32 -> opt BakedGlyph with [
+        /mem/Read Rs
+        /mem/Read R
+    ].
+        gs = self.glyphs
+        lo = local USize 0
+        hi = local gs.len
+        while lo < hi.
+            mid = lo + ((hi - lo) bshr 1)
+            k = gs[mid].cp
+            if cp < k.
+                hi <- mid
+            else if cp > k.
+                lo <- mid + 1
+            else
+                return gs[mid]
+        null
+
+    ;;; Look up pairwise kerning adjustment (in Q8.8 baked pixels) between `left_gid` and `right_gid`.
+    lookupKernQ8 = fun self: ptr $Rs Self, left_gid: U32, right_gid: U32 -> I32
+        with [/mem/Read Rs, /mem/Read R].
+            ks = self.kerns
+            lo = local USize 0
+            hi = local ks.len
+            while lo < hi.
+                mid = lo + ((hi - lo) bshr 1)
+                e = ks[mid]
+                if left_gid < e.left_gid or (left_gid == e.left_gid and right_gid < e.right_gid).
+                    hi <- mid
+                else if left_gid > e.left_gid or (left_gid == e.left_gid and right_gid > e.right_gid).
+                    lo <- mid + 1
+                else
+                    return e.adjust_q8
+            0
+
+    ;;; Shape UTF-8 `text` into positioned `ShapedGlyph`s at `font_size` using baked metrics and kerning.
+    shapeText = fun
+        self: ptr $Rs Self
+        font_size: F32
+        letter_spacing: F32
+        text: ptr $Rt slice U8
+        cluster_base: U32
+        out: ptr $Ro (/mem/ArrayList $Ra types/ShapedGlyph)
+    -> () with [
+        /mem/Read Rs
+        /mem/Read R
+        /mem/Read Rt
+        /mem/ReadWrite Ro
+        /mem/ReadWrite Ra
+        /mem/Alloc Ra
+        /ctrl/Err
+    ].
+        scale = if self.base_size > 0.0. font_size / self.base_size else 1.0
+        prev_gid = local (opt U32) null
+        pos = local USize 0
+        while pos < text.len.
+            cluster = cluster_base + /instr/castWrap U32 pos
+            cp = match /unicode/decodeUtf8 text pos.
+                val d => do
+                    pos <- pos + USize d.len
+                    d.cp
+                null => do
+                    pos <- pos + 1
+                    /unicode/replacement_char
+            g = self.lookupGlyph cp orelse (self.lookupGlyph 0xFFFD orelse BakedGlyph{ .advance_q8 = /instr/floatToIntSat I32 (self.base_size * 153.6) })
+            when prev_gid is val pg.
+                k = self.lookupKernQ8 pg g.glyph_id
+                when k != 0 and out.len () > 0.
+                    sl = out.slice ()
+                    sl[sl.len - 1].x_advance <- sl[sl.len - 1].x_advance + (/refl/convert F32 k / 256.0) * scale
+            adv = (/refl/convert F32 g.advance_q8 / 256.0) * scale + letter_spacing
+            out.append types/ShapedGlyph{
+                .glyph_id = g.glyph_id
+                .cluster = cluster
+                .x_advance = adv
+                .y_advance = 0.0
+                .x_offset = 0.0
+                .y_offset = 0.0
+                .flags = types/GlyphFlags.none
+            }
+            prev_gid <- g.glyph_id

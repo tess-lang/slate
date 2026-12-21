@@ -1,0 +1,62 @@
+;;; Freestanding unit tests for OpenType shaping (`~/text/shaper`, `~/text/shape_arabic`,
+;;; `~/text/buffer`, and `effect TextShaper`).
+
+types = ~/text/types
+buf = ~/text/buffer
+arabic = ~/text/shape_arabic
+shaper = ~/text/shaper
+default_font = ~/font/default_font
+
+private test_heap = shared (array 524288 U8) undefined
+
+private withHeap = fun body: fun () -> () with [
+    /mem/Alloc 'Shared
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+] -> ()
+    with [/mem/ReadWrite 'Shared, /ctrl/Err].
+        fl = local (/mem/FreeListAllocator 'Shared).empty
+        /testing/expect. fl.initSlice test_heap[0 ..< 524288]
+        fl.run body
+
+test arabic_joining_masks = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        ;; "سلام" = Seen(D) + Lam(D) + Alef(R) + Meem(D):
+        ;; Seen -> init, Lam -> medi, Alef -> fina, Meem -> isol!
+        sb = local (buf/ShapeBuffer 'Shared).init .rtl
+        defer sb.deinit ()
+        sb.addUtf8 "\u{0633}\u{0644}\u{0627}\u{0645}" 0
+        arabic/setupJoiningMasks @sb types/Script.arabic
+        sl = sb.glyphSlice ()
+        /testing/expectEqual (USize 4) sl.len
+        /testing/expect. sl[0].mask band arabic/mask_init != 0
+        /testing/expect. sl[1].mask band arabic/mask_medi != 0
+        /testing/expect. sl[2].mask band arabic/mask_fina != 0
+        /testing/expect. sl[3].mask band arabic/mask_isol != 0
+
+        ;; Transparent Fatha (U+064E) between Seen and Lam must NOT break joining.
+        sb2 = local (buf/ShapeBuffer 'Shared).init .rtl
+        defer sb2.deinit ()
+        sb2.addUtf8 "\u{0633}\u{064E}\u{0644}" 0
+        arabic/setupJoiningMasks @sb2 types/Script.arabic
+        sl2 = sb2.glyphSlice ()
+        /testing/expect. sl2[0].mask band arabic/mask_init != 0
+        /testing/expect. sl2[2].mask band arabic/mask_fina != 0
+
+test text_shaper_effect_with_registry = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        st = local (default_font/DefaultFontStorage 'Shared).build ()
+        defer st.deinit ()
+        reg = local (shaper/FontRegistry 'Shared 'Shared).empty
+        defer reg.deinit ()
+        fid = reg.registerBaked (st.asBakedFont ())
+
+        reg.run. fun ().
+            m = types/TextShaper.fontMetrics fid 16.0
+            /testing/expect. m.ascent == 14.0
+            out = local (/mem/ArrayList 'Shared types/ShapedGlyph).empty
+            defer out.deinit ()
+            req = types/ShapeRunRequest{ .font_id = fid, .font_size = 16.0 }
+            types/TextShaper.shapeRun req "Slate" 0 @out
+            /testing/expectEqual (USize 5) (out.len ())
+            /testing/expect. (out.slice ())[0].x_advance == 16.0

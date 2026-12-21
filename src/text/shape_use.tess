@@ -1,0 +1,196 @@
+;;; Pure-Tess Universal Shaping Engine (USE) for Thai, Lao, Khmer, Myanmar, Tibetan,
+;;; and other Brahmic / Southeast Asian complex scripts (`~/text/shape_use`).
+
+types = ~/text/types
+ucd = ~/text/ucd
+ttf = ~/font/ttf
+ot = ~/text/ot_tables
+buf = ~/text/buffer
+gsub = ~/text/gsub
+
+;;; Return `true` when `sc` is shaped by the Universal Shaping Engine (USE).
+public isUseScript = fun sc: types/Script -> Bool.
+    sc == types/Script.thai
+        or sc == types/Script.lao
+        or sc == types/Script.khmer
+        or sc == types/Script.myanmar
+        or sc == types/Script.tibetan
+        or sc == types/Script.javanese
+        or sc == types/Script.balinese
+        or sc == types/Script.sundanese
+        or sc == types/Script.buginese
+        or sc == types/Script.cham
+        or sc == types/Script.batak
+        or sc == types/Script.tai_tham
+        or sc == types/Script.new_tai_lue
+        or sc == types/Script.tai_le
+        or sc == types/Script.tai_viet
+        or sc == types/Script.brahmi
+        or sc == types/Script.sinhala
+
+private isPreBaseVowel = fun cp: U32 -> Bool.
+    p = ucd/indicPositionalCategory cp
+    p == .left or p == .visual_order_left
+
+;;; Decompose Thai/Lao SARA AM (`U+0E33` -> `U+0E4D + U+0E32`, `U+0EB3` -> `U+0ECD + U+0EB2`)
+;;; and Khmer split vowels (`U+17BE..U+17C5`) into OpenType-expected components.
+private preprocessUse = fun
+    sb: ptr $Rs (buf/ShapeBuffer $R)
+    face: ptr $Rf (ttf/FontFace $Rsrc)
+    sc: types/Script
+-> () with [
+    /mem/ReadWrite Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/Read Rf
+    /mem/Read Rsrc
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R buf/ShapeGlyph).empty
+    defer out.deinit ()
+    sl = sb.glyphSlice ()
+    out.ensureCapacity sl.len
+
+    i = local USize 0
+    while i < sl.len.
+        g = sl[i]
+        p1 = local U32 0
+        p2 = local U32 0
+        if sc == types/Script.thai and g.cp == 0x0E33.
+            ;; Thai SARA AM decomposes to NIKHAHIT (U+0E4D) + SARA AA (U+0E32) when font has both.
+            p1 <- 0x0E4D
+            p2 <- 0x0E32
+        else if sc == types/Script.lao and g.cp == 0x0EB3.
+            p1 <- 0x0ECD
+            p2 <- 0x0EB2
+        else when sc == types/Script.khmer.
+            if g.cp == 0x17BE. do p1 <- 0x17C1; p2 <- 0x17BE
+            else if g.cp == 0x17BF. do p1 <- 0x17C1; p2 <- 0x17BF
+            else if g.cp == 0x17C0. do p1 <- 0x17C1; p2 <- 0x17C0
+            else if g.cp == 0x17C4. do p1 <- 0x17C1; p2 <- 0x17C4
+            else when g.cp == 0x17C5. do p1 <- 0x17C1; p2 <- 0x17C5
+
+        if p1 != 0 and p1 != g.cp and face.glyphIndex p1 != 0 and face.glyphIndex p2 != 0.
+            ;; Move Thai/Lao Nikhahit before any immediately preceding tone mark (matching HarfBuzz Thai shaper).
+            g1 = local g
+            g1.cp <- p1
+            g1.glyph_id <- face.glyphIndex p1
+            g2 = local g
+            g2.cp <- p2
+            g2.glyph_id <- face.glyphIndex p2
+            if (sc == types/Script.thai or sc == types/Script.lao) and out.len () > 0.
+                osl = out.slice ()
+                last_cp = osl[osl.len - 1].cp
+                is_tone = (last_cp >= 0x0E48 and last_cp <= 0x0E4B) or (last_cp >= 0x0EC8 and last_cp <= 0x0ECB)
+                if is_tone.
+                    tone = osl[osl.len - 1]
+                    osl[osl.len - 1] <- g1
+                    out.append tone
+                    out.append g2
+                else
+                    out.append g1
+                    out.append g2
+            else
+                out.append g1
+                out.append g2
+        else
+            out.append g
+        i <- i + 1
+
+    sb.glyphs.clear ()
+    sb.glyphs.appendSlice (out.slice ())
+
+;;; Reorder pre-base vowels/medials (`VPre` / `Left` / Myanmar medial Ra `U+103C`) before the syllable base.
+private reorderUsePreBase = fun sb: ptr $Rs (buf/ShapeBuffer $R), sc: types/Script -> ()
+    with [/mem/Read Rs, /mem/ReadWrite R].
+        when sc == types/Script.thai or sc == types/Script.lao. return
+        sl = sb.glyphSlice ()
+        n = sl.len
+        base_idx = local USize 0
+        i = local USize 0
+        while i < n.
+            cp = sl[i].cp
+            syl = ucd/indicSyllabicCategory cp
+            if syl == .consonant or syl == .vowel_independent or syl == .consonant_placeholder.
+                ;; Advance base only if not subjoined after virama/coeng (`U+17D2` / `U+1039`).
+                is_sub = i > 0 and (ucd/indicSyllabicCategory sl[i - 1].cp == .invisible_stacker or ucd/indicSyllabicCategory sl[i - 1].cp == .virama)
+                unless is_sub.
+                    base_idx <- i
+            else when isPreBaseVowel cp or (sc == types/Script.myanmar and cp == 0x103C).
+                when i > base_idx.
+                    sb.mergeClusters base_idx (i + 1)
+                    v = sl[i]
+                    j = local i
+                    while j > base_idx.
+                        sl[j] <- sl[j - 1]
+                        j <- j - 1
+                    sl[base_idx] <- v
+                    base_idx <- base_idx + 1
+            i <- i + 1
+
+;;; Execute Universal Shaping Engine (USE) GSUB pipeline for `sc`.
+public applyUseGsub = fun
+    R: Region
+    sb: ptr $Rs (buf/ShapeBuffer R)
+    face: ptr $Rf (ttf/FontFace $Rsrc)
+    gsub_tbl: ptr $Rt (ot/LayoutTable Rsrc)
+    gdef: ptr $Rg (ot/GdefTable Rsrc)
+    lang_sys_off: USize
+    sc: types/Script
+-> () with [
+    /mem/ReadWrite Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/Read Rf
+    /mem/Read Rt
+    /mem/Read Rsrc
+    /mem/Read Rg
+    /ctrl/Err
+].
+    preprocessUse sb face sc
+    sb.refreshAllProps gdef
+
+    ;; Stage 1 (Topological / Basic USE GSUB): `locl`, `ccmp`, `nukt`, `akhn`, `rphf`, `pref`, `rkrf`, `abvf`, `blwf`, `half`, `pstf`, `vatu`, `cjct`.
+    s1_feats = local [
+        ot/FeatureRequest{ .tag = types/otTag "locl", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "ccmp", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "nukt", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "akhn", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "rphf", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "pref", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "rkrf", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "abvf", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "blwf", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "half", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "pstf", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "vatu", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "cjct", .mask = 0, .is_global = true }
+    ]
+    p1 = local ot/compileLookups R gsub_tbl lang_sys_off s1_feats[0 ..< 13] true
+    defer p1.deinit ()
+    p1_sl = p1.slice ()
+    pi = local USize 0
+    while pi < p1_sl.len.
+        gsub/applyLookup sb gsub_tbl gdef p1_sl[pi]
+        pi <- pi + 1
+
+    reorderUsePreBase sb sc
+
+    ;; Stage 2 (Presentation USE GSUB): `abvs`, `blws`, `haln`, `pres`, `psts`, `clig`, `calt`, `liga`.
+    s2_feats = local [
+        ot/FeatureRequest{ .tag = types/otTag "abvs", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "blws", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "haln", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "pres", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "psts", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "clig", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "calt", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "liga", .mask = 0, .is_global = true }
+    ]
+    p2 = local ot/compileLookups R gsub_tbl lang_sys_off s2_feats[0 ..< 8] false
+    defer p2.deinit ()
+    p2_sl = p2.slice ()
+    pi <- 0
+    while pi < p2_sl.len.
+        gsub/applyLookup sb gsub_tbl gdef p2_sl[pi]
+        pi <- pi + 1

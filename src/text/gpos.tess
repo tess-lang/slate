@@ -1,0 +1,809 @@
+;;; Complete pure-Tess OpenType `GPOS` execution engine (Lookup Types 1 through 9).
+;;;
+;;; Handles Single, Pair (Formats 1 & 2), Cursive Attachment, Mark-to-Base,
+;;; Mark-to-Ligature (matching ligature IDs and component indices), Mark-to-Mark,
+;;; Contextual, Chaining Contextual, and Extension positioning lookups.
+
+types = ~/text/types
+ttf = ~/font/ttf
+ot = ~/text/ot_tables
+buf = ~/text/buffer
+
+private max_nesting : U8 = 64
+
+private ValueRecord = struct {
+    .x_place: I32 = 0
+    .y_place: I32 = 0
+    .x_adv: I32 = 0
+    .y_adv: I32 = 0
+}
+
+private Anchor = struct {
+    .x: I32 = 0
+    .y: I32 = 0
+}
+
+private valueRecordSize = fun vfmt: U16 -> USize.
+    bits = U32 (vfmt band 0xFF)
+    USize (/bits/popcnt bits) * 2
+
+private readValueRecord = fun data: ptr $R slice U8, off: USize, vfmt: U16 -> ValueRecord
+    with [/mem/Read R].
+        vr = local ValueRecord{}
+        p = local off
+        when vfmt band 0x0001 != 0.
+            vr.x_place <- I32 (ttf/readI16BE data p)
+            p <- p + 2
+        when vfmt band 0x0002 != 0.
+            vr.y_place <- I32 (ttf/readI16BE data p)
+            p <- p + 2
+        when vfmt band 0x0004 != 0.
+            vr.x_adv <- I32 (ttf/readI16BE data p)
+            p <- p + 2
+        when vfmt band 0x0008 != 0.
+            vr.y_adv <- I32 (ttf/readI16BE data p)
+            p <- p + 2
+        vr
+
+private applyValueRecord = fun g: ptr $R buf/ShapeGlyph, vr: ValueRecord -> ()
+    with [/mem/ReadWrite R].
+        g.x_offset <- g.x_offset + vr.x_place
+        g.y_offset <- g.y_offset + vr.y_place
+        g.x_advance <- g.x_advance + vr.x_adv
+        g.y_advance <- g.y_advance + vr.y_adv
+
+private readAnchor = fun data: ptr $R slice U8, off: USize -> opt Anchor with [/mem/Read R].
+    when off == 0 or off + 6 > data.len. return null
+    fmt = ttf/readU16BE data off
+    when fmt < 1 or fmt > 3. return null
+    Anchor{
+        .x = I32 (ttf/readI16BE data (off + 2))
+        .y = I32 (ttf/readI16BE data (off + 4))
+    }
+
+private maskMatches = fun glyph_mask: U32, lookup_mask: U32 -> Bool.
+    lookup_mask == 0 or glyph_mask band lookup_mask != 0
+
+private findNextNonSkipped = fun
+    sl: ptr $R slice buf/ShapeGlyph
+    start: USize
+    lookup_flag: U16
+    mark_filter_set: U16
+    gdef: ptr $Rg (ot/GdefTable $Rsrc)
+-> opt USize with [/mem/Read R, /mem/Read Rg, /mem/Read Rsrc].
+    i = local start
+    while i < sl.len.
+        unless buf/shouldSkipGlyph sl[i] lookup_flag mark_filter_set gdef.
+            return i
+        i <- i + 1
+    null
+
+private findPrevNonSkipped = fun
+    sl: ptr $R slice buf/ShapeGlyph
+    before: USize
+    lookup_flag: U16
+    mark_filter_set: U16
+    gdef: ptr $Rg (ot/GdefTable $Rsrc)
+-> opt USize with [/mem/Read R, /mem/Read Rg, /mem/Read Rsrc].
+    i = local before
+    while i > 0.
+        i <- i - 1
+        unless buf/shouldSkipGlyph sl[i] lookup_flag mark_filter_set gdef.
+            return i
+    null
+
+private findPrevBaseOrLig = fun
+    sl: ptr $R slice buf/ShapeGlyph
+    before: USize
+    want_prop: U16
+-> opt USize with [/mem/Read R].
+    i = local before
+    while i > 0.
+        i <- i - 1
+        p = sl[i].glyph_props
+        when p band buf/gp_mark != 0. continue
+        when p band want_prop != 0 or want_prop == 0.
+            return i
+        return null
+    null
+
+private applySinglePos = fun
+    sb: ptr $Rs (buf/ShapeBuffer $R)
+    idx: USize
+    data: ptr $Rd slice U8
+    sub_off: USize
+-> Bool with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd].
+    when sub_off + 6 > data.len. return false
+    sl = sb.glyphSlice ()
+    gid16 = /instr/castWrap U16 sl[idx].glyph_id
+    fmt = ttf/readU16BE data sub_off
+    cov_off = sub_off + USize (ttf/readU16BE data (sub_off + 2))
+    cov_idx = ot/coverageLookup data cov_off gid16 orelse return false
+    vfmt = ttf/readU16BE data (sub_off + 4)
+    vsz = valueRecordSize vfmt
+    if fmt == 1.
+        when sub_off + 6 + vsz > data.len. return false
+        vr = readValueRecord data (sub_off + 6) vfmt
+        applyValueRecord @sl[idx] vr
+        true
+    else if fmt == 2.
+        when sub_off + 8 > data.len. return false
+        vcnt = ttf/readU16BE data (sub_off + 6)
+        when cov_idx >= vcnt. return false
+        voff = sub_off + 8 + USize cov_idx * vsz
+        when voff + vsz > data.len. return false
+        vr = readValueRecord data voff vfmt
+        applyValueRecord @sl[idx] vr
+        true
+    else
+        false
+
+private applyPairPos = fun
+    sb: ptr $Rs (buf/ShapeBuffer $R)
+    idx: USize
+    data: ptr $Rd slice U8
+    sub_off: USize
+    lookup_flag: U16
+    mark_filter_set: U16
+    gdef: ptr $Rg (ot/GdefTable $Rsrc)
+-> opt USize with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd, /mem/Read Rg, /mem/Read Rsrc].
+    when sub_off + 10 > data.len. return null
+    sl = sb.glyphSlice ()
+    gid1 = /instr/castWrap U16 sl[idx].glyph_id
+    fmt = ttf/readU16BE data sub_off
+    cov_off = sub_off + USize (ttf/readU16BE data (sub_off + 2))
+    cov_idx = ot/coverageLookup data cov_off gid1 orelse return null
+    vfmt1 = ttf/readU16BE data (sub_off + 4)
+    vfmt2 = ttf/readU16BE data (sub_off + 6)
+    vsz1 = valueRecordSize vfmt1
+    vsz2 = valueRecordSize vfmt2
+
+    idx2 = findNextNonSkipped sl (idx + 1) lookup_flag mark_filter_set gdef orelse return null
+    gid2 = /instr/castWrap U16 sl[idx2].glyph_id
+
+    if fmt == 1.
+        ps_cnt = ttf/readU16BE data (sub_off + 8)
+        when cov_idx >= ps_cnt or sub_off + 10 + USize (cov_idx + 1) * 2 > data.len. return null
+        pset_off = sub_off + USize (ttf/readU16BE data (sub_off + 10 + USize cov_idx * 2))
+        when pset_off + 2 > data.len. return null
+        pvcnt = USize (ttf/readU16BE data pset_off)
+        rec_sz = 2 + vsz1 + vsz2
+        when pset_off + 2 + pvcnt * rec_sz > data.len. return null
+        lo = local USize 0
+        hi = local pvcnt
+        while lo < hi.
+            mid = lo + ((hi - lo) bshr 1)
+            rec = pset_off + 2 + mid * rec_sz
+            g2 = ttf/readU16BE data rec
+            if gid2 < g2.
+                hi <- mid
+            else if gid2 > g2.
+                lo <- mid + 1
+            else
+                when vfmt1 != 0.
+                    applyValueRecord @sl[idx] (readValueRecord data (rec + 2) vfmt1)
+                when vfmt2 != 0.
+                    applyValueRecord @sl[idx2] (readValueRecord data (rec + 2 + vsz1) vfmt2)
+                sb.markUnsafe idx (idx2 + 1)
+                return if vfmt2 != 0. idx2 + 1 else idx2
+        null
+    else if fmt == 2.
+        when sub_off + 16 > data.len. return null
+        cd1_off = sub_off + USize (ttf/readU16BE data (sub_off + 8))
+        cd2_off = sub_off + USize (ttf/readU16BE data (sub_off + 10))
+        c1_cnt = USize (ttf/readU16BE data (sub_off + 12))
+        c2_cnt = USize (ttf/readU16BE data (sub_off + 14))
+        c1 = USize (ot/classDefLookup data cd1_off gid1)
+        c2 = USize (ot/classDefLookup data cd2_off gid2)
+        when c1 >= c1_cnt or c2 >= c2_cnt. return null
+        rec_sz = vsz1 + vsz2
+        rec = sub_off + 16 + (c1 * c2_cnt + c2) * rec_sz
+        when rec + rec_sz > data.len. return null
+        when vfmt1 != 0.
+            applyValueRecord @sl[idx] (readValueRecord data rec vfmt1)
+        when vfmt2 != 0.
+            applyValueRecord @sl[idx2] (readValueRecord data (rec + vsz1) vfmt2)
+        when vfmt1 != 0 or vfmt2 != 0.
+            sb.markUnsafe idx (idx2 + 1)
+        if vfmt2 != 0. idx2 + 1 else idx2
+    else
+        null
+
+private applyCursivePos = fun
+    sb: ptr $Rs (buf/ShapeBuffer $R)
+    idx: USize
+    data: ptr $Rd slice U8
+    sub_off: USize
+    lookup_flag: U16
+    mark_filter_set: U16
+    gdef: ptr $Rg (ot/GdefTable $Rsrc)
+-> opt USize with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd, /mem/Read Rg, /mem/Read Rsrc].
+    when sub_off + 6 > data.len. return null
+    when ttf/readU16BE data sub_off != 1. return null
+    sl = sb.glyphSlice ()
+    cov_off = sub_off + USize (ttf/readU16BE data (sub_off + 2))
+    ecnt = ttf/readU16BE data (sub_off + 4)
+
+    gid1 = /instr/castWrap U16 sl[idx].glyph_id
+    c1 = ot/coverageLookup data cov_off gid1 orelse return null
+    when c1 >= ecnt. return null
+    exit_rel = USize (ttf/readU16BE data (sub_off + 6 + USize c1 * 4 + 2))
+    when exit_rel == 0. return null
+    exit_anc = readAnchor data (sub_off + exit_rel) orelse return null
+
+    idx2 = findNextNonSkipped sl (idx + 1) lookup_flag mark_filter_set gdef orelse return null
+    gid2 = /instr/castWrap U16 sl[idx2].glyph_id
+    c2 = ot/coverageLookup data cov_off gid2 orelse return null
+    when c2 >= ecnt. return null
+    entry_rel = USize (ttf/readU16BE data (sub_off + 6 + USize c2 * 4))
+    when entry_rel == 0. return null
+    entry_anc = readAnchor data (sub_off + entry_rel) orelse return null
+
+    ;; Align exit anchor of glyph1 with entry anchor of glyph2 (OpenType GPOS Type 3).
+    rtl_attach = lookup_flag band ot/lf_right_to_left != 0
+    if sb.direction == .ltr.
+        sl[idx].x_advance <- exit_anc.x + sl[idx].x_offset
+        d = entry_anc.x + sl[idx2].x_offset
+        sl[idx2].x_advance <- sl[idx2].x_advance - d
+        sl[idx2].x_offset <- sl[idx2].x_offset - d
+    else
+        d = exit_anc.x + sl[idx].x_offset
+        sl[idx].x_advance <- sl[idx].x_advance - d
+        sl[idx].x_offset <- sl[idx].x_offset - d
+        sl[idx2].x_advance <- entry_anc.x + sl[idx2].x_offset
+
+    if rtl_attach.
+        sl[idx].y_offset <- entry_anc.y - exit_anc.y
+        sl[idx].attach_chain <- /instr/castWrap I16 (idx2 - idx)
+        sl[idx].attach_type <- buf/attach_cursive
+    else
+        sl[idx2].y_offset <- exit_anc.y - entry_anc.y
+        sl[idx2].attach_chain <- -(/instr/castWrap I16 (idx2 - idx))
+        sl[idx2].attach_type <- buf/attach_cursive
+
+    sb.markUnsafe idx (idx2 + 1)
+    idx2
+
+private applyMarkToBase = fun
+    sb: ptr $Rs (buf/ShapeBuffer $R)
+    idx: USize
+    data: ptr $Rd slice U8
+    sub_off: USize
+-> Bool with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd].
+    when sub_off + 12 > data.len. return false
+    when ttf/readU16BE data sub_off != 1. return false
+    sl = sb.glyphSlice ()
+    mark_gid = /instr/castWrap U16 sl[idx].glyph_id
+    mcov_off = sub_off + USize (ttf/readU16BE data (sub_off + 2))
+    mcov_idx = ot/coverageLookup data mcov_off mark_gid orelse return false
+
+    base_idx = findPrevBaseOrLig sl idx 0 orelse return false
+    ;; Reject if preceding non-mark is a ligature/multiplied glyph that belongs to mark-to-ligature unless base matches.
+    base_gid = /instr/castWrap U16 sl[base_idx].glyph_id
+    bcov_off = sub_off + USize (ttf/readU16BE data (sub_off + 4))
+    bcov_idx = ot/coverageLookup data bcov_off base_gid orelse return false
+
+    class_cnt = USize (ttf/readU16BE data (sub_off + 6))
+    marr_off = sub_off + USize (ttf/readU16BE data (sub_off + 8))
+    barr_off = sub_off + USize (ttf/readU16BE data (sub_off + 10))
+    when marr_off + 2 > data.len or barr_off + 2 > data.len. return false
+
+    mcnt = ttf/readU16BE data marr_off
+    bcnt = ttf/readU16BE data barr_off
+    when mcov_idx >= mcnt or bcov_idx >= bcnt. return false
+
+    mrec = marr_off + 2 + USize mcov_idx * 4
+    mcls = USize (ttf/readU16BE data mrec)
+    when mcls >= class_cnt. return false
+    m_anc_rel = USize (ttf/readU16BE data (mrec + 2))
+    m_anc = readAnchor data (marr_off + m_anc_rel) orelse return false
+
+    b_anc_off = barr_off + 2 + (USize bcov_idx * class_cnt + mcls) * 2
+    b_anc_rel = USize (ttf/readU16BE data b_anc_off)
+    when b_anc_rel == 0. return false
+    b_anc = readAnchor data (barr_off + b_anc_rel) orelse return false
+
+    sl[idx].x_offset <- b_anc.x - m_anc.x
+    sl[idx].y_offset <- b_anc.y - m_anc.y
+    sl[idx].attach_chain <- -(/instr/castWrap I16 (idx - base_idx))
+    sl[idx].attach_type <- buf/attach_mark
+    sb.markUnsafe base_idx (idx + 1)
+    true
+
+private applyMarkToLigature = fun
+    sb: ptr $Rs (buf/ShapeBuffer $R)
+    idx: USize
+    data: ptr $Rd slice U8
+    sub_off: USize
+-> Bool with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd].
+    when sub_off + 12 > data.len. return false
+    when ttf/readU16BE data sub_off != 1. return false
+    sl = sb.glyphSlice ()
+    mark_gid = /instr/castWrap U16 sl[idx].glyph_id
+    mcov_off = sub_off + USize (ttf/readU16BE data (sub_off + 2))
+    mcov_idx = ot/coverageLookup data mcov_off mark_gid orelse return false
+
+    lig_idx = findPrevBaseOrLig sl idx buf/gp_ligature orelse return false
+    lig_gid = /instr/castWrap U16 sl[lig_idx].glyph_id
+    lcov_off = sub_off + USize (ttf/readU16BE data (sub_off + 4))
+    lcov_idx = ot/coverageLookup data lcov_off lig_gid orelse return false
+
+    class_cnt = USize (ttf/readU16BE data (sub_off + 6))
+    marr_off = sub_off + USize (ttf/readU16BE data (sub_off + 8))
+    larr_off = sub_off + USize (ttf/readU16BE data (sub_off + 10))
+    when marr_off + 2 > data.len or larr_off + 2 > data.len. return false
+
+    mcnt = ttf/readU16BE data marr_off
+    lcnt = ttf/readU16BE data larr_off
+    when mcov_idx >= mcnt or lcov_idx >= lcnt. return false
+
+    mrec = marr_off + 2 + USize mcov_idx * 4
+    mcls = USize (ttf/readU16BE data mrec)
+    when mcls >= class_cnt. return false
+    m_anc_rel = USize (ttf/readU16BE data (mrec + 2))
+    m_anc = readAnchor data (marr_off + m_anc_rel) orelse return false
+
+    latt_rel = USize (ttf/readU16BE data (larr_off + 2 + USize lcov_idx * 2))
+    latt_off = larr_off + latt_rel
+    when latt_off + 2 > data.len. return false
+    comp_cnt = USize (ttf/readU16BE data latt_off)
+    when comp_cnt == 0. return false
+
+    lig_id = buf/ligIdOf sl[lig_idx].lig_props
+    mark_lig_id = buf/ligIdOf sl[idx].lig_props
+    mark_comp = buf/ligCompOf sl[idx].lig_props
+    comp_idx = if lig_id != 0 and lig_id == mark_lig_id and mark_comp > 0.
+        /math/min (USize (mark_comp - 1)) (comp_cnt - 1)
+    else
+        comp_cnt - 1
+
+    l_anc_off = latt_off + 2 + (comp_idx * class_cnt + mcls) * 2
+    l_anc_rel = USize (ttf/readU16BE data l_anc_off)
+    when l_anc_rel == 0. return false
+    l_anc = readAnchor data (latt_off + l_anc_rel) orelse return false
+
+    sl[idx].x_offset <- l_anc.x - m_anc.x
+    sl[idx].y_offset <- l_anc.y - m_anc.y
+    sl[idx].attach_chain <- -(/instr/castWrap I16 (idx - lig_idx))
+    sl[idx].attach_type <- buf/attach_mark
+    sb.markUnsafe lig_idx (idx + 1)
+    true
+
+private applyMarkToMark = fun
+    sb: ptr $Rs (buf/ShapeBuffer $R)
+    idx: USize
+    data: ptr $Rd slice U8
+    sub_off: USize
+    lookup_flag: U16
+    mark_filter_set: U16
+    gdef: ptr $Rg (ot/GdefTable $Rsrc)
+-> Bool with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd, /mem/Read Rg, /mem/Read Rsrc].
+    when sub_off + 12 > data.len. return false
+    when ttf/readU16BE data sub_off != 1. return false
+    sl = sb.glyphSlice ()
+    m1_gid = /instr/castWrap U16 sl[idx].glyph_id
+    m1cov_off = sub_off + USize (ttf/readU16BE data (sub_off + 2))
+    m1cov_idx = ot/coverageLookup data m1cov_off m1_gid orelse return false
+
+    prev_idx = findPrevNonSkipped sl idx lookup_flag mark_filter_set gdef orelse return false
+    when sl[prev_idx].glyph_props band buf/gp_mark == 0. return false
+    ;; Marks belonging to different ligatures or different ligature components must not attach via Mark-to-Mark.
+    id1 = buf/ligIdOf sl[idx].lig_props
+    id2 = buf/ligIdOf sl[prev_idx].lig_props
+    comp1 = buf/ligCompOf sl[idx].lig_props
+    comp2 = buf/ligCompOf sl[prev_idx].lig_props
+    when id1 != id2 or (id1 != 0 and comp1 != comp2).
+        return false
+
+    m2_gid = /instr/castWrap U16 sl[prev_idx].glyph_id
+    m2cov_off = sub_off + USize (ttf/readU16BE data (sub_off + 4))
+    m2cov_idx = ot/coverageLookup data m2cov_off m2_gid orelse return false
+
+    class_cnt = USize (ttf/readU16BE data (sub_off + 6))
+    m1arr_off = sub_off + USize (ttf/readU16BE data (sub_off + 8))
+    m2arr_off = sub_off + USize (ttf/readU16BE data (sub_off + 10))
+    when m1arr_off + 2 > data.len or m2arr_off + 2 > data.len. return false
+
+    m1cnt = ttf/readU16BE data m1arr_off
+    m2cnt = ttf/readU16BE data m2arr_off
+    when m1cov_idx >= m1cnt or m2cov_idx >= m2cnt. return false
+
+    m1rec = m1arr_off + 2 + USize m1cov_idx * 4
+    mcls = USize (ttf/readU16BE data m1rec)
+    when mcls >= class_cnt. return false
+    m1_anc_rel = USize (ttf/readU16BE data (m1rec + 2))
+    m1_anc = readAnchor data (m1arr_off + m1_anc_rel) orelse return false
+
+    m2_anc_off = m2arr_off + 2 + (USize m2cov_idx * class_cnt + mcls) * 2
+    m2_anc_rel = USize (ttf/readU16BE data m2_anc_off)
+    when m2_anc_rel == 0. return false
+    m2_anc = readAnchor data (m2arr_off + m2_anc_rel) orelse return false
+
+    sl[idx].x_offset <- m2_anc.x - m1_anc.x
+    sl[idx].y_offset <- m2_anc.y - m1_anc.y
+    sl[idx].attach_chain <- -(/instr/castWrap I16 (idx - prev_idx))
+    sl[idx].attach_type <- buf/attach_mark
+    sb.markUnsafe prev_idx (idx + 1)
+    true
+
+private matchBacktrackPos = fun
+    sl: ptr $R slice buf/ShapeGlyph
+    pos: USize
+    data: ptr $Rd slice U8
+    arr_off: USize
+    count: USize
+    mode: U8
+    class_def_off: USize
+    lookup_flag: U16
+    mark_filter_set: U16
+    gdef: ptr $Rg (ot/GdefTable $Rsrc)
+-> Bool with [/mem/Read R, /mem/Read Rd, /mem/Read Rg, /mem/Read Rsrc].
+    cur = local pos
+    k = local USize 0
+    while k < count.
+        p = findPrevNonSkipped sl cur lookup_flag mark_filter_set gdef orelse return false
+        gid16 = /instr/castWrap U16 sl[p].glyph_id
+        ok = if mode == 0.
+            ttf/readU16BE data (arr_off + k * 2) == gid16
+        else if mode == 1.
+            ot/classDefLookup data class_def_off gid16 == ttf/readU16BE data (arr_off + k * 2)
+        else
+            do
+                cov_rel = USize (ttf/readU16BE data (arr_off + k * 2))
+                ot/coverageLookup data (class_def_off + cov_rel) gid16 != null
+        unless ok. return false
+        cur <- p
+        k <- k + 1
+    true
+
+private matchForwardPos = fun
+    sl: ptr $R slice buf/ShapeGlyph
+    start: USize
+    data: ptr $Rd slice U8
+    arr_off: USize
+    count: USize
+    mode: U8
+    class_def_off: USize
+    lookup_flag: U16
+    mark_filter_set: U16
+    gdef: ptr $Rg (ot/GdefTable $Rsrc)
+    out_positions: ptr $Rp slice USize
+    store_positions: Bool
+-> opt USize with [/mem/Read R, /mem/Read Rd, /mem/Read Rg, /mem/Read Rsrc, /mem/ReadWrite Rp].
+    cur = local start
+    k = local USize 0
+    while k < count.
+        p = findNextNonSkipped sl cur lookup_flag mark_filter_set gdef orelse return null
+        gid16 = /instr/castWrap U16 sl[p].glyph_id
+        ok = if mode == 0.
+            ttf/readU16BE data (arr_off + k * 2) == gid16
+        else if mode == 1.
+            ot/classDefLookup data class_def_off gid16 == ttf/readU16BE data (arr_off + k * 2)
+        else
+            do
+                cov_rel = USize (ttf/readU16BE data (arr_off + k * 2))
+                ot/coverageLookup data (class_def_off + cov_rel) gid16 != null
+        unless ok. return null
+        when store_positions and k < out_positions.len.
+            out_positions[k] <- p
+        cur <- p + 1
+        k <- k + 1
+    cur
+
+private applyNestedPosLookups = fun
+    sb: ptr $Rs (buf/ShapeBuffer $R)
+    tbl: ptr $Rt (ot/LayoutTable $Rsrc)
+    gdef: ptr $Rg (ot/GdefTable Rsrc)
+    data: ptr $Rd slice U8
+    rec_off: USize
+    rec_cnt: USize
+    positions: ptr $Rp slice USize
+    input_cnt: USize
+    depth: U8
+-> () with [
+    /mem/ReadWrite Rs
+    /mem/ReadWrite R
+    /mem/Read Rt
+    /mem/Read Rsrc
+    /mem/Read Rg
+    /mem/Read Rd
+    /mem/Read Rp
+].
+    when depth >= max_nesting. return
+    ri = local USize 0
+    while ri < rec_cnt.
+        when rec_off + (ri + 1) * 4 > data.len. break
+        seq_idx = USize (ttf/readU16BE data (rec_off + ri * 4))
+        nested_lidx = ttf/readU16BE data (rec_off + ri * 4 + 2)
+        when seq_idx < input_cnt and seq_idx < positions.len.
+            _ = applyLookupAt sb tbl gdef nested_lidx 0 positions[seq_idx] (depth + 1)
+        ri <- ri + 1
+
+private applyContextPos = fun
+    sb: ptr $Rs (buf/ShapeBuffer $R)
+    tbl: ptr $Rt (ot/LayoutTable $Rsrc)
+    gdef: ptr $Rg (ot/GdefTable Rsrc)
+    idx: USize
+    sub_off: USize
+    lookup_flag: U16
+    mark_filter_set: U16
+    depth: U8
+-> opt USize with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rt, /mem/Read Rsrc, /mem/Read Rg].
+    data = tbl.data
+    when sub_off + 6 > data.len. return null
+    sl = sb.glyphSlice ()
+    gid16 = /instr/castWrap U16 sl[idx].glyph_id
+    fmt = ttf/readU16BE data sub_off
+    positions = local [USize 0] ** 32
+    positions[0] <- idx
+
+    if fmt == 1.
+        cov_off = sub_off + USize (ttf/readU16BE data (sub_off + 2))
+        cov_idx = ot/coverageLookup data cov_off gid16 orelse return null
+        set_cnt = ttf/readU16BE data (sub_off + 4)
+        when cov_idx >= set_cnt. return null
+        rset_off = sub_off + USize (ttf/readU16BE data (sub_off + 6 + USize cov_idx * 2))
+        when rset_off + 2 > data.len. return null
+        rcnt = USize (ttf/readU16BE data rset_off)
+        ri = local USize 0
+        while ri < rcnt.
+            rule_off = rset_off + USize (ttf/readU16BE data (rset_off + 2 + ri * 2))
+            when rule_off + 4 <= data.len.
+                gcnt = USize (ttf/readU16BE data rule_off)
+                scnt = USize (ttf/readU16BE data (rule_off + 2))
+                when gcnt >= 1 and gcnt <= 32.
+                    match matchForwardPos sl (idx + 1) data (rule_off + 4) (gcnt - 1) 0 0 lookup_flag mark_filter_set gdef positions[1 ..< 32] true.
+                        val end_pos => do
+                            when gcnt > 1. sb.markUnsafe idx end_pos
+                            applyNestedPosLookups sb tbl gdef data (rule_off + 4 + (gcnt - 1) * 2) scnt positions[0 ..< 32] gcnt depth
+                            return end_pos
+                        null => ()
+            ri <- ri + 1
+        null
+    else if fmt == 2.
+        when sub_off + 8 > data.len. return null
+        cov_off = sub_off + USize (ttf/readU16BE data (sub_off + 2))
+        _ = ot/coverageLookup data cov_off gid16 orelse return null
+        cd_off = sub_off + USize (ttf/readU16BE data (sub_off + 4))
+        cset_cnt = ttf/readU16BE data (sub_off + 6)
+        cls = ot/classDefLookup data cd_off gid16
+        when cls >= cset_cnt. return null
+        cset_rel = USize (ttf/readU16BE data (sub_off + 8 + USize cls * 2))
+        when cset_rel == 0. return null
+        cset_off = sub_off + cset_rel
+        when cset_off + 2 > data.len. return null
+        rcnt = USize (ttf/readU16BE data cset_off)
+        ri = local USize 0
+        while ri < rcnt.
+            rule_off = cset_off + USize (ttf/readU16BE data (cset_off + 2 + ri * 2))
+            when rule_off + 4 <= data.len.
+                gcnt = USize (ttf/readU16BE data rule_off)
+                scnt = USize (ttf/readU16BE data (rule_off + 2))
+                when gcnt >= 1 and gcnt <= 32.
+                    match matchForwardPos sl (idx + 1) data (rule_off + 4) (gcnt - 1) 1 cd_off lookup_flag mark_filter_set gdef positions[1 ..< 32] true.
+                        val end_pos => do
+                            when gcnt > 1. sb.markUnsafe idx end_pos
+                            applyNestedPosLookups sb tbl gdef data (rule_off + 4 + (gcnt - 1) * 2) scnt positions[0 ..< 32] gcnt depth
+                            return end_pos
+                        null => ()
+            ri <- ri + 1
+        null
+    else if fmt == 3.
+        gcnt = USize (ttf/readU16BE data (sub_off + 2))
+        scnt = USize (ttf/readU16BE data (sub_off + 4))
+        when gcnt == 0 or gcnt > 32. return null
+        cov0 = sub_off + USize (ttf/readU16BE data (sub_off + 6))
+        _ = ot/coverageLookup data cov0 gid16 orelse return null
+        match matchForwardPos sl (idx + 1) data (sub_off + 8) (gcnt - 1) 2 sub_off lookup_flag mark_filter_set gdef positions[1 ..< 32] true.
+            val end_pos => do
+                when gcnt > 1. sb.markUnsafe idx end_pos
+                applyNestedPosLookups sb tbl gdef data (sub_off + 6 + gcnt * 2) scnt positions[0 ..< 32] gcnt depth
+                end_pos
+            null => null
+    else
+        null
+
+private applyChainContextPos = fun
+    sb: ptr $Rs (buf/ShapeBuffer $R)
+    tbl: ptr $Rt (ot/LayoutTable $Rsrc)
+    gdef: ptr $Rg (ot/GdefTable Rsrc)
+    idx: USize
+    sub_off: USize
+    lookup_flag: U16
+    mark_filter_set: U16
+    depth: U8
+-> opt USize with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rt, /mem/Read Rsrc, /mem/Read Rg].
+    data = tbl.data
+    when sub_off + 6 > data.len. return null
+    sl = sb.glyphSlice ()
+    gid16 = /instr/castWrap U16 sl[idx].glyph_id
+    fmt = ttf/readU16BE data sub_off
+    positions = local [USize 0] ** 32
+    positions[0] <- idx
+    dummy = local [USize 0]
+
+    if fmt == 1.
+        cov_off = sub_off + USize (ttf/readU16BE data (sub_off + 2))
+        cov_idx = ot/coverageLookup data cov_off gid16 orelse return null
+        set_cnt = ttf/readU16BE data (sub_off + 4)
+        when cov_idx >= set_cnt. return null
+        rset_off = sub_off + USize (ttf/readU16BE data (sub_off + 6 + USize cov_idx * 2))
+        when rset_off + 2 > data.len. return null
+        rcnt = USize (ttf/readU16BE data rset_off)
+        ri = local USize 0
+        while ri < rcnt.
+            rule_off = rset_off + USize (ttf/readU16BE data (rset_off + 2 + ri * 2))
+            when rule_off + 2 <= data.len.
+                bt_cnt = USize (ttf/readU16BE data rule_off)
+                bt_arr = rule_off + 2
+                in_cnt_off = bt_arr + bt_cnt * 2
+                when in_cnt_off + 2 <= data.len.
+                    in_cnt = USize (ttf/readU16BE data in_cnt_off)
+                    in_arr = in_cnt_off + 2
+                    when in_cnt >= 1 and in_cnt <= 32.
+                        la_cnt_off = in_arr + (in_cnt - 1) * 2
+                        when la_cnt_off + 2 <= data.len.
+                            la_cnt = USize (ttf/readU16BE data la_cnt_off)
+                            la_arr = la_cnt_off + 2
+                            scnt_off = la_arr + la_cnt * 2
+                            when scnt_off + 2 <= data.len.
+                                scnt = USize (ttf/readU16BE data scnt_off)
+                                when matchBacktrackPos sl idx data bt_arr bt_cnt 0 0 lookup_flag mark_filter_set gdef.
+                                    match matchForwardPos sl (idx + 1) data in_arr (in_cnt - 1) 0 0 lookup_flag mark_filter_set gdef positions[1 ..< 32] true.
+                                        val end_in => do
+                                            match matchForwardPos sl end_in data la_arr la_cnt 0 0 lookup_flag mark_filter_set gdef dummy[0 ..< 0] false.
+                                                val end_la => do
+                                                    when bt_cnt > 0 or in_cnt > 1 or la_cnt > 0.
+                                                        sb.markUnsafe (if idx > bt_cnt. idx - bt_cnt else 0) end_la
+                                                    applyNestedPosLookups sb tbl gdef data (scnt_off + 2) scnt positions[0 ..< 32] in_cnt depth
+                                                    return end_in
+                                                null => ()
+                                        null => ()
+            ri <- ri + 1
+        null
+    else if fmt == 2.
+        when sub_off + 12 > data.len. return null
+        cov_off = sub_off + USize (ttf/readU16BE data (sub_off + 2))
+        _ = ot/coverageLookup data cov_off gid16 orelse return null
+        bt_cd = sub_off + USize (ttf/readU16BE data (sub_off + 4))
+        in_cd = sub_off + USize (ttf/readU16BE data (sub_off + 6))
+        la_cd = sub_off + USize (ttf/readU16BE data (sub_off + 8))
+        cset_cnt = ttf/readU16BE data (sub_off + 10)
+        cls = ot/classDefLookup data in_cd gid16
+        when cls >= cset_cnt. return null
+        cset_rel = USize (ttf/readU16BE data (sub_off + 12 + USize cls * 2))
+        when cset_rel == 0. return null
+        cset_off = sub_off + cset_rel
+        when cset_off + 2 > data.len. return null
+        rcnt = USize (ttf/readU16BE data cset_off)
+        ri = local USize 0
+        while ri < rcnt.
+            rule_off = cset_off + USize (ttf/readU16BE data (cset_off + 2 + ri * 2))
+            when rule_off + 2 <= data.len.
+                bt_cnt = USize (ttf/readU16BE data rule_off)
+                bt_arr = rule_off + 2
+                in_cnt_off = bt_arr + bt_cnt * 2
+                when in_cnt_off + 2 <= data.len.
+                    in_cnt = USize (ttf/readU16BE data in_cnt_off)
+                    in_arr = in_cnt_off + 2
+                    when in_cnt >= 1 and in_cnt <= 32.
+                        la_cnt_off = in_arr + (in_cnt - 1) * 2
+                        when la_cnt_off + 2 <= data.len.
+                            la_cnt = USize (ttf/readU16BE data la_cnt_off)
+                            la_arr = la_cnt_off + 2
+                            scnt_off = la_arr + la_cnt * 2
+                            when scnt_off + 2 <= data.len.
+                                scnt = USize (ttf/readU16BE data scnt_off)
+                                when matchBacktrackPos sl idx data bt_arr bt_cnt 1 bt_cd lookup_flag mark_filter_set gdef.
+                                    match matchForwardPos sl (idx + 1) data in_arr (in_cnt - 1) 1 in_cd lookup_flag mark_filter_set gdef positions[1 ..< 32] true.
+                                        val end_in => do
+                                            match matchForwardPos sl end_in data la_arr la_cnt 1 la_cd lookup_flag mark_filter_set gdef dummy[0 ..< 0] false.
+                                                val end_la => do
+                                                    when bt_cnt > 0 or in_cnt > 1 or la_cnt > 0.
+                                                        sb.markUnsafe (if idx > bt_cnt. idx - bt_cnt else 0) end_la
+                                                    applyNestedPosLookups sb tbl gdef data (scnt_off + 2) scnt positions[0 ..< 32] in_cnt depth
+                                                    return end_in
+                                                null => ()
+                                        null => ()
+            ri <- ri + 1
+        null
+    else if fmt == 3.
+        bt_cnt = USize (ttf/readU16BE data (sub_off + 2))
+        bt_arr = sub_off + 4
+        in_cnt_off = bt_arr + bt_cnt * 2
+        when in_cnt_off + 2 > data.len. return null
+        in_cnt = USize (ttf/readU16BE data in_cnt_off)
+        in_arr = in_cnt_off + 2
+        when in_cnt == 0 or in_cnt > 32. return null
+        la_cnt_off = in_arr + in_cnt * 2
+        when la_cnt_off + 2 > data.len. return null
+        la_cnt = USize (ttf/readU16BE data la_cnt_off)
+        la_arr = la_cnt_off + 2
+        scnt_off = la_arr + la_cnt * 2
+        when scnt_off + 2 > data.len. return null
+        scnt = USize (ttf/readU16BE data scnt_off)
+
+        cov0 = sub_off + USize (ttf/readU16BE data in_arr)
+        _ = ot/coverageLookup data cov0 gid16 orelse return null
+        unless matchBacktrackPos sl idx data bt_arr bt_cnt 2 sub_off lookup_flag mark_filter_set gdef.
+            return null
+        match matchForwardPos sl (idx + 1) data (in_arr + 2) (in_cnt - 1) 2 sub_off lookup_flag mark_filter_set gdef positions[1 ..< 32] true.
+            val end_in => do
+                match matchForwardPos sl end_in data la_arr la_cnt 2 sub_off lookup_flag mark_filter_set gdef dummy[0 ..< 0] false.
+                    val end_la => do
+                        when bt_cnt > 0 or in_cnt > 1 or la_cnt > 0.
+                            sb.markUnsafe (if idx > bt_cnt. idx - bt_cnt else 0) end_la
+                        applyNestedPosLookups sb tbl gdef data (scnt_off + 2) scnt positions[0 ..< 32] in_cnt depth
+                        end_in
+                    null => null
+            null => null
+    else
+        null
+
+;;; Apply a single GPOS lookup at glyph index `idx`, returning the next index on match (or `null`).
+public applyLookupAt = fun
+    sb: ptr $Rs (buf/ShapeBuffer $R)
+    tbl: ptr $Rt (ot/LayoutTable $Rsrc)
+    gdef: ptr $Rg (ot/GdefTable Rsrc)
+    lookup_idx: U16
+    mask: U32
+    idx: USize
+    depth: U8
+-> opt USize with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rt, /mem/Read Rsrc, /mem/Read Rg].
+    when depth >= max_nesting or idx >= sb.len (). return null
+    loff = tbl.lookupOffset lookup_idx orelse return null
+    data = tbl.data
+    ltype = ttf/readU16BE data loff
+    lflag = ttf/readU16BE data (loff + 2)
+    scnt = USize (ttf/readU16BE data (loff + 4))
+    when loff + 6 + scnt * 2 > data.len. return null
+    mfs = if lflag band ot/lf_use_mark_filtering_set != 0 and loff + 6 + scnt * 2 + 2 <= data.len.
+        ttf/readU16BE data (loff + 6 + scnt * 2)
+    else
+        U16 0
+
+    sl = sb.glyphSlice ()
+    when buf/shouldSkipGlyph sl[idx] lflag mfs gdef. return null
+    unless maskMatches sl[idx].mask mask. return null
+
+    si = local USize 0
+    while si < scnt.
+        rel = USize (ttf/readU16BE data (loff + 6 + si * 2))
+        sub_off = local loff + rel
+        eff_type = local ltype
+        when eff_type == 9 and sub_off + 8 <= data.len.
+            eff_type <- ttf/readU16BE data (sub_off + 2)
+            ext_rel = USize (ttf/readU32BE data (sub_off + 4))
+            sub_off <- sub_off + ext_rel
+        when sub_off < data.len.
+            if eff_type == 1.
+                when applySinglePos sb idx data sub_off. return idx + 1
+            else if eff_type == 2.
+                when applyPairPos sb idx data sub_off lflag mfs gdef is val next_i. return next_i
+            else if eff_type == 3.
+                when applyCursivePos sb idx data sub_off lflag mfs gdef is val next_i. return next_i
+            else if eff_type == 4.
+                when applyMarkToBase sb idx data sub_off. return idx + 1
+            else if eff_type == 5.
+                when applyMarkToLigature sb idx data sub_off. return idx + 1
+            else if eff_type == 6.
+                when applyMarkToMark sb idx data sub_off lflag mfs gdef. return idx + 1
+            else if eff_type == 7.
+                when applyContextPos sb tbl gdef idx sub_off lflag mfs depth is val next_i. return next_i
+            else when eff_type == 8.
+                when applyChainContextPos sb tbl gdef idx sub_off lflag mfs depth is val next_i. return next_i
+        si <- si + 1
+    null
+
+;;; Apply a planned GPOS lookup across the entire buffer.
+public applyLookup = fun
+    sb: ptr $Rs (buf/ShapeBuffer $R)
+    tbl: ptr $Rt (ot/LayoutTable $Rsrc)
+    gdef: ptr $Rg (ot/GdefTable Rsrc)
+    plan: ot/PlannedLookup
+-> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rt, /mem/Read Rsrc, /mem/Read Rg].
+    i = local USize 0
+    while i < sb.len ().
+        match applyLookupAt sb tbl gdef plan.lookup_idx plan.mask i 0.
+            val next_i => i <- if next_i > i. next_i else i + 1
+            null => i <- i + 1

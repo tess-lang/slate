@@ -1,0 +1,321 @@
+;;; Unified pure-Tess OpenType shaping pipeline, `FontRegistry`, and `effect TextShaper`
+;;; handler (`~/text/shaper`).
+
+types = ~/text/types
+script_mod = ~/text/script
+ttf = ~/font/ttf
+baked = ~/font/baked
+ot = ~/text/ot_tables
+buf = ~/text/buffer
+gsub = ~/text/gsub
+gpos = ~/text/gpos
+norm = ~/text/shape_normalize
+arabic = ~/text/shape_arabic
+indic = ~/text/shape_indic
+use_shaper = ~/text/shape_use
+
+private isArabicJoiningScript = fun sc: types/Script -> Bool.
+    sc == types/Script.arabic
+        or sc == types/Script.syriac
+        or sc == types/Script.nko
+        or sc == types/Script.mongolian
+        or sc == types/Script.adlam
+
+private applyDefaultGsub = fun
+    R: Region
+    sb: ptr $Rs (buf/ShapeBuffer R)
+    gsub_tbl: ptr $Rt (ot/LayoutTable $Rsrc)
+    gdef: ptr $Rg (ot/GdefTable Rsrc)
+    lang_sys_off: USize
+    dir: types/ResolvedDirection
+-> () with [
+    /mem/ReadWrite Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/Read Rt
+    /mem/Read Rsrc
+    /mem/Read Rg
+    /ctrl/Err
+].
+    dir_a = if dir == .rtl. types/otTag "rtla" else types/otTag "ltra"
+    dir_m = if dir == .rtl. types/otTag "rtlm" else types/otTag "ltrm"
+    feats = local [
+        ot/FeatureRequest{ .tag = types/otTag "rvrn", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = dir_a, .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = dir_m, .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "ccmp", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "locl", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "rlig", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "rclt", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "calt", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "liga", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "clig", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "ljmo", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "vjmo", .mask = 0, .is_global = true }
+        ot/FeatureRequest{ .tag = types/otTag "tjmo", .mask = 0, .is_global = true }
+    ]
+    plan = local ot/compileLookups R gsub_tbl lang_sys_off feats[0 ..< 13] true
+    defer plan.deinit ()
+    psl = plan.slice ()
+    i = local USize 0
+    while i < psl.len.
+        gsub/applyLookup sb gsub_tbl gdef psl[i]
+        i <- i + 1
+
+private applyGposPipeline = fun
+    R: Region
+    sb: ptr $Rs (buf/ShapeBuffer R)
+    face: ptr $Rf (ttf/FontFace $Rsrc)
+    gdef: ptr $Rg (ot/GdefTable Rsrc)
+    tags: ptr $Rt slice types/OtTag
+    lang: types/OtTag
+-> () with [
+    /mem/ReadWrite Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/Read Rf
+    /mem/Read Rsrc
+    /mem/Read Rg
+    /mem/Read Rt
+    /ctrl/Err
+].
+    has_gpos_kern = local false
+    when face.gposSlice () is val gpos_bytes.
+        when (ot/LayoutTable Rsrc).parse gpos_bytes is val gpos_tbl_val.
+            gpos_tbl = local gpos_tbl_val
+            when gpos_tbl.selectScript tags is val sel.
+                when gpos_tbl.selectLangSys sel.offset lang is val ls_off.
+                    feats = local [
+                        ot/FeatureRequest{ .tag = types/otTag "curs", .mask = 0, .is_global = true }
+                        ot/FeatureRequest{ .tag = types/otTag "dist", .mask = 0, .is_global = true }
+                        ot/FeatureRequest{ .tag = types/otTag "kern", .mask = 0, .is_global = true }
+                        ot/FeatureRequest{ .tag = types/otTag "mark", .mask = 0, .is_global = true }
+                        ot/FeatureRequest{ .tag = types/otTag "mkmk", .mask = 0, .is_global = true }
+                        ot/FeatureRequest{ .tag = types/otTag "abvm", .mask = 0, .is_global = true }
+                        ot/FeatureRequest{ .tag = types/otTag "blwm", .mask = 0, .is_global = true }
+                    ]
+                    plan = local ot/compileLookups R @gpos_tbl ls_off feats[0 ..< 7] true
+                    defer plan.deinit ()
+                    psl = plan.slice ()
+                    when psl.len > 0. has_gpos_kern <- true
+                    i = local USize 0
+                    while i < psl.len.
+                        gpos/applyLookup sb @gpos_tbl gdef psl[i]
+                        i <- i + 1
+
+    ;; Apply legacy TrueType `kern` Format 0 table when `GPOS` did not supply positioning.
+    unless has_gpos_kern.
+        sl = sb.glyphSlice ()
+        i = local USize 0
+        while i + 1 < sl.len.
+            k = face.kernPair sl[i].glyph_id sl[i + 1].glyph_id
+            when k != 0.
+                sl[i].x_advance <- sl[i].x_advance + k
+                sb.markUnsafe i (i + 2)
+            i <- i + 1
+
+;;; Shape `text` against `face` in integer font design units (HarfBuzz-compatible output).
+public shapeFaceUnits = fun
+    R: Region
+    face: ptr $Rf (ttf/FontFace $Rsrc)
+    req: types/ShapeRunRequest
+    text: ptr $Rt slice U8
+    cluster_base: U32
+    out: ptr $Ro (/mem/ArrayList $Ra types/ShapedGlyphUnits)
+-> () with [
+    /mem/Read Rf
+    /mem/Read Rsrc
+    /mem/Read Rt
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when text.len == 0. return
+
+    sb = local (buf/ShapeBuffer R).init req.direction
+    defer sb.deinit ()
+    sb.addUtf8 text cluster_base
+
+    ;; Parse GDEF (or empty table when font lacks GDEF).
+    gdef_val = match face.gdefSlice ().
+        val gd => (ot/GdefTable Rsrc).parse gd
+        null => (ot/GdefTable Rsrc).empty face.data[0 ..< 0]
+    gdef = local gdef_val
+
+    ;; Mirror RTL bracket/symbol codepoints before cmap mapping (UAX #9 Rule L4).
+    norm/mirrorRtlChars @sb
+
+    ;; Merge combining marks into grapheme clusters (HarfBuzz `MONOTONE_GRAPHEMES` default).
+    sb.formGraphemeClusters ()
+
+    ;; Normalize and map codepoints to font glyph IDs.
+    prefer_comp = not indic/isIndicScript req.script and not use_shaper/isUseScript req.script
+    norm/normalizeAndMapGlyphs @sb face req.script prefer_comp
+    sb.refreshAllProps @gdef
+
+    ot_tags = script_mod/otScriptTags req.script
+    tag_sl = ot_tags.tags[0 ..< USize ot_tags.len]
+
+    ;; Execute GSUB with script-appropriate shaper.
+    when face.gsubSlice () is val gsub_bytes.
+        when (ot/LayoutTable Rsrc).parse gsub_bytes is val gsub_tbl_val.
+            gsub_tbl = local gsub_tbl_val
+            when gsub_tbl.selectScript tag_sl is val sel.
+                when gsub_tbl.selectLangSys sel.offset req.language is val ls_off.
+                    if isArabicJoiningScript req.script.
+                        arabic/applyArabicGsub R @sb @gsub_tbl @gdef ls_off req.script
+                    else if indic/isIndicScript req.script.
+                        is_v2 = sel.tag == ot_tags.tags[0] and ot_tags.len >= 3
+                        indic/applyIndicGsub R @sb face @gsub_tbl @gdef ls_off req.script is_v2
+                    else if use_shaper/isUseScript req.script.
+                        use_shaper/applyUseGsub R @sb face @gsub_tbl @gdef ls_off req.script
+                    else
+                        applyDefaultGsub R @sb @gsub_tbl @gdef ls_off req.direction
+
+    ;; Initialize default horizontal advances from `hmtx`.
+    sl = sb.glyphSlice ()
+    i = local USize 0
+    while i < sl.len.
+        hm = face.hMetric sl[i].glyph_id
+        sl[i].x_advance <- hm.advance
+        sl[i].y_advance <- 0
+        sl[i].x_offset <- 0
+        sl[i].y_offset <- 0
+        i <- i + 1
+
+    ;; Zero advances of GDEF mark glyphs for non-Indic scripts (HarfBuzz `ZERO_WIDTH_MARKS_NONE` for Indic).
+    unless indic/isIndicScript req.script.
+        i <- 0
+        while i < sl.len.
+            when sl[i].glyph_props band buf/gp_mark != 0.
+                sl[i].x_advance <- 0
+            i <- i + 1
+
+    ;; Hide un-substituted default-ignorable codepoints after GSUB.
+    norm/hideDefaultIgnorables @sb face
+
+    ;; Execute GPOS in logical order.
+    applyGposPipeline R @sb face @gdef tag_sl req.language
+
+    ;; Convert RTL buffers to visual left-to-right order and resolve attachment chains.
+    when req.direction == .rtl.
+        sb.reverse ()
+        ;; Negate attachment chain deltas after reversing buffer order!
+        rsl = sb.glyphSlice ()
+        ri = local USize 0
+        while ri < rsl.len.
+            when rsl[ri].attach_chain != 0.
+                rsl[ri].attach_chain <- -rsl[ri].attach_chain
+            ri <- ri + 1
+
+    sb.resolveAttachments ()
+    sb.emitUnits out
+
+;;; Shape `text` against `face` scaled to logical pixels (`req.font_size`).
+public shapeFaceScaled = fun
+    R: Region
+    face: ptr $Rf (ttf/FontFace $Rsrc)
+    req: types/ShapeRunRequest
+    text: ptr $Rt slice U8
+    cluster_base: U32
+    out: ptr $Ro (/mem/ArrayList $Ra types/ShapedGlyph)
+-> () with [
+    /mem/Read Rf
+    /mem/Read Rsrc
+    /mem/Read Rt
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    units = local (/mem/ArrayList R types/ShapedGlyphUnits).empty
+    defer units.deinit ()
+    shapeFaceUnits R face req text cluster_base @units
+    scale = req.font_size / /refl/convert F32 face.units_per_em
+    usl = units.slice ()
+    out.ensureCapacity (out.len () + usl.len)
+    i = local USize 0
+    while i < usl.len.
+        u = usl[i]
+        out.append types/ShapedGlyph{
+            .glyph_id = u.glyph_id
+            .cluster = u.cluster
+            .x_advance = /refl/convert F32 u.x_advance * scale + req.letter_spacing
+            .y_advance = /refl/convert F32 u.y_advance * scale
+            .x_offset = /refl/convert F32 u.x_offset * scale
+            .y_offset = /refl/convert F32 u.y_offset * scale
+            .flags = u.flags
+        }
+        i <- i + 1
+
+;;; Registered font entry storing either a borrowed TrueType/OpenType face or baked bitmap/SDF font.
+public RegisteredFont = fun Rsrc: Region -> Type. union [/attr/tagged] {
+    ;;; TrueType / OpenType font face.
+    .ttf: ttf/FontFace Rsrc
+    ;;; Baked bitmap or SDF font atlas.
+    .baked: baked/BakedFont Rsrc
+}
+
+;;; Registry mapping `FontId` handles to loaded font faces and discharging `effect TextShaper`.
+public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
+    ;;; Registered fonts indexed by `FontId.raw ()`.
+    .fonts: /mem/ArrayList R (RegisteredFont Rsrc) = (/mem/ArrayList R (RegisteredFont Rsrc)).empty
+} with
+    ;;; Empty font registry.
+    empty = Self{}
+
+    ;;; Release registry table memory (does not free borrowed font bytes in `Rsrc`).
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+        self.fonts.deinit ()
+
+    ;;; Register a parsed TrueType/OpenType `FontFace` and return its assigned `FontId`.
+    registerTtf = fun self: ptr $Rs Self, face: ttf/FontFace Rsrc -> types/FontId
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            id = types/FontId (/instr/castWrap U32 (self.fonts.len ()))
+            self.fonts.append (RegisteredFont Rsrc){ .ttf = face }
+            id
+
+    ;;; Register a `BakedFont` and return its assigned `FontId`.
+    registerBaked = fun self: ptr $Rs Self, bf: baked/BakedFont Rsrc -> types/FontId
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            id = types/FontId (/instr/castWrap U32 (self.fonts.len ()))
+            self.fonts.append (RegisteredFont Rsrc){ .baked = bf }
+            id
+
+    ;;; Query scaled `FontMetrics` for `(font_id, font_size)`.
+    metrics = fun self: ptr $Rs Self, font_id: types/FontId, font_size: F32 -> types/FontMetrics
+        with [/mem/Read Rs, /mem/Read R].
+            idx = USize (font_id.raw ())
+            sl = self.fonts.slice ()
+            when idx >= sl.len. return types/FontMetrics{}
+            match sl[idx].
+                .ttf f => do
+                    lf = local f
+                    lf.metricsAt font_size
+                .baked b => do
+                    lb = local b
+                    lb.metricsAt font_size
+
+    ;;; Discharge `effect TextShaper` against this `FontRegistry`.
+    run = fun
+        self: ptr $Rs Self
+        body: fun () -> $O with [types/TextShaper, ...$Rest]
+    -> O with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /mem/Read Rsrc, /ctrl/Err, ...Rest].
+        do body () where
+            types/TextShaper.fontMetrics fid fsz => self.metrics fid fsz
+            types/TextShaper.shapeRun req text cluster_base out => do
+                idx = USize (req.font_id.raw ())
+                sl = self.fonts.slice ()
+                when idx < sl.len.
+                    match sl[idx].
+                        .ttf f => do
+                            lf = local f
+                            shapeFaceScaled R @lf req text cluster_base out
+                        .baked b => do
+                            lb = local b
+                            lb.shapeText req.font_size req.letter_spacing text cluster_base out

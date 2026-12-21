@@ -1,0 +1,782 @@
+;;; Zero-copy pure-Tess SFNT / TrueType / OpenType font parser (`~/font/ttf`).
+;;;
+;;; Parses `OffsetTable` / `ttcf` collections, `head`, `maxp`, `hhea`, `OS/2`, `hmtx`,
+;;; `cmap` (Formats 4, 12, and 14), `loca`, `glyf` (simple + recursive compound glyphs),
+;;; `kern` (Format 0), `post`, and exposes raw table slices for OpenType `GDEF`/`GSUB`/`GPOS`.
+
+types = ~/text/types
+
+;;; Read an unsigned big-endian 16-bit integer at byte offset `off`, returning `0` if out of bounds.
+public readU16BE = fun data: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
+    when off + 2 > data.len. return 0
+    (U16 data[off] bshl 8) bor U16 data[off + 1]
+
+;;; Read a signed big-endian 16-bit integer at byte offset `off`.
+public readI16BE = fun data: ptr $R slice U8, off: USize -> I16 with [/mem/Read R].
+    /refl/bitCast I16 (readU16BE data off)
+
+;;; Read an unsigned big-endian 32-bit integer at byte offset `off`, returning `0` if out of bounds.
+public readU32BE = fun data: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+    when off + 4 > data.len. return 0
+    (U32 data[off] bshl 24)
+        bor (U32 data[off + 1] bshl 16)
+        bor (U32 data[off + 2] bshl 8)
+        bor U32 data[off + 3]
+
+;;; Read a signed big-endian 32-bit integer at byte offset `off`.
+public readI32BE = fun data: ptr $R slice U8, off: USize -> I32 with [/mem/Read R].
+    /refl/bitCast I32 (readU32BE data off)
+
+;;; Horizontal glyph metrics in unscaled font design units.
+public HMetric = struct {
+    ;;; Horizontal advance width in font design units.
+    .advance: I32 = 0
+    ;;; Left side bearing in font design units.
+    .lsb: I32 = 0
+}
+
+;;; 2D vector outline command in unscaled font design units (Y-up).
+public OutlineCmd = union [/attr/tagged] {
+    ;;; Move current contour pen to `(x, y)`.
+    .move_to: struct { .x: F32, .y: F32 }
+    ;;; Straight line segment to `(x, y)`.
+    .line_to: struct { .x: F32, .y: F32 }
+    ;;; Quadratic Bezier segment with control `(cx, cy)` and endpoint `(x, y)`.
+    .quad_to: struct { .cx: F32, .cy: F32, .x: F32, .y: F32 }
+    ;;; Cubic Bezier segment with controls `(c1x, c1y)`, `(c2x, c2y)` and endpoint `(x, y)`.
+    .cubic_to: struct { .c1x: F32, .c1y: F32, .c2x: F32, .c2y: F32, .x: F32, .y: F32 }
+    ;;; Close the current contour back to its initial point.
+    .close
+}
+
+;;; Owned vector outline extracted from a glyph (in unscaled Y-up font design units).
+public GlyphOutline = fun R: Region -> Type. newtype struct {
+    ;;; Ordered sequence of outline drawing commands.
+    .cmds: /mem/ArrayList R OutlineCmd = (/mem/ArrayList R OutlineCmd).empty
+    ;;; Bounding box minimum X in design units.
+    .x_min: F32 = 0.0
+    ;;; Bounding box minimum Y in design units.
+    .y_min: F32 = 0.0
+    ;;; Bounding box maximum X in design units.
+    .x_max: F32 = 0.0
+    ;;; Bounding box maximum Y in design units.
+    .y_max: F32 = 0.0
+} with
+    ;;; Empty glyph outline (such as space or empty glyph).
+    empty = Self{}
+
+    ;;; Release memory owned by this outline.
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+        self.cmds.deinit ()
+
+    ;;; Return `true` when the outline contains no drawing commands.
+    isEmpty = fun self: ptr $Rs Self -> Bool with [/mem/Read Rs].
+        self.cmds.len () == 0
+
+private TableSpan = struct {
+    .offset: USize = 0
+    .length: USize = 0
+}
+
+private Affine2D = struct {
+    .a: F32 = 1.0
+    .b: F32 = 0.0
+    .c: F32 = 0.0
+    .d: F32 = 1.0
+    .e: F32 = 0.0
+    .f: F32 = 0.0
+}
+
+private applyAffineX = fun m: Affine2D, x: F32, y: F32 -> F32.
+    m.a * x + m.c * y + m.e
+
+private applyAffineY = fun m: Affine2D, x: F32, y: F32 -> F32.
+    m.b * x + m.d * y + m.f
+
+private composeAffine = fun outer: Affine2D, inner: Affine2D -> Affine2D.
+    Affine2D{
+        .a = outer.a * inner.a + outer.c * inner.b
+        .b = outer.b * inner.a + outer.d * inner.b
+        .c = outer.a * inner.c + outer.c * inner.d
+        .d = outer.b * inner.c + outer.d * inner.d
+        .e = outer.a * inner.e + outer.c * inner.f + outer.e
+        .f = outer.b * inner.e + outer.d * inner.f + outer.f
+    }
+
+private RawPoint = struct {
+    .x: F32 = 0.0
+    .y: F32 = 0.0
+    .on_curve: Bool = false
+}
+
+;;; Zero-copy SFNT / TrueType / OpenType font face backed by borrowed bytes in region `R`.
+public FontFace = fun R: Region -> Type. newtype struct {
+    ;;; Borrowed raw font file bytes.
+    .data: ptr R slice U8
+    ;;; Byte offset of the SFNT table directory header (`0` for standalone fonts, non-zero inside `ttcf`).
+    .face_offset: USize = 0
+    ;;; Number of SFNT tables in the table directory.
+    .num_tables: U16 = 0
+    ;;; Font design units per em (`head.unitsPerEm`).
+    .units_per_em: U16 = 1000
+    ;;; `head.indexToLocFormat` (`0` = short 16-bit offsets, `1` = long 32-bit offsets).
+    .loca_format: U16 = 0
+    ;;; Total number of glyphs (`maxp.numGlyphs`).
+    .num_glyphs: U16 = 0
+    ;;; Number of full `(advance, lsb)` records in `hmtx` (`hhea.numberOfHMetrics`).
+    .num_h_metrics: U16 = 0
+    ;;; Unscaled ascender in font design units (positive upward).
+    .ascent: I16 = 800
+    ;;; Unscaled descender in font design units (negative downward).
+    .descent: I16 = -200
+    ;;; Unscaled line gap in font design units.
+    .line_gap: I16 = 0
+    ;;; Unscaled x-height in font design units.
+    .x_height: I16 = 500
+    ;;; Unscaled cap-height in font design units.
+    .cap_height: I16 = 700
+    ;;; Unscaled underline position (`post.underlinePosition`).
+    .underline_pos: I16 = -100
+    ;;; Unscaled underline thickness (`post.underlineThickness`).
+    .underline_thickness: I16 = 50
+    ;;; Cached `hmtx` table span.
+    .hmtx: TableSpan = TableSpan{}
+    ;;; Cached `cmap` table span.
+    .cmap: TableSpan = TableSpan{}
+    ;;; Cached `loca` table span.
+    .loca: TableSpan = TableSpan{}
+    ;;; Cached `glyf` table span.
+    .glyf: TableSpan = TableSpan{}
+    ;;; Cached `kern` table span.
+    .kern: TableSpan = TableSpan{}
+    ;;; Cached `GDEF` table span.
+    .gdef: TableSpan = TableSpan{}
+    ;;; Cached `GSUB` table span.
+    .gsub: TableSpan = TableSpan{}
+    ;;; Cached `GPOS` table span.
+    .gpos: TableSpan = TableSpan{}
+    ;;; Offset relative to `data` of the chosen `cmap` Format 12 subtable (`0` if absent).
+    .cmap_fmt12_off: USize = 0
+    ;;; Offset relative to `data` of the chosen `cmap` Format 4 subtable (`0` if absent).
+    .cmap_fmt4_off: USize = 0
+    ;;; Offset relative to `data` of the `cmap` Format 14 UVS subtable (`0` if absent).
+    .cmap_fmt14_off: USize = 0
+} with
+    ;;; Parse a zero-copy `FontFace R` from SFNT/TTC bytes `data` at collection index `face_index`.
+    parse = fun data: ptr R slice U8, face_index: U32 -> opt Self with [/mem/Read R].
+        when data.len < 12. return null
+        sfnt = readU32BE data 0
+        face_off = local USize 0
+        if sfnt == (types/otTag "ttcf").raw ().
+            when data.len < 16. return null
+            num_faces = readU32BE data 8
+            when face_index >= num_faces. return null
+            entry_off = 12 + USize face_index * 4
+            when entry_off + 4 > data.len. return null
+            face_off <- USize (readU32BE data entry_off)
+            when face_off + 12 > data.len. return null
+        else
+            when face_index != 0. return null
+            ok_sig = sfnt == 0x00010000
+                or sfnt == (types/otTag "OTTO").raw ()
+                or sfnt == (types/otTag "true").raw ()
+            unless ok_sig. return null
+
+        num_tables = readU16BE data (face_off + 4)
+        dir_start = face_off + 12
+        when dir_start + USize num_tables * 16 > data.len. return null
+
+        face = local Self{
+            .data = data
+            .face_offset = face_off
+            .num_tables = num_tables
+        }
+
+        t_head = local TableSpan{}
+        t_maxp = local TableSpan{}
+        t_hhea = local TableSpan{}
+        t_os2 = local TableSpan{}
+        t_post = local TableSpan{}
+
+        tag_head = (types/otTag "head").raw ()
+        tag_maxp = (types/otTag "maxp").raw ()
+        tag_hhea = (types/otTag "hhea").raw ()
+        tag_os2 = (types/otTag "OS/2").raw ()
+        tag_post = (types/otTag "post").raw ()
+        tag_hmtx = (types/otTag "hmtx").raw ()
+        tag_cmap = (types/otTag "cmap").raw ()
+        tag_loca = (types/otTag "loca").raw ()
+        tag_glyf = (types/otTag "glyf").raw ()
+        tag_kern = (types/otTag "kern").raw ()
+        tag_gdef = (types/otTag "GDEF").raw ()
+        tag_gsub = (types/otTag "GSUB").raw ()
+        tag_gpos = (types/otTag "GPOS").raw ()
+
+        i = local USize 0
+        while i < USize num_tables.
+            rec = dir_start + i * 16
+            t = readU32BE data rec
+            off = USize (readU32BE data (rec + 8))
+            len = USize (readU32BE data (rec + 12))
+            when off <= data.len and len <= data.len - off.
+                sp = TableSpan{ .offset = off, .length = len }
+                if t == tag_head. t_head <- sp
+                else if t == tag_maxp. t_maxp <- sp
+                else if t == tag_hhea. t_hhea <- sp
+                else if t == tag_os2. t_os2 <- sp
+                else if t == tag_post. t_post <- sp
+                else if t == tag_hmtx. face.hmtx <- sp
+                else if t == tag_cmap. face.cmap <- sp
+                else if t == tag_loca. face.loca <- sp
+                else if t == tag_glyf. face.glyf <- sp
+                else if t == tag_kern. face.kern <- sp
+                else if t == tag_gdef. face.gdef <- sp
+                else if t == tag_gsub. face.gsub <- sp
+                else when t == tag_gpos. face.gpos <- sp
+            i <- i + 1
+
+        when t_head.length < 54 or t_maxp.length < 6 or t_hhea.length < 36.
+            return null
+
+        upem = readU16BE data (t_head.offset + 18)
+        when upem == 0. return null
+        face.units_per_em <- upem
+        face.loca_format <- readU16BE data (t_head.offset + 50)
+        face.num_glyphs <- readU16BE data (t_maxp.offset + 4)
+
+        hhea_asc = readI16BE data (t_hhea.offset + 4)
+        hhea_desc = readI16BE data (t_hhea.offset + 6)
+        hhea_gap = readI16BE data (t_hhea.offset + 8)
+        face.num_h_metrics <- readU16BE data (t_hhea.offset + 34)
+        face.ascent <- hhea_asc
+        face.descent <- hhea_desc
+        face.line_gap <- hhea_gap
+        face.x_height <- hhea_asc / 2
+        face.cap_height <- (hhea_asc * 7) / 10
+
+        when t_os2.length >= 78.
+            os2_ver = readU16BE data t_os2.offset
+            fs_sel = readU16BE data (t_os2.offset + 62)
+            when fs_sel band 0x0080 != 0.
+                face.ascent <- readI16BE data (t_os2.offset + 68)
+                face.descent <- readI16BE data (t_os2.offset + 70)
+                face.line_gap <- readI16BE data (t_os2.offset + 72)
+            when os2_ver >= 2 and t_os2.length >= 90.
+                xh = readI16BE data (t_os2.offset + 86)
+                ch = readI16BE data (t_os2.offset + 88)
+                when xh > 0. face.x_height <- xh
+                when ch > 0. face.cap_height <- ch
+
+        when t_post.length >= 12.
+            face.underline_pos <- readI16BE data (t_post.offset + 8)
+            ut = readI16BE data (t_post.offset + 10)
+            when ut > 0. face.underline_thickness <- ut
+
+        ;; Index best Unicode cmap subtables (Format 12, Format 4, and Format 14 UVS).
+        when face.cmap.length >= 4.
+            cmap_off = face.cmap.offset
+            num_sub = readU16BE data (cmap_off + 2)
+            best4_rank = local U8 0
+            best12_rank = local U8 0
+            si = local USize 0
+            while si < USize num_sub.
+                rec = cmap_off + 4 + si * 8
+                when rec + 8 > cmap_off + face.cmap.length. break
+                plat = readU16BE data rec
+                enc = readU16BE data (rec + 2)
+                sub_rel = USize (readU32BE data (rec + 4))
+                when sub_rel + 2 <= face.cmap.length.
+                    sub_abs = cmap_off + sub_rel
+                    fmt = readU16BE data sub_abs
+                    if fmt == 12.
+                        rank: U8 = if plat == 3 and enc == 10. 3
+                            else if plat == 0 and enc >= 4. 2
+                            else if plat == 0. 1
+                            else 0
+                        when rank > best12_rank.
+                            best12_rank <- rank
+                            face.cmap_fmt12_off <- sub_abs
+                    else if fmt == 4.
+                        rank: U8 = if plat == 3 and enc == 1. 3
+                            else if plat == 0 and enc == 3. 2
+                            else if plat == 0. 1
+                            else 0
+                        when rank > best4_rank.
+                            best4_rank <- rank
+                            face.cmap_fmt4_off <- sub_abs
+                    else when fmt == 14 and plat == 0 and enc == 5.
+                        face.cmap_fmt14_off <- sub_abs
+                si <- si + 1
+        face
+
+    ;;; Return a borrowed slice of the raw SFNT table matching `tag`, or `null` if absent.
+    tableSlice = fun self: ptr $Rs Self, tag: types/OtTag -> opt ptr R slice U8
+        with [/mem/Read Rs, /mem/Read R].
+            target = tag.raw ()
+            dir_start = self.face_offset + 12
+            i = local USize 0
+            while i < USize self.num_tables.
+                rec = dir_start + i * 16
+                when readU32BE self.data rec == target.
+                    off = USize (readU32BE self.data (rec + 8))
+                    len = USize (readU32BE self.data (rec + 12))
+                    when off <= self.data.len and len <= self.data.len - off.
+                        return self.data[off ..< off + len]
+                    return null
+                i <- i + 1
+            null
+
+    ;;; Return the cached raw `GDEF` table slice if present.
+    gdefSlice = fun self: ptr $Rs Self -> opt ptr R slice U8 with [/mem/Read Rs].
+        when self.gdef.length == 0. return null
+        self.data[self.gdef.offset ..< self.gdef.offset + self.gdef.length]
+
+    ;;; Return the cached raw `GSUB` table slice if present.
+    gsubSlice = fun self: ptr $Rs Self -> opt ptr R slice U8 with [/mem/Read Rs].
+        when self.gsub.length == 0. return null
+        self.data[self.gsub.offset ..< self.gsub.offset + self.gsub.length]
+
+    ;;; Return the cached raw `GPOS` table slice if present.
+    gposSlice = fun self: ptr $Rs Self -> opt ptr R slice U8 with [/mem/Read Rs].
+        when self.gpos.length == 0. return null
+        self.data[self.gpos.offset ..< self.gpos.offset + self.gpos.length]
+
+    ;;; Return scaled `FontMetrics` for logical pixel size `font_size`.
+    metricsAt = fun self: ptr $Rs Self, font_size: F32 -> types/FontMetrics with [/mem/Read Rs].
+        scale = font_size / /refl/convert F32 self.units_per_em
+        types/FontMetrics{
+            .units_per_em = self.units_per_em
+            .ascent = /refl/convert F32 self.ascent * scale
+            .descent = /refl/convert F32 self.descent * scale
+            .line_gap = /refl/convert F32 self.line_gap * scale
+            .x_height = /refl/convert F32 self.x_height * scale
+            .cap_height = /refl/convert F32 self.cap_height * scale
+            .underline_pos = /refl/convert F32 self.underline_pos * scale
+            .underline_thickness = /math/max 1.0 (/refl/convert F32 self.underline_thickness * scale)
+        }
+
+    ;;; Look up the glyph index (`gid`) for Unicode scalar `cp` (`0` = `.notdef`).
+    glyphIndex = fun self: ptr $Rs Self, cp: U32 -> U32 with [/mem/Read Rs, /mem/Read R].
+        ;; Prefer Format 12 (full Unicode range) when available.
+        when self.cmap_fmt12_off != 0.
+            sub = self.cmap_fmt12_off
+            when sub + 16 <= self.data.len.
+                ngroups = USize (readU32BE self.data (sub + 12))
+                lo = local USize 0
+                hi = local ngroups
+                while lo < hi.
+                    mid = lo + ((hi - lo) bshr 1)
+                    g = sub + 16 + mid * 12
+                    when g + 12 > self.data.len. break
+                    start_c = readU32BE self.data g
+                    end_c = readU32BE self.data (g + 4)
+                    if cp < start_c.
+                        hi <- mid
+                    else if cp > end_c.
+                        lo <- mid + 1
+                    else
+                        start_gid = readU32BE self.data (g + 8)
+                        return start_gid + (cp - start_c)
+            return 0
+
+        ;; Fallback to Format 4 (BMP only).
+        when self.cmap_fmt4_off != 0 and cp <= 0xFFFF.
+            sub = self.cmap_fmt4_off
+            when sub + 14 <= self.data.len.
+                seg_x2 = USize (readU16BE self.data (sub + 6))
+                seg_cnt = seg_x2 / 2
+                end_off = sub + 14
+                start_off = end_off + seg_x2 + 2
+                delta_off = start_off + seg_x2
+                range_off = delta_off + seg_x2
+                when range_off + seg_x2 <= self.data.len.
+                    c16 = /instr/castWrap U16 cp
+                    lo = local USize 0
+                    hi = local seg_cnt
+                    while lo < hi.
+                        mid = lo + ((hi - lo) bshr 1)
+                        ec = readU16BE self.data (end_off + mid * 2)
+                        if c16 > ec.
+                            lo <- mid + 1
+                        else
+                            hi <- mid
+                    when lo < seg_cnt.
+                        sc = readU16BE self.data (start_off + lo * 2)
+                        when c16 >= sc.
+                            roff = USize (readU16BE self.data (range_off + lo * 2))
+                            if roff == 0.
+                                delta = readU16BE self.data (delta_off + lo * 2)
+                                return U32 (/instr/addWrap U16 c16 delta)
+                            else
+                                addr = range_off + lo * 2 + roff + USize (c16 - sc) * 2
+                                when addr + 2 <= self.data.len.
+                                    gid = readU16BE self.data addr
+                                    when gid != 0.
+                                        delta = readU16BE self.data (delta_off + lo * 2)
+                                        return U32 (/instr/addWrap U16 gid delta)
+        0
+
+    ;;; Look up a Unicode Variation Sequence `(cp, vs)` in `cmap` Format 14, returning `null` if unmapped.
+    variationGlyphIndex = fun self: ptr $Rs Self, cp: U32, vs: U32 -> opt U32
+        with [/mem/Read Rs, /mem/Read R].
+            when self.cmap_fmt14_off == 0. return null
+            sub = self.cmap_fmt14_off
+            when sub + 10 > self.data.len. return null
+            nrecs = USize (readU32BE self.data (sub + 6))
+            lo = local USize 0
+            hi = local nrecs
+            while lo < hi.
+                mid = lo + ((hi - lo) bshr 1)
+                rec = sub + 10 + mid * 11
+                when rec + 11 > self.data.len. return null
+                v = (U32 self.data[rec] bshl 16) bor (U32 self.data[rec + 1] bshl 8) bor U32 self.data[rec + 2]
+                if vs < v.
+                    hi <- mid
+                else if vs > v.
+                    lo <- mid + 1
+                else
+                    non_def_off = USize (readU32BE self.data (rec + 7))
+                    when non_def_off == 0. return null
+                    tbl = sub + non_def_off
+                    when tbl + 4 > self.data.len. return null
+                    nmaps = USize (readU32BE self.data tbl)
+                    mlo = local USize 0
+                    mhi = local nmaps
+                    while mlo < mhi.
+                        mm = mlo + ((mhi - mlo) bshr 1)
+                        mrec = tbl + 4 + mm * 5
+                        when mrec + 5 > self.data.len. return null
+                        u = (U32 self.data[mrec] bshl 16) bor (U32 self.data[mrec + 1] bshl 8) bor U32 self.data[mrec + 2]
+                        if cp < u.
+                            mhi <- mm
+                        else if cp > u.
+                            mlo <- mm + 1
+                        else
+                            return U32 (readU16BE self.data (mrec + 3))
+                    return null
+            null
+
+    ;;; Read horizontal metrics `(advance, lsb)` in font design units for glyph `gid`.
+    hMetric = fun self: ptr $Rs Self, gid: U32 -> HMetric with [/mem/Read Rs, /mem/Read R].
+        when self.hmtx.length == 0 or self.num_h_metrics == 0.
+            return HMetric{}
+        nhm = USize self.num_h_metrics
+        g = USize gid
+        base = self.hmtx.offset
+        if g < nhm.
+            off = base + g * 4
+            when off + 4 <= base + self.hmtx.length.
+                adv = I32 (readU16BE self.data off)
+                lsb = I32 (readI16BE self.data (off + 2))
+                return HMetric{ .advance = adv, .lsb = lsb }
+            HMetric{}
+        else
+            last_adv = I32 (readU16BE self.data (base + (nhm - 1) * 4))
+            lsb_off = base + nhm * 4 + (g - nhm) * 2
+            lsb = if lsb_off + 2 <= base + self.hmtx.length. I32 (readI16BE self.data lsb_off) else 0
+            HMetric{ .advance = last_adv, .lsb = lsb }
+
+    ;;; Look up legacy TrueType `kern` Format 0 horizontal kerning pair in font design units.
+    kernPair = fun self: ptr $Rs Self, left_gid: U32, right_gid: U32 -> I32
+        with [/mem/Read Rs, /mem/Read R].
+            when self.kern.length < 4 or left_gid > 0xFFFF or right_gid > 0xFFFF. return 0
+            base = self.kern.offset
+            end = base + self.kern.length
+            ver = readU16BE self.data base
+            when ver != 0. return 0
+            ntables = USize (readU16BE self.data (base + 2))
+            key = (left_gid bshl 16) bor right_gid
+            off = local base + 4
+            total = local I32 0
+            ti = local USize 0
+            while ti < ntables and off + 6 <= end.
+                sub_len = USize (readU16BE self.data (off + 2))
+                cov = readU16BE self.data (off + 4)
+                when sub_len < 6 or off + sub_len > end. break
+                ;; Format 0 horizontal kerning (`cov & 0xFF00 == 0` and horizontal bit 0 set, non-cross-stream).
+                when cov bshr 8 == 0 and cov band 1 != 0 and cov band 4 == 0 and off + 14 <= end.
+                    npairs = USize (readU16BE self.data (off + 6))
+                    lo = local USize 0
+                    hi = local npairs
+                    while lo < hi.
+                        mid = lo + ((hi - lo) bshr 1)
+                        p = off + 14 + mid * 6
+                        when p + 6 > off + sub_len. break
+                        pk = readU32BE self.data p
+                        if key < pk.
+                            hi <- mid
+                        else if key > pk.
+                            lo <- mid + 1
+                        else
+                            val_k = I32 (readI16BE self.data (p + 4))
+                            if cov band 8 != 0.
+                                total <- val_k
+                            else
+                                total <- total + val_k
+                            break
+                off <- off + sub_len
+                ti <- ti + 1
+            total
+
+    private glyphSpan = fun self: ptr $Rs Self, gid: U32 -> opt TableSpan
+        with [/mem/Read Rs, /mem/Read R].
+            when self.glyf.length == 0 or self.loca.length == 0 or gid >= U32 self.num_glyphs.
+                return null
+            g = USize gid
+            loca_base = self.loca.offset
+            start_rel = local USize 0
+            end_rel = local USize 0
+            if self.loca_format == 0.
+                when loca_base + (g + 2) * 2 > loca_base + self.loca.length. return null
+                start_rel <- USize (readU16BE self.data (loca_base + g * 2)) * 2
+                end_rel <- USize (readU16BE self.data (loca_base + (g + 1) * 2)) * 2
+            else
+                when loca_base + (g + 2) * 4 > loca_base + self.loca.length. return null
+                start_rel <- USize (readU32BE self.data (loca_base + g * 4))
+                end_rel <- USize (readU32BE self.data (loca_base + (g + 1) * 4))
+            when end_rel <= start_rel or end_rel > self.glyf.length. return null
+            TableSpan{ .offset = self.glyf.offset + start_rel, .length = end_rel - start_rel }
+
+    private appendGlyphRecursive = fun
+        self: ptr $Rs Self
+        Ro: Region
+        gid: U32
+        xform: Affine2D
+        depth: U8
+        out: ptr $Rlist (/mem/ArrayList Ro OutlineCmd)
+        all_pts: ptr $Rpts (/mem/ArrayList Ro RawPoint)
+    -> () with [
+        /mem/Read Rs
+        /mem/Read R
+        /mem/ReadWrite Rlist
+        /mem/ReadWrite Rpts
+        /mem/ReadWrite Ro
+        /mem/Alloc Ro
+        /ctrl/Err
+    ].
+        when depth > 16. return
+        sp = self.glyphSpan gid orelse return
+        when sp.length < 10. return
+        gbase = sp.offset
+        gend = gbase + sp.length
+        ncontours = readI16BE self.data gbase
+
+        if ncontours >= 0.
+            nc = /refl/convert USize ncontours
+            when nc == 0. return
+            ends_off = gbase + 10
+            when ends_off + nc * 2 + 2 > gend. return
+            last_pt = USize (readU16BE self.data (ends_off + (nc - 1) * 2))
+            npts = last_pt + 1
+            inst_len = USize (readU16BE self.data (ends_off + nc * 2))
+            p = local ends_off + nc * 2 + 2 + inst_len
+            when p > gend. return
+
+            flags = /mem/allocZeroed Ro U8 npts
+            defer /mem/free flags
+            fi = local USize 0
+            while fi < npts and p < gend.
+                fl = self.data[p]
+                p <- p + 1
+                flags[fi] <- fl
+                fi <- fi + 1
+                when fl band 8 != 0 and p < gend.
+                    rep = USize self.data[p]
+                    p <- p + 1
+                    rk = local USize 0
+                    while rk < rep and fi < npts.
+                        flags[fi] <- fl
+                        fi <- fi + 1
+                        rk <- rk + 1
+            when fi != npts. return
+
+            xs = /mem/allocZeroed Ro I32 npts
+            defer /mem/free xs
+            cur_x = local I32 0
+            xi = local USize 0
+            while xi < npts.
+                fl = flags[xi]
+                if fl band 2 != 0.
+                    when p >= gend. return
+                    dx = I32 self.data[p]
+                    p <- p + 1
+                    cur_x <- if fl band 16 != 0. cur_x + dx else cur_x - dx
+                else when fl band 16 == 0.
+                    when p + 2 > gend. return
+                    dx = I32 (readI16BE self.data p)
+                    p <- p + 2
+                    cur_x <- cur_x + dx
+                xs[xi] <- cur_x
+                xi <- xi + 1
+
+            ys = /mem/allocZeroed Ro I32 npts
+            defer /mem/free ys
+            cur_y = local I32 0
+            yi = local USize 0
+            while yi < npts.
+                fl = flags[yi]
+                if fl band 4 != 0.
+                    when p >= gend. return
+                    dy = I32 self.data[p]
+                    p <- p + 1
+                    cur_y <- if fl band 32 != 0. cur_y + dy else cur_y - dy
+                else when fl band 32 == 0.
+                    when p + 2 > gend. return
+                    dy = I32 (readI16BE self.data p)
+                    p <- p + 2
+                    cur_y <- cur_y + dy
+                ys[yi] <- cur_y
+                yi <- yi + 1
+
+            pts = local (/mem/ArrayList Ro RawPoint).empty
+            defer pts.deinit ()
+            pts.ensureCapacity npts
+            pi = local USize 0
+            while pi < npts.
+                fx = /refl/convert F32 xs[pi]
+                fy = /refl/convert F32 ys[pi]
+                tx = applyAffineX xform fx fy
+                ty = applyAffineY xform fx fy
+                rp = RawPoint{ .x = tx, .y = ty, .on_curve = flags[pi] band 1 != 0 }
+                pts.append rp
+                all_pts.append rp
+                pi <- pi + 1
+
+            pt_sl = pts.slice ()
+            c_start = local USize 0
+            ci = local USize 0
+            while ci < nc.
+                c_end = USize (readU16BE self.data (ends_off + ci * 2))
+                when c_end >= npts or c_end < c_start. break
+                clen = c_end - c_start + 1
+                when clen >= 2.
+                    first = pt_sl[c_start]
+                    last = pt_sl[c_end]
+                    start_x = local F32 0.0
+                    start_y = local F32 0.0
+                    idx_begin = local USize 0
+                    if first.on_curve.
+                        start_x <- first.x
+                        start_y <- first.y
+                        idx_begin <- 1
+                    else if last.on_curve.
+                        start_x <- last.x
+                        start_y <- last.y
+                        idx_begin <- 0
+                    else
+                        start_x <- (first.x + last.x) * 0.5
+                        start_y <- (first.y + last.y) * 0.5
+                        idx_begin <- 0
+
+                    out.append OutlineCmd{ .move_to = { .x = start_x, .y = start_y } }
+                    prev_off = local false
+                    cx = local F32 0.0
+                    cy = local F32 0.0
+
+                    k = local idx_begin
+                    while k < clen.
+                        pt = pt_sl[c_start + k]
+                        if pt.on_curve.
+                            if prev_off.
+                                out.append OutlineCmd{ .quad_to = { .cx = cx, .cy = cy, .x = pt.x, .y = pt.y } }
+                                prev_off <- false
+                            else
+                                out.append OutlineCmd{ .line_to = { .x = pt.x, .y = pt.y } }
+                        else
+                            when prev_off.
+                                mx = (cx + pt.x) * 0.5
+                                my = (cy + pt.y) * 0.5
+                                out.append OutlineCmd{ .quad_to = { .cx = cx, .cy = cy, .x = mx, .y = my } }
+                            cx <- pt.x
+                            cy <- pt.y
+                            prev_off <- true
+                        k <- k + 1
+
+                    if prev_off.
+                        out.append OutlineCmd{ .quad_to = { .cx = cx, .cy = cy, .x = start_x, .y = start_y } }
+                    else when first.on_curve.
+                        out.append OutlineCmd{ .line_to = { .x = start_x, .y = start_y } }
+                    out.append OutlineCmd{ .close }
+                c_start <- c_end + 1
+                ci <- ci + 1
+        else
+            ;; Compound glyph: iterate component headers and recurse with composed affine transforms.
+            p = local gbase + 10
+            loop
+                when p + 4 > gend. break
+                cflag = readU16BE self.data p
+                cgid = U32 (readU16BE self.data (p + 2))
+                p <- p + 4
+
+                arg1 = local I32 0
+                arg2 = local I32 0
+                if cflag band 1 != 0.
+                    when p + 4 > gend. break
+                    arg1 <- I32 (readI16BE self.data p)
+                    arg2 <- I32 (readI16BE self.data (p + 2))
+                    p <- p + 4
+                else
+                    when p + 2 > gend. break
+                    if cflag band 2 != 0.
+                        arg1 <- I32 (/refl/bitCast I8 self.data[p])
+                        arg2 <- I32 (/refl/bitCast I8 self.data[p + 1])
+                    else
+                        arg1 <- I32 self.data[p]
+                        arg2 <- I32 self.data[p + 1]
+                    p <- p + 2
+
+                m = local Affine2D{}
+                if cflag band 8 != 0.
+                    when p + 2 > gend. break
+                    s = /refl/convert F32 (readI16BE self.data p) / 16384.0
+                    p <- p + 2
+                    m.a <- s
+                    m.d <- s
+                else if cflag band 64 != 0.
+                    when p + 4 > gend. break
+                    m.a <- /refl/convert F32 (readI16BE self.data p) / 16384.0
+                    m.d <- /refl/convert F32 (readI16BE self.data (p + 2)) / 16384.0
+                    p <- p + 4
+                else when cflag band 128 != 0.
+                    when p + 8 > gend. break
+                    m.a <- /refl/convert F32 (readI16BE self.data p) / 16384.0
+                    m.b <- /refl/convert F32 (readI16BE self.data (p + 2)) / 16384.0
+                    m.c <- /refl/convert F32 (readI16BE self.data (p + 4)) / 16384.0
+                    m.d <- /refl/convert F32 (readI16BE self.data (p + 6)) / 16384.0
+                    p <- p + 8
+
+                when cflag band 2 != 0.
+                    m.e <- /refl/convert F32 arg1
+                    m.f <- /refl/convert F32 arg2
+                    when cflag band 2048 != 0.
+                        m.e <- m.a * m.e + m.c * m.f
+                        m.f <- m.b * m.e + m.d * m.f
+
+                composed = composeAffine xform m
+                self.appendGlyphRecursive Ro cgid composed (depth + 1) out all_pts
+                when cflag band 32 == 0. break
+
+    ;;; Extract the full vector `GlyphOutline` (simple or compound) for `gid` in unscaled design units.
+    glyphOutline = fun
+        self: ptr $Rs Self
+        Ro: Region
+        gid: U32
+    -> GlyphOutline Ro with [
+        /mem/Read Rs
+        /mem/Read R
+        /mem/ReadWrite Ro
+        /mem/Alloc Ro
+        /ctrl/Err
+    ].
+        res = local (GlyphOutline Ro).empty
+        unwind defer res.deinit ()
+        sp = self.glyphSpan gid orelse return res
+        when sp.length >= 10.
+            res.x_min <- /refl/convert F32 (readI16BE self.data (sp.offset + 2))
+            res.y_min <- /refl/convert F32 (readI16BE self.data (sp.offset + 4))
+            res.x_max <- /refl/convert F32 (readI16BE self.data (sp.offset + 6))
+            res.y_max <- /refl/convert F32 (readI16BE self.data (sp.offset + 8))
+        pts = local (/mem/ArrayList Ro RawPoint).empty
+        defer pts.deinit ()
+        self.appendGlyphRecursive Ro gid Affine2D{} 0 @res.cmds @pts
+        res

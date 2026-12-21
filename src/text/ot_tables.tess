@@ -1,0 +1,376 @@
+;;; Zero-copy OpenType Layout table readers (`GDEF`, `ScriptList`, `FeatureList`, `LookupList`,
+;;; `Coverage`, `ClassDef`, and lookup-plan compilation) for `/slate/text`.
+
+types = ~/text/types
+ttf = ~/font/ttf
+
+;;; OpenType `GDEF` glyph class values.
+public gdef_unclassified : U16 = 0
+public gdef_base : U16 = 1
+public gdef_ligature : U16 = 2
+public gdef_mark : U16 = 3
+public gdef_component : U16 = 4
+
+;;; OpenType `LookupFlag` bit masks.
+public lf_right_to_left : U16 = 0x0001
+public lf_ignore_base : U16 = 0x0002
+public lf_ignore_ligatures : U16 = 0x0004
+public lf_ignore_marks : U16 = 0x0008
+public lf_use_mark_filtering_set : U16 = 0x0010
+public lf_mark_attachment_mask : U16 = 0xFF00
+
+;;; Parsed `GDEF` header offsets relative to the `GDEF` table slice.
+public GdefTable = fun R: Region -> Type. newtype struct {
+    ;;; Borrowed raw `GDEF` table bytes (empty when font lacks `GDEF`).
+    .data: ptr R slice U8
+    ;;; Byte offset of `GlyphClassDef` (`0` if absent).
+    .glyph_class_off: USize = 0
+    ;;; Byte offset of `MarkAttachClassDef` (`0` if absent).
+    .mark_attach_off: USize = 0
+    ;;; Byte offset of `MarkGlyphSetsDef` (`0` if absent, GDEF v1.2+).
+    .mark_glyph_sets_off: USize = 0
+} with
+    ;;; Empty `GDEF` view for fonts without a `GDEF` table.
+    empty = fun empty_slice: ptr R slice U8 -> Self.
+        Self{ .data = empty_slice }
+
+    ;;; Parse `GDEF` table header offsets from `data`.
+    parse = fun data: ptr R slice U8 -> Self with [/mem/Read R].
+        when data.len < 12. return Self{ .data = data[0 ..< 0] }
+        major = ttf/readU16BE data 0
+        minor = ttf/readU16BE data 2
+        when major != 1. return Self{ .data = data[0 ..< 0] }
+        gc_off = USize (ttf/readU16BE data 4)
+        ma_off = USize (ttf/readU16BE data 10)
+        mgs_off = if minor >= 2 and data.len >= 14. USize (ttf/readU16BE data 12) else USize 0
+        Self{
+            .data = data
+            .glyph_class_off = if gc_off < data.len. gc_off else 0
+            .mark_attach_off = if ma_off < data.len. ma_off else 0
+            .mark_glyph_sets_off = if mgs_off < data.len. mgs_off else 0
+        }
+
+    ;;; Return `true` when this font supplies a `GDEF` `GlyphClassDef`.
+    hasGlyphClasses = fun self: ptr $Rs Self -> Bool with [/mem/Read Rs].
+        self.glyph_class_off != 0
+
+    ;;; Look up the `GDEF` glyph class (`0..=4`) of `gid`.
+    glyphClass = fun self: ptr $Rs Self, gid: U32 -> U16 with [/mem/Read Rs, /mem/Read R].
+        when self.glyph_class_off == 0 or gid > 0xFFFF. return 0
+        classDefLookup self.data self.glyph_class_off (/instr/castWrap U16 gid)
+
+    ;;; Look up the `GDEF` mark attachment class (`0..=255`) of `gid`.
+    markAttachClass = fun self: ptr $Rs Self, gid: U32 -> U16 with [/mem/Read Rs, /mem/Read R].
+        when self.mark_attach_off == 0 or gid > 0xFFFF. return 0
+        classDefLookup self.data self.mark_attach_off (/instr/castWrap U16 gid)
+
+    ;;; Return `true` when `gid` belongs to `MarkGlyphSetsDef[set_idx]`.
+    inMarkGlyphSet = fun self: ptr $Rs Self, set_idx: U16, gid: U32 -> Bool
+        with [/mem/Read Rs, /mem/Read R].
+            when self.mark_glyph_sets_off == 0 or gid > 0xFFFF. return false
+            base = self.mark_glyph_sets_off
+            when base + 4 > self.data.len. return false
+            count = ttf/readU16BE self.data (base + 2)
+            when set_idx >= count. return false
+            cov_rel = USize (ttf/readU32BE self.data (base + 4 + USize set_idx * 4))
+            when cov_rel == 0 or base + cov_rel >= self.data.len. return false
+            coverageLookup self.data (base + cov_rel) (/instr/castWrap U16 gid) != null
+
+;;; Look up `gid` inside an OpenType `Coverage` table (Format 1 or Format 2) at `off`.
+public coverageLookup = fun data: ptr $R slice U8, off: USize, gid: U16 -> opt U16
+    with [/mem/Read R].
+        when off + 4 > data.len. return null
+        fmt = ttf/readU16BE data off
+        if fmt == 1.
+            cnt = USize (ttf/readU16BE data (off + 2))
+            when off + 4 + cnt * 2 > data.len. return null
+            lo = local USize 0
+            hi = local cnt
+            while lo < hi.
+                mid = lo + ((hi - lo) bshr 1)
+                g = ttf/readU16BE data (off + 4 + mid * 2)
+                if gid < g.
+                    hi <- mid
+                else if gid > g.
+                    lo <- mid + 1
+                else
+                    return /instr/castWrap U16 mid
+            null
+        else if fmt == 2.
+            cnt = USize (ttf/readU16BE data (off + 2))
+            when off + 4 + cnt * 6 > data.len. return null
+            lo = local USize 0
+            hi = local cnt
+            while lo < hi.
+                mid = lo + ((hi - lo) bshr 1)
+                rec = off + 4 + mid * 6
+                start_g = ttf/readU16BE data rec
+                end_g = ttf/readU16BE data (rec + 2)
+                if gid < start_g.
+                    hi <- mid
+                else if gid > end_g.
+                    lo <- mid + 1
+                else
+                    start_cov = ttf/readU16BE data (rec + 4)
+                    return start_cov + (gid - start_g)
+            null
+        else
+            null
+
+;;; Look up `gid` inside an OpenType `ClassDef` table (Format 1 or Format 2) at `off`.
+public classDefLookup = fun data: ptr $R slice U8, off: USize, gid: U16 -> U16
+    with [/mem/Read R].
+        when off + 4 > data.len. return 0
+        fmt = ttf/readU16BE data off
+        if fmt == 1.
+            when off + 6 > data.len. return 0
+            start_g = ttf/readU16BE data (off + 2)
+            cnt = USize (ttf/readU16BE data (off + 4))
+            when gid < start_g. return 0
+            idx = USize (gid - start_g)
+            when idx >= cnt or off + 6 + (idx + 1) * 2 > data.len. return 0
+            ttf/readU16BE data (off + 6 + idx * 2)
+        else if fmt == 2.
+            cnt = USize (ttf/readU16BE data (off + 2))
+            when off + 4 + cnt * 6 > data.len. return 0
+            lo = local USize 0
+            hi = local cnt
+            while lo < hi.
+                mid = lo + ((hi - lo) bshr 1)
+                rec = off + 4 + mid * 6
+                start_g = ttf/readU16BE data rec
+                end_g = ttf/readU16BE data (rec + 2)
+                if gid < start_g.
+                    hi <- mid
+                else if gid > end_g.
+                    lo <- mid + 1
+                else
+                    return ttf/readU16BE data (rec + 4)
+            0
+        else
+            0
+
+;;; Parsed `GSUB` or `GPOS` top-level table header offsets.
+public LayoutTable = fun R: Region -> Type. newtype struct {
+    ;;; Borrowed raw `GSUB` or `GPOS` bytes.
+    .data: ptr R slice U8
+    ;;; Byte offset of `ScriptList`.
+    .script_list_off: USize = 0
+    ;;; Byte offset of `FeatureList`.
+    .feature_list_off: USize = 0
+    ;;; Byte offset of `LookupList`.
+    .lookup_list_off: USize = 0
+    ;;; Number of lookups in `LookupList`.
+    .lookup_count: U16 = 0
+} with
+    ;;; Parse a `GSUB` or `GPOS` header from `data`.
+    parse = fun data: ptr R slice U8 -> opt Self with [/mem/Read R].
+        when data.len < 10. return null
+        major = ttf/readU16BE data 0
+        when major != 1. return null
+        sl_off = USize (ttf/readU16BE data 4)
+        fl_off = USize (ttf/readU16BE data 6)
+        ll_off = USize (ttf/readU16BE data 8)
+        when sl_off >= data.len or fl_off >= data.len or ll_off + 2 > data.len. return null
+        lcnt = ttf/readU16BE data ll_off
+        Self{
+            .data = data
+            .script_list_off = sl_off
+            .feature_list_off = fl_off
+            .lookup_list_off = ll_off
+            .lookup_count = lcnt
+        }
+
+    ;;; Return the byte offset of lookup `lookup_idx` inside `data`, or `null` if out of bounds.
+    lookupOffset = fun self: ptr $Rs Self, lookup_idx: U16 -> opt USize
+        with [/mem/Read Rs, /mem/Read R].
+            when lookup_idx >= self.lookup_count. return null
+            rec = self.lookup_list_off + 2 + USize lookup_idx * 2
+            when rec + 2 > self.data.len. return null
+            rel = USize (ttf/readU16BE self.data rec)
+            abs = self.lookup_list_off + rel
+            when abs + 6 > self.data.len. return null
+            abs
+
+    ;;; Find the best matching `ScriptTable` byte offset given prioritized script tags.
+    selectScript = fun
+        self: ptr $Rs Self
+        tags: ptr $Rt slice types/OtTag
+    -> opt struct { .offset: USize, .tag: types/OtTag } with [
+        /mem/Read Rs
+        /mem/Read R
+        /mem/Read Rt
+    ].
+        sl = self.script_list_off
+        when sl + 2 > self.data.len. return null
+        scnt = USize (ttf/readU16BE self.data sl)
+        when sl + 2 + scnt * 6 > self.data.len. return null
+
+        ti = local USize 0
+        while ti < tags.len.
+            want = tags[ti].raw ()
+            i = local USize 0
+            while i < scnt.
+                rec = sl + 2 + i * 6
+                t = ttf/readU32BE self.data rec
+                when t == want.
+                    rel = USize (ttf/readU16BE self.data (rec + 4))
+                    when sl + rel + 4 <= self.data.len.
+                        return { .offset = sl + rel, .tag = tags[ti] }
+                i <- i + 1
+            ti <- ti + 1
+
+        ;; Fallback to `latn` if `DFLT` was absent.
+        latn = (types/otTag "latn").raw ()
+        i = local USize 0
+        while i < scnt.
+            rec = sl + 2 + i * 6
+            when ttf/readU32BE self.data rec == latn.
+                rel = USize (ttf/readU16BE self.data (rec + 4))
+                when sl + rel + 4 <= self.data.len.
+                    return { .offset = sl + rel, .tag = types/otTag "latn" }
+            i <- i + 1
+        null
+
+    ;;; Select the `LangSys` byte offset within `script_off` matching `lang_tag` (or `defaultLangSys`).
+    selectLangSys = fun self: ptr $Rs Self, script_off: USize, lang_tag: types/OtTag -> opt USize
+        with [/mem/Read Rs, /mem/Read R].
+            when script_off + 4 > self.data.len. return null
+            def_rel = USize (ttf/readU16BE self.data script_off)
+            lcnt = USize (ttf/readU16BE self.data (script_off + 2))
+            when lang_tag != types/OtTag.none and script_off + 4 + lcnt * 6 <= self.data.len.
+                want = lang_tag.raw ()
+                i = local USize 0
+                while i < lcnt.
+                    rec = script_off + 4 + i * 6
+                    when ttf/readU32BE self.data rec == want.
+                        rel = USize (ttf/readU16BE self.data (rec + 4))
+                        when script_off + rel + 6 <= self.data.len.
+                            return script_off + rel
+                    i <- i + 1
+            when def_rel != 0 and script_off + def_rel + 6 <= self.data.len.
+                return script_off + def_rel
+            null
+
+;;; Compiled lookup entry pairing a lookup index with its activating glyph feature mask.
+public PlannedLookup = struct {
+    ;;; Lookup index inside `GSUB` or `GPOS` `LookupList`.
+    .lookup_idx: U16 = 0
+    ;;; Feature mask bit(s) required on the target glyph (`0` matches all glyphs unconditionally).
+    .mask: U32 = 0
+    ;;; True when lookup is globally active (mask `0` or global bit).
+    .auto_zwnj: Bool = true
+    ;;; True when lookup automatically skips ZWJ.
+    .auto_zwj: Bool = true
+}
+
+;;; Requested feature entry for `compileLookups`.
+public FeatureRequest = struct {
+    ;;; 4-byte OpenType feature tag.
+    .tag: types/OtTag = types/OtTag.none
+    ;;; Mask bit assigned to glyphs enabling this feature (`0` = global for all glyphs).
+    .mask: U32 = 0
+    ;;; True when this feature is enabled globally across the entire buffer.
+    .is_global: Bool = true
+}
+
+private sortPlannedLookups = fun buf: ptr $R slice PlannedLookup -> () with [/mem/ReadWrite R].
+    n = buf.len
+    when n <= 1. return
+    gap = local n bshr 1
+    while gap > 0.
+        i = local gap
+        while i < n.
+            tmp = buf[i]
+            j = local i
+            while j >= gap and buf[j - gap].lookup_idx > tmp.lookup_idx.
+                buf[j] <- buf[j - gap]
+                j <- j - gap
+            buf[j] <- tmp
+            i <- i + 1
+        gap <- gap bshr 1
+
+;;; Collect and deduplicate sorted `PlannedLookup`s for `features` within `lang_sys_off`.
+public compileLookups = fun
+    R: Region
+    tbl: ptr $Rt (LayoutTable $Rsrc)
+    lang_sys_off: USize
+    features: ptr $Rf slice FeatureRequest
+    include_required: Bool
+-> /mem/ArrayList R PlannedLookup with [
+    /mem/Read Rt
+    /mem/Read Rsrc
+    /mem/Read Rf
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R PlannedLookup).empty
+    unwind defer out.deinit ()
+    data = tbl.data
+    when lang_sys_off + 6 > data.len. return out
+
+    fl = tbl.feature_list_off
+    when fl + 2 > data.len. return out
+    fcnt = ttf/readU16BE data fl
+
+    req_fidx = ttf/readU16BE data (lang_sys_off + 2)
+    fidx_cnt = USize (ttf/readU16BE data (lang_sys_off + 4))
+    when lang_sys_off + 6 + fidx_cnt * 2 > data.len. return out
+
+    addFeatureLookups = fun
+        fidx: U16
+        mask: U32
+        dst: ptr $Rd (/mem/ArrayList R PlannedLookup)
+    -> () with [/mem/Read Rsrc, /mem/ReadWrite Rd, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        when fidx >= fcnt. return
+        frec = fl + 2 + USize fidx * 6
+        when frec + 6 > data.len. return
+        ftbl = fl + USize (ttf/readU16BE data (frec + 4))
+        when ftbl + 4 > data.len. return
+        lcnt = USize (ttf/readU16BE data (ftbl + 2))
+        when ftbl + 4 + lcnt * 2 > data.len. return
+        li = local USize 0
+        while li < lcnt.
+            lidx = ttf/readU16BE data (ftbl + 4 + li * 2)
+            dst.append PlannedLookup{ .lookup_idx = lidx, .mask = mask }
+            li <- li + 1
+
+    when include_required and req_fidx != 0xFFFF.
+        addFeatureLookups req_fidx 0 @out
+
+    fi = local USize 0
+    while fi < fidx_cnt.
+        fidx = ttf/readU16BE data (lang_sys_off + 6 + fi * 2)
+        when fidx < fcnt.
+            frec = fl + 2 + USize fidx * 6
+            when frec + 6 <= data.len.
+                ftag = ttf/readU32BE data frec
+                ri = local USize 0
+                while ri < features.len.
+                    when features[ri].tag.raw () == ftag.
+                        m = if features[ri].is_global. U32 0 else features[ri].mask
+                        addFeatureLookups fidx m @out
+                    ri <- ri + 1
+        fi <- fi + 1
+
+    ;; Sort by lookup_idx and coalesce duplicate lookup indices by OR-ing masks (0 = unconditional).
+    sl = out.slice ()
+    when sl.len <= 1. return out
+    sortPlannedLookups sl
+
+    w = local USize 0
+    i = local USize 0
+    while i < sl.len.
+        cur = local sl[i]
+        i <- i + 1
+        while i < sl.len and sl[i].lookup_idx == cur.lookup_idx.
+            if cur.mask == 0 or sl[i].mask == 0.
+                cur.mask <- 0
+            else
+                cur.mask <- cur.mask bor sl[i].mask
+            i <- i + 1
+        sl[w] <- cur
+        w <- w + 1
+    out.truncate w
+    out

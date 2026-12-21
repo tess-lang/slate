@@ -1,0 +1,14 @@
+;;; Root entry point of the standalone freestanding `slate` UI framework.
+;;;
+;;; Re-exports `/slate/text` (Unicode UAX #9 BiDi, UAX #14 Line Breaking, UAX #24 Script
+;;; Itemization, and pure-Tess OpenType GDEF/GSUB/GPOS complex script shaping) and
+;;; `/slate/font` (TrueType/OpenType parser, analytical scanline rasterizer, skyline
+;;; glyph atlas, baked bitmap/SDF fonts, and embedded default font).
+
+;;; Semantic version string of the `slate` package.
+public slate_version : ptr 'Constant slice U8 = "0.5.0"
+
+;;; Unicode layout algorithms and pure-Tess OpenType complex script shaping module.
+public text = ~/text
+;;; Pure-Tess TrueType/OpenType parser, scanline rasterizer, and glyph atlas module.
+public font = ~/font

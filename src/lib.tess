@@ -1,14 +1,21 @@
 ;;; Root entry point of the standalone freestanding `slate` UI framework.
 ;;;
-;;; Re-exports `/slate/text` (Unicode UAX #9 BiDi, UAX #14 Line Breaking, UAX #24 Script
-;;; Itemization, and pure-Tess OpenType GDEF/GSUB/GPOS complex script shaping) and
-;;; `/slate/font` (TrueType/OpenType parser, analytical scanline rasterizer, skyline
-;;; glyph atlas, baked bitmap/SDF fonts, and embedded default font).
+;;; Re-exports `/slate/core` (6-pass layout solver, single-class `StyleSheet`, BiDi inline flow,
+;;; floating elements, `effect Ui`, `UiContext`), `/slate/text` (Unicode UAX #9 BiDi, UAX #14
+;;; Line Breaking, UAX #24 Script Itemization, and pure-Tess OpenType GDEF/GSUB/GPOS shaping),
+;;; `/slate/font` (TrueType/OpenType parser, analytical scanline rasterizer, skyline glyph atlas,
+;;; baked bitmap/SDF fonts, and embedded default font), and `/slate/testing` (headless driver).
 
 ;;; Semantic version string of the `slate` package.
 public slate_version : ptr 'Constant slice U8 = "0.5.0"
 
+;;; Immediate-mode UI core engine, 6-pass layout solver, and `StyleSheet` module.
+public core = ~/core
+;;; Layered starter widget kit built strictly on `/slate/core`.
+public widgets = ~/widgets
 ;;; Unicode layout algorithms and pure-Tess OpenType complex script shaping module.
 public text = ~/text
 ;;; Pure-Tess TrueType/OpenType parser, scanline rasterizer, and glyph atlas module.
 public font = ~/font
+;;; Freestanding headless testing harness and deterministic monospace `TextShaper`.
+public testing = ~/testing

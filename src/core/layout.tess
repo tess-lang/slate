@@ -1,0 +1,1371 @@
+;;; 6-pass deterministic layout solver: logical LTR/RTL flex, flex-wrap, rich BiDi inline flow,
+;;; Clay-style floating roots (logical/physical anchors, collision flip/clamp, z-sort, modal
+;;; backdrops & focus trapping), scroll clamping, hit-test indexing, and RenderCommand emission.
+
+t = ~/core/types
+inp = ~/core/input
+cmds = ~/core/commands
+state_mod = ~/core/state
+arena_mod = ~/core/arena
+inline_mod = ~/core/inline
+
+private clampBounds = fun v: F32, b: t/SizeBounds -> F32.
+    /math/clamp v b.min b.max
+
+private axisBounds = fun ax: t/AxisSize -> t/SizeBounds.
+    match ax.
+        .fit b => b
+        .grow g => g.bounds
+        .fixed px => t/SizeBounds{ .min = px, .max = px }
+        .percent p => p.bounds
+
+private isGrowAxis = fun ax: t/AxisSize -> Bool.
+    match ax.
+        .grow _ => true
+        _ => false
+
+private growWeightOf = fun ax: t/AxisSize -> F32.
+    match ax.
+        .grow g => if g.weight > 0.0. g.weight else 1.0
+        _ => 0.0
+
+private isRowMode = fun mode: t/LayoutMode -> Bool.
+    mode == .row or mode == .row_ltr or mode == .row_rtl
+
+private isRowReversed = fun mode: t/LayoutMode, dir: t/ResolvedDirection -> Bool.
+    mode == .row_rtl or (mode == .row and dir == .rtl)
+
+;;; Build iterative pre-order and post-order traversal slices for a subtree rooted at `root_idx`.
+private buildSubtreeOrders = fun
+    arena: ptr $Ra (arena_mod/FrameArena $R)
+    root_idx: U32
+    pre_out: ptr $Rp (/mem/ArrayList R U32)
+    post_out: ptr $Pq (/mem/ArrayList R U32)
+-> () with [
+    /mem/ReadWrite Ra
+    /mem/ReadWrite Rp
+    /mem/ReadWrite Pq
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    pre_out.clear ()
+    post_out.clear ()
+    arena.dfs_stack.clear ()
+    arena.dfs_stack.append root_idx
+
+    ;; Iterative pre-order walk: push children in reverse sibling order onto `dfs_stack`.
+    while arena.dfs_stack.len () > 0.
+        n_idx = arena.dfs_stack.pop () orelse break
+        pre_out.append n_idx
+        ;; Collect direct children in order, then push reversed so first_child pops first.
+        arena.scratch_children.clear ()
+        c = local (arena.nodes.slice ())[USize n_idx].first_child
+        while c != arena_mod/no_idx.
+            cn = @(arena.nodes.slice ())[USize c]
+            unless cn.is_floating.
+                arena.scratch_children.append c
+            c <- cn.next_sibling
+        k = local arena.scratch_children.len ()
+        while k > 0.
+            k <- k - 1
+            arena.dfs_stack.append ((arena.scratch_children.slice ())[k])
+
+    ;; Post-order is the exact reverse of a right-to-left pre-order; reverse `pre_out` after reversing sibling order.
+    ;; Equivalently, emit children before parent via a two-phase marker (MSB = expanded).
+    arena.dfs_stack.clear ()
+    arena.dfs_stack.append root_idx
+    while arena.dfs_stack.len () > 0.
+        raw = arena.dfs_stack.pop () orelse break
+        if raw band 0x8000_0000 != 0.
+            post_out.append (raw band 0x7FFF_FFFF)
+        else
+            arena.dfs_stack.append (raw bor 0x8000_0000)
+            arena.scratch_children.clear ()
+            c = local (arena.nodes.slice ())[USize raw].first_child
+            while c != arena_mod/no_idx.
+                cn = @(arena.nodes.slice ())[USize c]
+                unless cn.is_floating.
+                    arena.scratch_children.append c
+                c <- cn.next_sibling
+            k = local arena.scratch_children.len ()
+            while k > 0.
+                k <- k - 1
+                arena.dfs_stack.append ((arena.scratch_children.slice ())[k])
+
+;;; Compute Pass 1 `fit_w` and `min_w` for a single node (children already computed in post-order).
+private computeNodeFitX = fun
+    R: Region
+    arena: ptr $Ra (arena_mod/FrameArena R)
+    n_idx: U32
+-> () with [/mem/ReadWrite Ra, /mem/ReadWrite R, /mem/Alloc R, t/TextShaper, /ctrl/Err].
+    nd_p = @(arena.nodes.slice ())[USize n_idx]
+    pad_x = nd_p.style.padding.horizontal ()
+    para_i = nd_p.para_idx
+    nd_layout = nd_p.layout
+    nd_wrap = nd_p.wrap
+    nd_gap = nd_p.style.gap
+    first_ch = nd_p.first_child
+
+    when para_i != arena_mod/no_idx.
+        inline_mod/measureInlineParagraph R arena para_i
+        p = @(arena.inline_paras.slice ())[USize para_i]
+        raw_fit = p.fit_w + pad_x
+        raw_min = p.min_w + pad_x
+        nd = @(arena.nodes.slice ())[USize n_idx]
+        nd.content_w <- p.fit_w
+        nd.direction <- p.resolved_dir
+        match nd.sizing.width.
+            .fixed px => do
+                nd.fit_w <- px
+                nd.min_w <- px
+            .fit b => do
+                nd.fit_w <- clampBounds raw_fit b
+                nd.min_w <- clampBounds raw_min b
+            .grow g => do
+                nd.fit_w <- clampBounds raw_fit g.bounds
+                nd.min_w <- /math/max g.bounds.min (/math/min raw_min g.bounds.max)
+            .percent pc => do
+                nd.fit_w <- clampBounds raw_fit pc.bounds
+                nd.min_w <- pc.bounds.min
+        return
+
+    content_fit = local F32 0.0
+    content_min = local F32 0.0
+    child_n = local U32 0
+    c = local first_ch
+    while c != arena_mod/no_idx.
+        cn = @(arena.nodes.slice ())[USize c]
+        unless cn.is_floating.
+            if isRowMode nd_layout.
+                content_fit <- content_fit + cn.fit_w
+                if nd_wrap.
+                    content_min <- /math/max content_min cn.min_w
+                else
+                    content_min <- content_min + cn.min_w
+            else
+                content_fit <- /math/max content_fit cn.fit_w
+                content_min <- /math/max content_min cn.min_w
+            child_n <- child_n + 1
+        c <- cn.next_sibling
+
+    when isRowMode nd_layout and child_n > 1.
+        gaps = nd_gap * /refl/convert F32 (child_n - 1)
+        content_fit <- content_fit + gaps
+        unless nd_wrap.
+            content_min <- content_min + gaps
+
+    raw_fit = content_fit + pad_x
+    raw_min = content_min + pad_x
+    nd = @(arena.nodes.slice ())[USize n_idx]
+    nd.content_w <- content_fit
+    match nd.sizing.width.
+        .fixed px => do
+            nd.fit_w <- px
+            nd.min_w <- px
+        .fit b => do
+            nd.fit_w <- clampBounds raw_fit b
+            nd.min_w <- clampBounds raw_min b
+        .grow g => do
+            nd.fit_w <- clampBounds raw_fit g.bounds
+            nd.min_w <- /math/max g.bounds.min (/math/min raw_min g.bounds.max)
+        .percent pc => do
+            nd.fit_w <- clampBounds raw_fit pc.bounds
+            nd.min_w <- pc.bounds.min
+
+;;; Distribute available main-axis extent `avail` across child slice `children` (Clay iterative grow/shrink).
+private distributeMainAxis = fun
+    arena: ptr $Ra (arena_mod/FrameArena $R)
+    children: ptr $Rc slice U32
+    avail: F32
+    gap: F32
+    is_x: Bool
+-> () with [/mem/ReadWrite Ra, /mem/ReadWrite R, /mem/Alloc R, /mem/Read Rc, /ctrl/Err].
+    n = children.len
+    when n == 0. return
+    total_gaps = if n > 1. gap * /refl/convert F32 (n - 1) else F32 0.0
+    net_avail = /math/max (F32 0.0) (avail - total_gaps)
+
+    arena.scratch_sizes.clear ()
+    arena.scratch_locked.clear ()
+    sum_init = local F32 0.0
+
+    i = local USize 0
+    while i < n.
+        cn = @(arena.nodes.slice ())[USize children[i]]
+        ax = if is_x. cn.sizing.width else cn.sizing.height
+        fit_v = if is_x. cn.fit_w else cn.fit_h
+        init_v = match ax.
+            .fixed px => px
+            .percent pc => clampBounds (net_avail * pc.fraction) pc.bounds
+            .fit b => clampBounds fit_v b
+            .grow g => clampBounds fit_v g.bounds
+        arena.scratch_sizes.append init_v
+        arena.scratch_locked.append (U8 0)
+        sum_init <- sum_init + init_v
+        i <- i + 1
+
+    sizes = arena.scratch_sizes.slice ()
+    locked = arena.scratch_locked.slice ()
+    remaining = local net_avail - sum_init
+
+    ;; Grow phase: iteratively distribute positive surplus across `.grow` children weighted by `.weight`.
+    when remaining > 0.001.
+        iter = local U32 0
+        while remaining > 0.001 and iter < 16.
+            total_w = local F32 0.0
+            i <- 0
+            while i < n.
+                when locked[i] == 0.
+                    cn = @(arena.nodes.slice ())[USize children[i]]
+                    ax = if is_x. cn.sizing.width else cn.sizing.height
+                    when isGrowAxis ax.
+                        total_w <- total_w + growWeightOf ax
+                i <- i + 1
+            when total_w <= 0.0001. break
+
+            clamped_any = local false
+            distributed = local F32 0.0
+            i <- 0
+            while i < n.
+                when locked[i] == 0.
+                    cn = @(arena.nodes.slice ())[USize children[i]]
+                    ax = if is_x. cn.sizing.width else cn.sizing.height
+                    when isGrowAxis ax.
+                        w = growWeightOf ax
+                        share = remaining * (w / total_w)
+                        b = axisBounds ax
+                        cand = sizes[i] + share
+                        if cand >= b.max.
+                            delta = /math/max (F32 0.0) (b.max - sizes[i])
+                            sizes[i] <- b.max
+                            locked[i] <- 1
+                            distributed <- distributed + delta
+                            clamped_any <- true
+                        else
+                            sizes[i] <- cand
+                            distributed <- distributed + share
+                i <- i + 1
+            remaining <- remaining - distributed
+            unless clamped_any. break
+            iter <- iter + 1
+
+    ;; Shrink phase: iteratively shrink flexible children down to `min_v` / `bounds.min`.
+    when remaining < -0.001.
+        deficit = local -remaining
+        iter = local U32 0
+        while deficit > 0.001 and iter < 16.
+            shrinkable = local F32 0.0
+            i <- 0
+            while i < n.
+                when locked[i] == 0.
+                    cn = @(arena.nodes.slice ())[USize children[i]]
+                    ax = if is_x. cn.sizing.width else cn.sizing.height
+                    min_v = if is_x. cn.min_w else cn.min_h
+                    can_shrink = match ax.
+                        .fixed _ => false
+                        .percent pc => sizes[i] > pc.bounds.min + 0.001
+                        .fit b => sizes[i] > /math/max b.min min_v + 0.001
+                        .grow g => sizes[i] > g.bounds.min + 0.001
+                    if can_shrink.
+                        floor_v = match ax.
+                            .grow g => g.bounds.min
+                            .percent pc => pc.bounds.min
+                            _ => /math/max (axisBounds ax).min min_v
+                        shrinkable <- shrinkable + (sizes[i] - floor_v)
+                    else
+                        locked[i] <- 1
+                i <- i + 1
+            when shrinkable <= 0.0001. break
+
+            clamped_any = local false
+            recovered = local F32 0.0
+            i <- 0
+            while i < n.
+                when locked[i] == 0.
+                    cn = @(arena.nodes.slice ())[USize children[i]]
+                    ax = if is_x. cn.sizing.width else cn.sizing.height
+                    min_v = if is_x. cn.min_w else cn.min_h
+                    floor_v = match ax.
+                        .grow g => g.bounds.min
+                        .percent pc => pc.bounds.min
+                        _ => /math/max (axisBounds ax).min min_v
+                    room = sizes[i] - floor_v
+                    cut = deficit * (room / shrinkable)
+                    if cut >= room.
+                        sizes[i] <- floor_v
+                        locked[i] <- 1
+                        recovered <- recovered + room
+                        clamped_any <- true
+                    else
+                        sizes[i] <- sizes[i] - cut
+                        recovered <- recovered + cut
+                i <- i + 1
+            deficit <- deficit - recovered
+            unless clamped_any. break
+            iter <- iter + 1
+
+    i <- 0
+    while i < n.
+        nd = @(arena.nodes.slice ())[USize children[i]]
+        if is_x.
+            nd.resolved_w <- /math/max (F32 0.0) sizes[i]
+        else
+            nd.resolved_h <- /math/max (F32 0.0) sizes[i]
+        i <- i + 1
+
+;;; Resolve a single child's cross-axis extent against container inner extent `avail`.
+private resolveCrossExtent = fun
+    ax: t/AxisSize
+    fit_v: F32
+    avail: F32
+    stretch: Bool
+-> F32.
+    v = match ax.
+        .fixed px => px
+        .percent pc => clampBounds (avail * pc.fraction) pc.bounds
+        .grow g => clampBounds avail g.bounds
+        .fit b => if stretch. clampBounds avail b else clampBounds (/math/min fit_v avail) b
+    /math/max (F32 0.0) v
+
+;;; Pass 2: resolve horizontal width for a container's direct children given parent's final `resolved_w`.
+private resolveChildrenX = fun
+    arena: ptr $Ra (arena_mod/FrameArena $R)
+    p_idx: U32
+-> () with [/mem/ReadWrite Ra, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    pn = @(arena.nodes.slice ())[USize p_idx]
+    inner_w = /math/max (F32 0.0) (pn.resolved_w - pn.style.padding.horizontal ())
+
+    arena.scratch_children.clear ()
+    c = local pn.first_child
+    while c != arena_mod/no_idx.
+        cn = @(arena.nodes.slice ())[USize c]
+        unless cn.is_floating.
+            arena.scratch_children.append c
+        c <- cn.next_sibling
+
+    n = arena.scratch_children.len ()
+    when n == 0. return
+
+    if isRowMode pn.layout and not pn.wrap.
+        ;; Copy child slice into a tiny local index list because `distributeMainAxis` uses `scratch_sizes`.
+        ;; Note: `distributeMainAxis` does not touch `scratch_children`, so borrowing its slice is safe.
+        ch_sl = arena.scratch_children.slice ()
+        ;; For horizontally scrollable rows, allow content to keep its natural width without shrinking.
+        avail_for_row = if pn.clip.scroll_x. /math/max inner_w pn.content_w else inner_w
+        distributeMainAxis arena ch_sl avail_for_row pn.style.gap true
+    else if isRowMode pn.layout and pn.wrap.
+        ;; Flex-wrap children resolve initial width here; per-line grow/shrink runs in Pass 3.
+        i = local USize 0
+        while i < n.
+            ci = (arena.scratch_children.slice ())[i]
+            cn = @(arena.nodes.slice ())[USize ci]
+            cn.resolved_w <- match cn.sizing.width.
+                .fixed px => px
+                .percent pc => clampBounds (inner_w * pc.fraction) pc.bounds
+                .fit b => clampBounds (/math/min cn.fit_w inner_w) b
+                .grow g => clampBounds (/math/min cn.fit_w inner_w) g.bounds
+            i <- i + 1
+    else if pn.layout == .inline_flow.
+        ;; Inline-block children inside `.inline_flow` resolve width against paragraph inner width.
+        i = local USize 0
+        while i < n.
+            ci = (arena.scratch_children.slice ())[i]
+            cn = @(arena.nodes.slice ())[USize ci]
+            cn.resolved_w <- match cn.sizing.width.
+                .fixed px => px
+                .percent pc => clampBounds (inner_w * pc.fraction) pc.bounds
+                .grow g => clampBounds (/math/min cn.fit_w inner_w) g.bounds
+                .fit b => clampBounds (/math/min cn.fit_w inner_w) b
+            i <- i + 1
+    else
+        ;; `.col` cross-axis X resolution.
+        stretch = pn.align_items == .stretch
+        i = local USize 0
+        while i < n.
+            ci = (arena.scratch_children.slice ())[i]
+            cn = @(arena.nodes.slice ())[USize ci]
+            cn.resolved_w <- resolveCrossExtent cn.sizing.width cn.fit_w inner_w stretch
+            i <- i + 1
+
+;;; Compute Pass 4 `fit_h`, `min_h`, and `baseline` for a single node (children already computed).
+private computeNodeFitY = fun
+    arena: ptr $Ra (arena_mod/FrameArena $R)
+    n_idx: U32
+-> () with [/mem/ReadWrite Ra, /mem/ReadWrite R].
+    nd_copy = @(arena.nodes.slice ())[USize n_idx]
+    pad_y = nd_copy.style.padding.vertical ()
+    pad_top = nd_copy.style.padding.block_start
+
+    content_h = local F32 0.0
+    content_min_h = local F32 0.0
+    bl = local F32 0.0
+
+    if nd_copy.para_idx != arena_mod/no_idx.
+        p = (arena.inline_paras.slice ())[USize nd_copy.para_idx]
+        content_h <- p.total_h
+        content_min_h <- p.total_h
+        bl <- pad_top + p.first_baseline
+    else if isRowMode nd_copy.layout and nd_copy.wrap.
+        ;; Sum cross heights of each Pass 3 `FlexLine`.
+        fl_s = USize nd_copy.flex_line_start
+        fl_e = fl_s + USize nd_copy.flex_line_count
+        li = local fl_s
+        while li < fl_e.
+            fl = @(arena.flex_lines.slice ())[li]
+            line_h = local F32 0.0
+            ci = local USize fl.child_start
+            ci_end = ci + USize fl.child_count
+            while ci < ci_end.
+                cn = @(arena.nodes.slice ())[USize (arena.flex_line_children.slice ())[ci]]
+                line_h <- /math/max line_h cn.fit_h
+                when li == fl_s and cn.baseline > bl. bl <- pad_top + cn.baseline
+                ci <- ci + 1
+            fl.cross_size <- line_h
+            content_h <- content_h + line_h
+            li <- li + 1
+        when nd_copy.flex_line_count > 1.
+            content_h <- content_h + nd_copy.style.cross_gap * /refl/convert F32 (nd_copy.flex_line_count - 1)
+        content_min_h <- content_h
+    else if isRowMode nd_copy.layout.
+        c = local nd_copy.first_child
+        while c != arena_mod/no_idx.
+            cn = @(arena.nodes.slice ())[USize c]
+            unless cn.is_floating.
+                content_h <- /math/max content_h cn.fit_h
+                content_min_h <- /math/max content_min_h cn.min_h
+                when cn.baseline > 0.0 and bl == 0.0. bl <- pad_top + cn.baseline
+            c <- cn.next_sibling
+    else
+        ;; `.col` vertical stacking.
+        cnt = local U32 0
+        c = local nd_copy.first_child
+        while c != arena_mod/no_idx.
+            cn = @(arena.nodes.slice ())[USize c]
+            unless cn.is_floating.
+                content_h <- content_h + cn.fit_h
+                content_min_h <- content_min_h + cn.min_h
+                when cnt == 0 and cn.baseline > 0.0. bl <- pad_top + cn.baseline
+                cnt <- cnt + 1
+            c <- cn.next_sibling
+        when cnt > 1.
+            gaps = nd_copy.style.gap * /refl/convert F32 (cnt - 1)
+            content_h <- content_h + gaps
+            content_min_h <- content_min_h + gaps
+
+    raw_fit = local content_h + pad_y
+    raw_min = local content_min_h + pad_y
+
+    ;; Apply optional `aspect_ratio` (`width / height`) when height is `.fit`.
+    when nd_copy.aspect_ratio is val ar, ar > 0.0001.
+        match nd_copy.sizing.height.
+            .fit _ => do
+                ar_h = nd_copy.resolved_w / ar
+                raw_fit <- ar_h
+                raw_min <- ar_h
+            _ => ()
+
+    nd = @(arena.nodes.slice ())[USize n_idx]
+    nd.content_h <- content_h
+    match nd.sizing.height.
+        .fixed px => do
+            nd.fit_h <- px
+            nd.min_h <- px
+        .fit b => do
+            nd.fit_h <- clampBounds raw_fit b
+            nd.min_h <- clampBounds raw_min b
+        .grow g => do
+            nd.fit_h <- clampBounds raw_fit g.bounds
+            nd.min_h <- /math/max g.bounds.min (/math/min raw_min g.bounds.max)
+        .percent pc => do
+            nd.fit_h <- clampBounds raw_fit pc.bounds
+            nd.min_h <- pc.bounds.min
+    nd.baseline <- if bl > 0.0. bl else nd.fit_h * 0.8
+
+;;; Pass 3: partition wrapping flex containers into `FlexLine`s and lay out inline paragraphs.
+private runPass3ForSubtree = fun
+    R: Region
+    arena: ptr $Ra (arena_mod/FrameArena R)
+    pre: ptr $Rp slice U32
+-> () with [
+    /mem/ReadWrite Ra
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/Read Rp
+    t/TextShaper
+    /ctrl/Err
+].
+    i = local USize 0
+    while i < pre.len.
+        n_idx = pre[i]
+        nd = @(arena.nodes.slice ())[USize n_idx]
+        inner_w = /math/max (F32 0.0) (nd.resolved_w - nd.style.padding.horizontal ())
+
+        if nd.para_idx != arena_mod/no_idx.
+            ;; First ensure any `inline_block` child subtrees have final wrapped heights & baselines.
+            c = local nd.first_child
+            while c != arena_mod/no_idx.
+                cn = @(arena.nodes.slice ())[USize c]
+                when cn.is_inline_block.
+                    sub_pre = local (/mem/ArrayList R U32).empty
+                    defer sub_pre.deinit ()
+                    sub_post = local (/mem/ArrayList R U32).empty
+                    defer sub_post.deinit ()
+                    buildSubtreeOrders arena c @sub_pre @sub_post
+                    runPass3ForSubtree R arena (sub_pre.slice ())
+                    pi = local USize 0
+                    while pi < sub_post.len ().
+                        computeNodeFitY arena ((sub_post.slice ())[pi])
+                        pi <- pi + 1
+                    ib_root = @(arena.nodes.slice ())[USize c]
+                    ib_root.resolved_h <- ib_root.fit_h
+                    ;; Resolve inner Y of the inline-block's children so multi-child inline-blocks size accurately.
+                    pi2 = local USize 0
+                    while pi2 < sub_pre.len ().
+                        resolveChildrenY arena ((sub_pre.slice ())[pi2])
+                        pi2 <- pi2 + 1
+                c <- cn.next_sibling
+            inline_mod/layoutInlineParagraph R arena nd.para_idx inner_w
+        else if isRowMode nd.layout and nd.wrap.
+            ;; Partition children into horizontal `FlexLine`s and run per-line grow/shrink.
+            fl_start = /instr/castWrap U32 (arena.flex_lines.len ())
+            line_ch_start = local /instr/castWrap U32 (arena.flex_line_children.len ())
+            line_ch_cnt = local U32 0
+            line_w = local F32 0.0
+            gap = nd.style.gap
+
+            c = local nd.first_child
+            while c != arena_mod/no_idx.
+                cn = @(arena.nodes.slice ())[USize c]
+                unless cn.is_floating.
+                    add_w = if line_ch_cnt == 0. cn.resolved_w else gap + cn.resolved_w
+                    when line_ch_cnt > 0 and line_w + add_w > inner_w + 0.001.
+                        arena.flex_lines.append arena_mod/FlexLine{
+                            .child_start = line_ch_start
+                            .child_count = line_ch_cnt
+                            .main_size = line_w
+                        }
+                        line_ch_start <- /instr/castWrap U32 (arena.flex_line_children.len ())
+                        line_ch_cnt <- 0
+                        line_w <- 0.0
+                    arena.flex_line_children.append c
+                    line_w <- if line_ch_cnt == 0. cn.resolved_w else line_w + gap + cn.resolved_w
+                    line_ch_cnt <- line_ch_cnt + 1
+                c <- cn.next_sibling
+
+            when line_ch_cnt > 0.
+                arena.flex_lines.append arena_mod/FlexLine{
+                    .child_start = line_ch_start
+                    .child_count = line_ch_cnt
+                    .main_size = line_w
+                }
+
+            fl_cnt = /instr/castWrap U32 (arena.flex_lines.len ()) - fl_start
+            nd_mut = @(arena.nodes.slice ())[USize n_idx]
+            nd_mut.flex_line_start <- fl_start
+            nd_mut.flex_line_count <- fl_cnt
+
+            ;; Run per-line main-axis grow/shrink across each FlexLine and refresh child widths.
+            li = local USize fl_start
+            while li < USize fl_start + USize fl_cnt.
+                fl = (arena.flex_lines.slice ())[li]
+                ch_s = USize fl.child_start
+                ch_e = ch_s + USize fl.child_count
+                ;; Copy line children into `scratch_children` so we can borrow slice cleanly.
+                arena.scratch_children.clear ()
+                arena.scratch_children.appendSlice ((arena.flex_line_children.slice ())[ch_s ..< ch_e])
+                distributeMainAxis arena (arena.scratch_children.slice ()) inner_w gap true
+                ;; Recompute line main_size and propagate resolved widths to each child's descendants.
+                mw = local F32 0.0
+                ci = local USize 0
+                while ci < arena.scratch_children.len ().
+                    c_id = (arena.scratch_children.slice ())[ci]
+                    mw <- mw + (arena.nodes.slice ())[USize c_id].resolved_w
+                    when ci > 0. mw <- mw + gap
+                    resolveChildrenX arena c_id
+                    ci <- ci + 1
+                (arena.flex_lines.slice ())[li].main_size <- mw
+                li <- li + 1
+        else
+            ()
+        i <- i + 1
+
+;;; Pass 5: resolve vertical height for a container's direct children given parent's final `resolved_h`.
+private resolveChildrenY = fun
+    arena: ptr $Ra (arena_mod/FrameArena $R)
+    p_idx: U32
+-> () with [/mem/ReadWrite Ra, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    pn = @(arena.nodes.slice ())[USize p_idx]
+    inner_h = /math/max (F32 0.0) (pn.resolved_h - pn.style.padding.vertical ())
+
+    when pn.layout == .inline_flow. return
+
+    arena.scratch_children.clear ()
+    c = local pn.first_child
+    while c != arena_mod/no_idx.
+        cn = @(arena.nodes.slice ())[USize c]
+        unless cn.is_floating.
+            arena.scratch_children.append c
+        c <- cn.next_sibling
+
+    n = arena.scratch_children.len ()
+    when n == 0. return
+
+    if pn.layout == .col.
+        avail_for_col = if pn.clip.scroll_y. /math/max inner_h pn.content_h else inner_h
+        distributeMainAxis arena (arena.scratch_children.slice ()) avail_for_col pn.style.gap false
+    else if isRowMode pn.layout and pn.wrap.
+        stretch = pn.align_items == .stretch
+        fl_s = USize pn.flex_line_start
+        fl_e = fl_s + USize pn.flex_line_count
+        li = local fl_s
+        while li < fl_e.
+            fl = (arena.flex_lines.slice ())[li]
+            ci = local USize fl.child_start
+            ci_end = ci + USize fl.child_count
+            while ci < ci_end.
+                c_idx = (arena.flex_line_children.slice ())[ci]
+                cn = @(arena.nodes.slice ())[USize c_idx]
+                cn.resolved_h <- resolveCrossExtent cn.sizing.height cn.fit_h fl.cross_size stretch
+                ci <- ci + 1
+            li <- li + 1
+    else
+        ;; Non-wrapping `.row*` cross-axis Y resolution.
+        stretch = pn.align_items == .stretch
+        i = local USize 0
+        while i < n.
+            ci = (arena.scratch_children.slice ())[i]
+            cn = @(arena.nodes.slice ())[USize ci]
+            cn.resolved_h <- resolveCrossExtent cn.sizing.height cn.fit_h inner_h stretch
+            i <- i + 1
+
+;;; Measure actual content extent and clamp persisted scroll offsets for scrollable containers.
+private updateScrollContainer = fun
+    arena: ptr $Ra (arena_mod/FrameArena $R)
+    store: ptr $Rs (state_mod/StateStore R)
+    n_idx: U32
+-> () with [/mem/ReadWrite Ra, /mem/ReadWrite Rs, /mem/ReadWrite R].
+    nd = @(arena.nodes.slice ())[USize n_idx]
+    when not nd.clip.scroll_x and not nd.clip.scroll_y. return
+
+    pad_x = nd.style.padding.horizontal ()
+    pad_y = nd.style.padding.vertical ()
+    inner_w = /math/max (F32 0.0) (nd.resolved_w - pad_x)
+    inner_h = /math/max (F32 0.0) (nd.resolved_h - pad_y)
+    cw = nd.content_w
+    ch = nd.content_h
+
+    max_sx = if nd.clip.scroll_x. /math/max (F32 0.0) (cw - inner_w) else F32 0.0
+    max_sy = if nd.clip.scroll_y. /math/max (F32 0.0) (ch - inner_h) else F32 0.0
+
+    sx = local F32 0.0
+    sy = local F32 0.0
+    when store.elements.getPtr nd.id is val ep.
+        sx <- /math/clamp ep.scroll_x (F32 0.0) max_sx
+        sy <- /math/clamp ep.scroll_y (F32 0.0) max_sy
+        ep.scroll_x <- sx
+        ep.scroll_y <- sy
+        ep.content_w <- cw
+        ep.content_h <- ch
+
+    nd.scroll_x <- sx
+    nd.scroll_y <- sy
+
+;;; Resolve logical `AttachPoint` to normalized `[0.0..1.0]` `(ax, ay)` coordinates for direction `dir`.
+private resolveAttachNormalized = fun ap: t/AttachPoint, dir: t/ResolvedDirection -> /math/Vec2.
+    is_rtl = dir == .rtl
+    match ap.
+        .top_start => [if is_rtl. F32 1.0 else F32 0.0, 0.0]
+        .top_center => [0.5, 0.0]
+        .top_end => [if is_rtl. F32 0.0 else F32 1.0, 0.0]
+        .center_start => [if is_rtl. F32 1.0 else F32 0.0, 0.5]
+        .center => [0.5, 0.5]
+        .center_end => [if is_rtl. F32 0.0 else F32 1.0, 0.5]
+        .bottom_start => [if is_rtl. F32 1.0 else F32 0.0, 1.0]
+        .bottom_center => [0.5, 1.0]
+        .bottom_end => [if is_rtl. F32 0.0 else F32 1.0, 1.0]
+        .top_left => [0.0, 0.0]
+        .top_right => [1.0, 0.0]
+        .center_left => [0.0, 0.5]
+        .center_right => [1.0, 0.5]
+        .bottom_left => [0.0, 1.0]
+        .bottom_right => [1.0, 1.0]
+
+private computeAnchoredPos = fun
+    target: t/Rect
+    elem_w: F32
+    elem_h: F32
+    ta: /math/Vec2
+    ea: /math/Vec2
+    off: /math/Vec2
+-> t/Rect.
+    x = target.x + target.w * ta[0] - elem_w * ea[0] + off[0]
+    y = target.y + target.h * ta[1] - elem_h * ea[1] + off[1]
+    t/Rect{ .x = x, .y = y, .w = elem_w, .h = elem_h }
+
+;;; Resolve floating root origin with viewport flip/clamp collision handling.
+private resolveFloatingRect = fun
+    target_in: t/Rect
+    elem_w: F32
+    elem_h: F32
+    desc: t/FloatingDesc
+    dir: t/ResolvedDirection
+    viewport: t/Rect
+-> t/Rect.
+    target = target_in.expand desc.expand[0] desc.expand[1]
+    ta = local resolveAttachNormalized desc.target_anchor dir
+    ea = local resolveAttachNormalized desc.element_anchor dir
+    off = local desc.offset
+
+    safe = viewport.inset desc.viewport_margin desc.viewport_margin desc.viewport_margin desc.viewport_margin
+    cur = local computeAnchoredPos target elem_w elem_h ta ea off
+
+    do_flip_x = desc.collision == .flip_x or desc.collision == .flip_and_clamp
+    do_flip_y = desc.collision == .flip_y or desc.collision == .flip_and_clamp
+    do_clamp = desc.collision == .clamp or desc.collision == .flip_and_clamp
+
+    when do_flip_x and (cur.x < safe.x or cur.right () > safe.right ()).
+        ta_fx: /math/Vec2 = [1.0 - ta[0], ta[1]]
+        ea_fx: /math/Vec2 = [1.0 - ea[0], ea[1]]
+        off_fx: /math/Vec2 = [-off[0], off[1]]
+        cand = computeAnchoredPos target elem_w elem_h ta_fx ea_fx off_fx
+        when (cand.intersect safe).area () > (cur.intersect safe).area ().
+            ta <- ta_fx
+            ea <- ea_fx
+            off <- off_fx
+            cur <- cand
+
+    when do_flip_y and (cur.y < safe.y or cur.bottom () > safe.bottom ()).
+        ta_fy: /math/Vec2 = [ta[0], 1.0 - ta[1]]
+        ea_fy: /math/Vec2 = [ea[0], 1.0 - ea[1]]
+        off_fy: /math/Vec2 = [off[0], -off[1]]
+        cand = computeAnchoredPos target elem_w elem_h ta_fy ea_fy off_fy
+        when (cand.intersect safe).area () > (cur.intersect safe).area ().
+            ta <- ta_fy
+            ea <- ea_fy
+            off <- off_fy
+            cur <- cand
+
+    when do_clamp.
+        max_x = /math/max safe.x (safe.right () - elem_w)
+        max_y = /math/max safe.y (safe.bottom () - elem_h)
+        cur.x <- /math/clamp cur.x safe.x max_x
+        cur.y <- /math/clamp cur.y safe.y max_y
+
+    cur
+
+;;; Compute `(start_offset, extra_gap)` for main-axis `Justify`.
+private justifyOffsets = fun
+    justify: t/Justify
+    free: F32
+    count: U32
+-> struct { .start: F32, .extra_gap: F32 }.
+    f = /math/max (F32 0.0) free
+    match justify.
+        .start => { .start = 0.0, .extra_gap = 0.0 }
+        .center => { .start = f * 0.5, .extra_gap = 0.0 }
+        .end => { .start = f, .extra_gap = 0.0 }
+        .space_between =>
+            if count > 1. { .start = 0.0, .extra_gap = f / /refl/convert F32 (count - 1) }
+            else { .start = 0.0, .extra_gap = 0.0 }
+        .space_around =>
+            if count > 0.
+                step = f / /refl/convert F32 count
+                { .start = step * 0.5, .extra_gap = step }
+            else
+                { .start = 0.0, .extra_gap = 0.0 }
+        .space_evenly =>
+            if count > 0.
+                step = f / /refl/convert F32 (count + 1)
+                { .start = step, .extra_gap = step }
+            else
+                { .start = 0.0, .extra_gap = 0.0 }
+
+;;; Place a subtree starting at `(origin_x, origin_y)` with active `clip_rect`, recording rects in `node_rects`.
+private placeSubtree = fun
+    R: Region
+    arena: ptr $Ra (arena_mod/FrameArena R)
+    n_idx: U32
+    origin_x: F32
+    origin_y: F32
+    parent_clip: t/Rect
+-> () with [/mem/ReadWrite Ra, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    nd_ref = @(arena.nodes.slice ())[USize n_idx]
+    rect = t/Rect{ .x = origin_x, .y = origin_y, .w = nd_ref.resolved_w, .h = nd_ref.resolved_h }
+    nd_ref.rect <- rect
+    nd_ref.clip_rect <- parent_clip
+    nd_id = nd_ref.id
+    nd_dir = nd_ref.direction
+    nd_res_w = nd_ref.resolved_w
+    nd_res_h = nd_ref.resolved_h
+    nd_clip = nd_ref.clip
+    nd_para = nd_ref.para_idx
+    nd_scroll_x = nd_ref.scroll_x
+    nd_scroll_y = nd_ref.scroll_y
+    nd_layout = nd_ref.layout
+    nd_wrap = nd_ref.wrap
+    nd_justify = nd_ref.justify
+    nd_align = nd_ref.align_items
+    nd_align_content = nd_ref.align_content
+    nd_gap = nd_ref.style.gap
+    nd_cross_gap = nd_ref.style.cross_gap
+    nd_fl_start = nd_ref.flex_line_start
+    nd_fl_count = nd_ref.flex_line_count
+    nd_first_child = nd_ref.first_child
+    pins = nd_ref.style.padding.resolvePhysical nd_dir
+
+    when nd_id != t/ElementId.none.
+        arena.node_rects.put nd_id rect
+
+    inner_x = origin_x + pins.left
+    inner_y = origin_y + pins.top
+    inner_w = /math/max (F32 0.0) (nd_res_w - pins.left - pins.right)
+    inner_h = /math/max (F32 0.0) (nd_res_h - pins.top - pins.bottom)
+    inner_rect = t/Rect{ .x = inner_x, .y = inner_y, .w = inner_w, .h = inner_h }
+
+    child_clip = if nd_clip.clip_x or nd_clip.clip_y or nd_clip.scroll_x or nd_clip.scroll_y.
+        cx0 = if nd_clip.clip_x or nd_clip.scroll_x. inner_rect.x else parent_clip.x
+        cx1 = if nd_clip.clip_x or nd_clip.scroll_x. inner_rect.right () else parent_clip.right ()
+        cy0 = if nd_clip.clip_y or nd_clip.scroll_y. inner_rect.y else parent_clip.y
+        cy1 = if nd_clip.clip_y or nd_clip.scroll_y. inner_rect.bottom () else parent_clip.bottom ()
+        parent_clip.intersect t/Rect{
+            .x = cx0
+            .y = cy0
+            .w = /math/max (F32 0.0) (cx1 - cx0)
+            .h = /math/max (F32 0.0) (cy1 - cy0)
+        }
+    else
+        parent_clip
+
+    ;; Place inline-block children at their exact visual L->R baseline positions inside `.inline_flow`.
+    when nd_para != arena_mod/no_idx.
+        p = @(arena.inline_paras.slice ())[USize nd_para]
+        li = local USize p.line_start
+        l_end = li + USize p.line_count
+        while li < l_end.
+            lb_box = @(arena.line_boxes.slice ())[li]
+            vi = local USize lb_box.run_start
+            v_end = vi + USize lb_box.run_count
+            while vi < v_end.
+                vr = @(arena.visual_runs.slice ())[vi]
+                when vr.is_inline_block and vr.node_idx != arena_mod/no_idx.
+                    ib_x = inner_x - nd_scroll_x + lb_box.x_offset + vr.x
+                    ib_y = inner_y - nd_scroll_y + lb_box.y_offset + lb_box.baseline_offset - vr.ascent
+                    placeSubtree R arena vr.node_idx ib_x ib_y child_clip
+                vi <- vi + 1
+            li <- li + 1
+        return
+
+    ;; Flex-wrap row placement across `FlexLine`s.
+    when isRowMode nd_layout and nd_wrap.
+        rev = isRowReversed nd_layout nd_dir
+        fl_s = USize nd_fl_start
+        fl_e = fl_s + USize nd_fl_count
+        total_cross = local F32 0.0
+        li = local fl_s
+        while li < fl_e.
+            total_cross <- total_cross + (arena.flex_lines.slice ())[li].cross_size
+            li <- li + 1
+        when nd_fl_count > 1.
+            total_cross <- total_cross + nd_cross_gap * /refl/convert F32 (nd_fl_count - 1)
+        cj = justifyOffsets nd_align_content (inner_h - total_cross) nd_fl_count
+
+        line_y = local inner_y - nd_scroll_y + cj.start
+        li <- fl_s
+        while li < fl_e.
+            fl = (arena.flex_lines.slice ())[li]
+            mj = justifyOffsets nd_justify (inner_w - fl.main_size) fl.child_count
+            eff_gap = nd_gap + mj.extra_gap
+
+            ;; Compute shared line baseline if `.baseline` alignment is requested.
+            line_bl = local F32 0.0
+            when nd_align == .baseline.
+                bi = local USize fl.child_start
+                while bi < USize fl.child_start + USize fl.child_count.
+                    cn = @(arena.nodes.slice ())[USize (arena.flex_line_children.slice ())[bi]]
+                    line_bl <- /math/max line_bl cn.baseline
+                    bi <- bi + 1
+
+            cur_main = local mj.start
+            ci = local USize fl.child_start
+            c_end = ci + USize fl.child_count
+            while ci < c_end.
+                c_idx = (arena.flex_line_children.slice ())[ci]
+                cn = @(arena.nodes.slice ())[USize c_idx]
+                cn_w = cn.resolved_w
+                cn_h = cn.resolved_h
+                cn_bl = cn.baseline
+                cx = if rev.
+                    inner_x - nd_scroll_x + inner_w - cur_main - cn_w
+                else
+                    inner_x - nd_scroll_x + cur_main
+                cy = match nd_align.
+                    .start => line_y
+                    .center => line_y + (fl.cross_size - cn_h) * 0.5
+                    .end => line_y + (fl.cross_size - cn_h)
+                    .stretch => line_y
+                    .baseline => line_y + /math/max (F32 0.0) (line_bl - cn_bl)
+                placeSubtree R arena c_idx cx cy child_clip
+                cur_main <- cur_main + cn_w + eff_gap
+                ci <- ci + 1
+
+            line_y <- line_y + fl.cross_size + nd_cross_gap + cj.extra_gap
+            li <- li + 1
+        return
+
+    ;; Non-wrapping `.row*` or `.col` placement.
+    total_main = local F32 0.0
+    child_cnt = local U32 0
+    max_bl = local F32 0.0
+    c = local nd_first_child
+    while c != arena_mod/no_idx.
+        cn = @(arena.nodes.slice ())[USize c]
+        unless cn.is_floating.
+            total_main <- total_main + (if isRowMode nd_layout. cn.resolved_w else cn.resolved_h)
+            when cn.baseline > max_bl. max_bl <- cn.baseline
+            child_cnt <- child_cnt + 1
+        c <- cn.next_sibling
+    when child_cnt > 1.
+        total_main <- total_main + nd_gap * /refl/convert F32 (child_cnt - 1)
+
+    avail_main = if isRowMode nd_layout. inner_w else inner_h
+    mj = justifyOffsets nd_justify (avail_main - total_main) child_cnt
+    eff_gap = nd_gap + mj.extra_gap
+    rev = isRowReversed nd_layout nd_dir
+
+    cur_main = local mj.start
+    c <- nd_first_child
+    while c != arena_mod/no_idx.
+        cn = @(arena.nodes.slice ())[USize c]
+        cn_float = cn.is_floating
+        cn_w = cn.resolved_w
+        cn_h = cn.resolved_h
+        cn_bl = cn.baseline
+        cn_next = cn.next_sibling
+        unless cn_float.
+            if isRowMode nd_layout.
+                cx = if rev.
+                    inner_x - nd_scroll_x + inner_w - cur_main - cn_w
+                else
+                    inner_x - nd_scroll_x + cur_main
+                cy = match nd_align.
+                    .start => inner_y - nd_scroll_y
+                    .center => inner_y - nd_scroll_y + (inner_h - cn_h) * 0.5
+                    .end => inner_y - nd_scroll_y + (inner_h - cn_h)
+                    .stretch => inner_y - nd_scroll_y
+                    .baseline => inner_y - nd_scroll_y + /math/max (F32 0.0) (max_bl - cn_bl)
+                placeSubtree R arena c cx cy child_clip
+                cur_main <- cur_main + cn_w + eff_gap
+            else
+                cx = match nd_align.
+                    .start => if nd_dir == .rtl. inner_x - nd_scroll_x + inner_w - cn_w else inner_x - nd_scroll_x
+                    .center => inner_x - nd_scroll_x + (inner_w - cn_w) * 0.5
+                    .end => if nd_dir == .rtl. inner_x - nd_scroll_x else inner_x - nd_scroll_x + (inner_w - cn_w)
+                    .stretch => inner_x - nd_scroll_x
+                    .baseline => inner_x - nd_scroll_x
+                cy = inner_y - nd_scroll_y + cur_main
+                placeSubtree R arena c cx cy child_clip
+                cur_main <- cur_main + cn_h + eff_gap
+        c <- cn_next
+
+private hasVisibleBorder = fun w: t/EdgeWidths, c: t/Color -> Bool.
+    c[3] > 0.0001 and (w[0] > 0.0 or w[1] > 0.0 or w[2] > 0.0 or w[3] > 0.0)
+
+private hasVisibleRect = fun s: ptr $Rs t/ResolvedStyle -> Bool with [/mem/Read Rs].
+    s.bg[3] > 0.0001 or hasVisibleBorder s.border_widths s.border_color or (s.shadow.color[3] > 0.0001 and s.shadow.blur > 0.0)
+
+;;; Emit painter-ordered `RenderCommand`s, `HitEntry` records, and `focus_ring` for a placed subtree.
+private emitSubtree = fun
+    R: Region
+    arena: ptr $Ra (arena_mod/FrameArena R)
+    store: ptr $Rs (state_mod/StateStore R)
+    n_idx: U32
+    layer: U32
+    floating_root_id: t/ElementId
+    pointer_mode: t/PointerMode
+    record_focus: Bool
+    frame_num: U64
+    scale_factor: F32
+-> () with [/mem/ReadWrite Ra, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    ;; Read node fields via pointer so recursive frames never copy a full `LayoutNode` onto the stack.
+    nd = @(arena.nodes.slice ())[USize n_idx]
+    nd_id = nd.id
+    nd_kind = nd.kind
+    nd_rect = nd.rect
+    nd_clip_rect = nd.clip_rect
+    nd_clip = nd.clip
+    nd_dir = nd.direction
+    nd_para = nd.para_idx
+    nd_scroll_x = nd.scroll_x
+    nd_scroll_y = nd.scroll_y
+    nd_first_child = nd.first_child
+    pins = nd.style.padding.resolvePhysical nd_dir
+    snapped = nd_rect.snapToPixel scale_factor
+
+    ;; Persist element rect, clip rect, and scroll content size into `StateStore`.
+    when nd_id != t/ElementId.none.
+        store.touchElement nd_id nd_rect nd_clip_rect nd_scroll_x nd_scroll_y nd.content_w nd.content_h frame_num
+
+    ;; Register box in focus ring when eligible and within the active modal scope.
+    when record_focus and nd.focusable and not nd.disabled and nd_id != t/ElementId.none.
+        arena.focus_ring.append nd_id
+
+    ;; Register hit-test entry for interactive, scrollable, or capturing floating boxes.
+    is_scroll = nd_clip.scroll_x or nd_clip.scroll_y
+    when (nd.interactive and not nd.disabled) or is_scroll or (layer > 0 and pointer_mode == .capture).
+        arena.hit_entries.append inp/HitEntry{
+            .id = nd_id
+            .rect = nd_rect
+            .clip_rect = nd_clip_rect
+            .layer = layer
+            .floating_root_id = floating_root_id
+            .pointer_mode = pointer_mode
+            .interactive = nd.interactive and not nd.disabled
+            .is_scroll = is_scroll
+            .scroll_x = nd_clip.scroll_x
+            .scroll_y = nd_clip.scroll_y
+        }
+
+    ;; Emit box background, border, and drop shadow command.
+    when nd_kind == .box_ and hasVisibleRect @nd.style.
+        arena.commands.append (.rect cmds/RectCmd{
+            .bounds = snapped
+            .fill = nd.style.bg
+            .border_color = nd.style.border_color
+            .border_widths = nd.style.border_widths
+            .corner_radii = nd.style.corner_radii
+            .shadow_color = nd.style.shadow.color
+            .shadow_offset = nd.style.shadow.offset
+            .shadow_blur = nd.style.shadow.blur
+        })
+
+    ;; Emit keyboard focus ring outline when focused via keyboard navigation.
+    when nd.flags.has t/StateFlags.bit_focused
+        and nd.flags.has t/StateFlags.bit_focus_via_keyboard
+        and nd.style.focus_ring_width > 0.0
+        and nd.style.focus_ring_color[3] > 0.0001
+    .
+        fw = nd.style.focus_ring_width
+        arena.commands.append (.rect cmds/RectCmd{
+            .bounds = snapped.expand fw fw
+            .fill = t/color_transparent
+            .border_color = nd.style.focus_ring_color
+            .border_widths = t/borderAll fw
+            .corner_radii = [
+                nd.style.corner_radii[0] + fw
+                nd.style.corner_radii[1] + fw
+                nd.style.corner_radii[2] + fw
+                nd.style.corner_radii[3] + fw
+            ]
+        })
+
+    match nd_kind.
+        .image => arena.commands.append (.image cmds/ImageCmd{
+            .bounds = snapped
+            .uv = nd.image_desc.uv
+            .tint = nd.image_desc.tint
+            .corner_radii = nd.image_desc.corner_radii
+            .texture_id = nd.image_desc.texture_id
+        })
+        .custom => arena.commands.append (.custom cmds/CustomCmd{
+            .bounds = snapped
+            .tag = nd.custom_desc.tag
+            .user_data = nd.custom_desc.user_data
+        })
+        _ => ()
+
+    ;; Push hardware scissor clip if this box clips or scrolls its descendants.
+    pushed_clip = nd_clip.clip_x or nd_clip.clip_y or nd_clip.scroll_x or nd_clip.scroll_y
+    when pushed_clip.
+        inner_rect = t/Rect{
+            .x = nd_rect.x + pins.left
+            .y = nd_rect.y + pins.top
+            .w = /math/max (F32 0.0) (nd_rect.w - pins.left - pins.right)
+            .h = /math/max (F32 0.0) (nd_rect.h - pins.top - pins.bottom)
+        }
+        clip_r = nd_clip_rect.intersect inner_rect
+        arena.commands.append (.scissor_push (clip_r.snapToPixel scale_factor))
+
+    ;; Emit `.inline_flow` / `.text` visual runs and inline-blocks in exact visual L->R order.
+    if nd_para != arena_mod/no_idx.
+        inner_x = nd_rect.x + pins.left - nd_scroll_x
+        inner_y = nd_rect.y + pins.top - nd_scroll_y
+        p_line_s = (arena.inline_paras.slice ())[USize nd_para].line_start
+        p_line_c = (arena.inline_paras.slice ())[USize nd_para].line_count
+        li = local USize p_line_s
+        l_end = li + USize p_line_c
+        while li < l_end.
+            lb_box = @(arena.line_boxes.slice ())[li]
+            line_x = inner_x + lb_box.x_offset
+            line_y = inner_y + lb_box.y_offset
+            baseline_y = line_y + lb_box.baseline_offset
+
+            vi = local USize lb_box.run_start
+            v_end = vi + USize lb_box.run_count
+            while vi < v_end.
+                vr = @(arena.visual_runs.slice ())[vi]
+                if vr.is_inline_block and vr.node_idx != arena_mod/no_idx.
+                    emitSubtree R arena store vr.node_idx layer floating_root_id pointer_mode record_focus frame_num scale_factor
+                else
+                    run_rect = t/Rect{
+                        .x = line_x + vr.x
+                        .y = baseline_y - vr.ascent
+                        .w = vr.width
+                        .h = vr.ascent + vr.descent
+                    }
+                    when vr.id != t/ElementId.none.
+                        ;; Update span runtime rect and register every visual fragment for multi-line/BiDi hit-testing!
+                        store.touchElement vr.id run_rect nd_clip_rect 0.0 0.0 run_rect.w run_rect.h frame_num
+                        when record_focus and vr.focusable.
+                            already = local false
+                            fr_sl = arena.focus_ring.slice ()
+                            fi = local USize 0
+                            while fi < fr_sl.len.
+                                when fr_sl[fi] == vr.id.
+                                    already <- true
+                                    break
+                                fi <- fi + 1
+                            unless already. arena.focus_ring.append vr.id
+                        when vr.interactive.
+                            arena.hit_entries.append inp/HitEntry{
+                                .id = vr.id
+                                .rect = run_rect
+                                .clip_rect = nd_clip_rect
+                                .layer = layer
+                                .floating_root_id = floating_root_id
+                                .pointer_mode = pointer_mode
+                                .interactive = true
+                            }
+                    when vr.bg is val bg_col, bg_col[3] > 0.0001.
+                        arena.commands.append (.rect cmds/RectCmd{
+                            .bounds = run_rect.snapToPixel scale_factor
+                            .fill = bg_col
+                        })
+                    when vr.glyph_count > 0.
+                        arena.commands.append (.glyph_run cmds/GlyphRunCmd{
+                            .origin = [line_x + vr.x, baseline_y]
+                            .clip_bounds = run_rect.snapToPixel scale_factor
+                            .color = vr.text_style.color
+                            .font_id = vr.text_style.font_id
+                            .font_size = vr.text_style.font_size
+                            .glyph_offset = vr.glyph_start
+                            .glyph_count = vr.glyph_count
+                            .underline = vr.text_style.underline
+                            .strikethrough = vr.text_style.strikethrough
+                        })
+                    when vr.text_style.underline and vr.width > 0.0.
+                        arena.commands.append (.rect cmds/RectCmd{
+                            .bounds = t/Rect{ .x = line_x + vr.x, .y = baseline_y + 1.5, .w = vr.width, .h = 1.0 }
+                            .fill = vr.text_style.color
+                        })
+                    when vr.text_style.strikethrough and vr.width > 0.0.
+                        arena.commands.append (.rect cmds/RectCmd{
+                            .bounds = t/Rect{ .x = line_x + vr.x, .y = baseline_y - vr.ascent * 0.35, .w = vr.width, .h = 1.0 }
+                            .fill = vr.text_style.color
+                        })
+                vi <- vi + 1
+            li <- li + 1
+    else
+        c = local nd_first_child
+        while c != arena_mod/no_idx.
+            cn = @(arena.nodes.slice ())[USize c]
+            cn_float = cn.is_floating
+            cn_next = cn.next_sibling
+            unless cn_float.
+                emitSubtree R arena store c layer floating_root_id pointer_mode record_focus frame_num scale_factor
+            c <- cn_next
+
+    when pushed_clip.
+        arena.commands.append .scissor_pop
+
+;;; Execute the complete 6-pass deterministic layout solver and emit painter-ordered `RenderCommand`s.
+public solveFrame = fun
+    R: Region
+    arena: ptr $Ra (arena_mod/FrameArena R)
+    store: ptr $Rs (state_mod/StateStore R)
+    input: ptr $Ri inp/FrameInput
+    frame_num: U64
+-> () with [
+    /mem/ReadWrite Ra
+    /mem/ReadWrite Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /mem/Read Ri
+    t/TextShaper
+    /ctrl/Err
+].
+    when arena.nodes.len () == 0. return
+
+    viewport = t/Rect{ .x = 0.0, .y = 0.0, .w = input.viewport_w, .h = input.viewport_h }
+
+    ;; Sort floating roots stably by `(z_index, decl_order)`.
+    /mem/sort (arena.floating_roots.slice ()) (fun a, b.
+        a.desc.z_index < b.desc.z_index or (a.desc.z_index == b.desc.z_index and a.decl_order < b.decl_order)
+    )
+
+    ;; Helper pass for normal-flow root (node 0): Passes 1-5.
+    buildSubtreeOrders arena 0 @arena.pre_order @arena.post_order
+
+    ;; Pass 1 (normal flow): Fit X bottom-up.
+    i = local USize 0
+    while i < arena.post_order.len ().
+        computeNodeFitX R arena ((arena.post_order.slice ())[i])
+        i <- i + 1
+
+    ;; Pass 2 (normal flow): Resolve X top-down.
+    (arena.nodes.slice ())[0].resolved_w <- viewport.w
+    i <- 0
+    while i < arena.pre_order.len ().
+        resolveChildrenX arena ((arena.pre_order.slice ())[i])
+        i <- i + 1
+
+    ;; Pass 3 (normal flow): Wrap inline paragraphs & flex-wrap containers.
+    arena.scratch_pre.clear ()
+    arena.scratch_pre.appendSlice (arena.pre_order.slice ())
+    runPass3ForSubtree R arena (arena.scratch_pre.slice ())
+
+    ;; Pass 4 (normal flow): Fit Y bottom-up.
+    i <- 0
+    while i < arena.post_order.len ().
+        computeNodeFitY arena ((arena.post_order.slice ())[i])
+        i <- i + 1
+
+    ;; Pass 5 (normal flow): Resolve Y top-down and clamp scroll offsets.
+    (arena.nodes.slice ())[0].resolved_h <- viewport.h
+    i <- 0
+    while i < arena.pre_order.len ().
+        n_idx = (arena.pre_order.slice ())[i]
+        resolveChildrenY arena n_idx
+        updateScrollContainer arena store n_idx
+        i <- i + 1
+
+    ;; Pass 6a: Place normal-flow tree so all normal-flow target rects are available for floating roots.
+    placeSubtree R arena 0 0.0 0.0 viewport
+
+    ;; Solve Passes 1-5 and place each z-sorted floating subtree.
+    fi = local USize 0
+    while fi < arena.floating_roots.len ().
+        fr = (arena.floating_roots.slice ())[fi]
+        buildSubtreeOrders arena fr.node_idx @arena.pre_order @arena.post_order
+
+        ;; Determine attachment target rectangle for `.percent` sizing and anchor placement.
+        target_rect = match fr.desc.attach_to.
+            .root => viewport
+            .pointer => t/Rect{ .x = input.pointer_x, .y = input.pointer_y, .w = 0.0, .h = 0.0 }
+            .parent =>
+                if fr.parent_node != arena_mod/no_idx. (arena.nodes.slice ())[USize fr.parent_node].rect
+                else viewport
+            .element tid => match arena.node_rects.get tid.
+                val r => r
+                null => match store.getElement tid.
+                    val st => st.rect
+                    null => viewport
+
+        ;; Pass 1 (floating): Fit X bottom-up.
+        i <- 0
+        while i < arena.post_order.len ().
+            computeNodeFitX R arena ((arena.post_order.slice ())[i])
+            i <- i + 1
+
+        ;; Pass 2 (floating): Resolve X top-down against target rect or viewport.
+        froot = @(arena.nodes.slice ())[USize fr.node_idx]
+        ref_w = if target_rect.w > 0.0. target_rect.w else viewport.w
+        froot.resolved_w <- match froot.sizing.width.
+            .fixed px => px
+            .percent pc => clampBounds (ref_w * pc.fraction) pc.bounds
+            .grow g => clampBounds ref_w g.bounds
+            .fit b => clampBounds (/math/min froot.fit_w viewport.w) b
+        i <- 0
+        while i < arena.pre_order.len ().
+            resolveChildrenX arena ((arena.pre_order.slice ())[i])
+            i <- i + 1
+
+        ;; Pass 3 (floating): Wrap.
+        arena.scratch_pre.clear ()
+        arena.scratch_pre.appendSlice (arena.pre_order.slice ())
+        runPass3ForSubtree R arena (arena.scratch_pre.slice ())
+
+        ;; Pass 4 (floating): Fit Y bottom-up.
+        i <- 0
+        while i < arena.post_order.len ().
+            computeNodeFitY arena ((arena.post_order.slice ())[i])
+            i <- i + 1
+
+        ;; Pass 5 (floating): Resolve Y top-down.
+        froot2 = @(arena.nodes.slice ())[USize fr.node_idx]
+        ref_h = if target_rect.h > 0.0. target_rect.h else viewport.h
+        froot2.resolved_h <- match froot2.sizing.height.
+            .fixed px => px
+            .percent pc => clampBounds (ref_h * pc.fraction) pc.bounds
+            .grow g => clampBounds ref_h g.bounds
+            .fit b => clampBounds (/math/min froot2.fit_h viewport.h) b
+        i <- 0
+        while i < arena.pre_order.len ().
+            n_idx = (arena.pre_order.slice ())[i]
+            resolveChildrenY arena n_idx
+            updateScrollContainer arena store n_idx
+            i <- i + 1
+
+        ;; Resolve floating anchor + viewport flip/clamp collision and place floating subtree.
+        fn_dir = (arena.nodes.slice ())[USize fr.node_idx].direction
+        fw = (arena.nodes.slice ())[USize fr.node_idx].resolved_w
+        fh = (arena.nodes.slice ())[USize fr.node_idx].resolved_h
+        placed = resolveFloatingRect target_rect fw fh fr.desc fn_dir viewport
+        float_clip = if fr.desc.clip_to == .attached_parent and fr.parent_node != arena_mod/no_idx.
+            (arena.nodes.slice ())[USize fr.parent_node].clip_rect
+        else
+            viewport
+        placeSubtree R arena fr.node_idx placed.x placed.y float_clip
+        fi <- fi + 1
+
+    ;; Identify topmost modal floating root (if any) for keyboard focus trapping.
+    top_modal_idx = local (opt USize) null
+    fi <- 0
+    while fi < arena.floating_roots.len ().
+        when (arena.floating_roots.slice ())[fi].desc.modal.
+            top_modal_idx <- fi
+        fi <- fi + 1
+
+    ;; Pass 6b: Emit painter-ordered RenderCommands, HitEntries, and modal-scoped FocusRing.
+    normal_focus = top_modal_idx == null
+    emitSubtree R arena store 0 0 t/ElementId.none .capture normal_focus frame_num input.scale_factor
+
+    fi <- 0
+    while fi < arena.floating_roots.len ().
+        fr = (arena.floating_roots.slice ())[fi]
+        layer = /instr/castWrap U32 (fi + 1)
+        f_id = (arena.nodes.slice ())[USize fr.node_idx].id
+        rec_focus = match top_modal_idx.
+            val mi => mi == fi
+            null => true
+
+        when fr.desc.modal.
+            when fr.desc.backdrop_color is val bc, bc[3] > 0.0001.
+                arena.commands.append (.rect cmds/RectCmd{
+                    .bounds = viewport
+                    .fill = bc
+                })
+            arena.hit_entries.append inp/HitEntry{
+                .id = f_id
+                .rect = viewport
+                .clip_rect = viewport
+                .layer = layer
+                .floating_root_id = f_id
+                .pointer_mode = .capture
+                .is_modal_backdrop = true
+                .interactive = true
+            }
+
+        pushed_parent_clip = fr.desc.clip_to == .attached_parent and fr.parent_node != arena_mod/no_idx
+        when pushed_parent_clip.
+            pc = (arena.nodes.slice ())[USize fr.parent_node].clip_rect
+            arena.commands.append (.scissor_push (pc.snapToPixel input.scale_factor))
+
+        emitSubtree R arena store fr.node_idx layer f_id fr.desc.pointer_mode rec_focus frame_num input.scale_factor
+
+        when pushed_parent_clip.
+            arena.commands.append .scissor_pop
+        fi <- fi + 1
+
+    ;; Commit modal-scoped focus ring into FocusManager.
+    store.focus.commitFocusRing (arena.focus_ring.slice ()) (top_modal_idx != null)

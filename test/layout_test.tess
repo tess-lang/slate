@@ -1,0 +1,234 @@
+;;; Freestanding unit tests for Slate's 6-pass layout solver, logical LTR/RTL flex,
+;;; flex-wrap, sizing bounds, aspect ratios, and single-class `StyleSheet` resolution.
+
+core = ~/core
+test_drv = ~/testing
+
+heap_buf = shared (array 2097152 U8) undefined
+
+private withHeap = fun
+    body: fun () -> () with [/mem/Alloc 'Shared, /mem/ReadWrite 'Shared, /ctrl/Err]
+-> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    alloc = local (/mem/FreeListAllocator 'Shared).empty
+    /testing/expect. alloc.initSlice heap_buf[0 ..< 2097152]
+    alloc.run body
+
+test flex_row_ltr_and_rtl_mirroring = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 400.0 200.0
+        defer h.deinit ()
+
+        id_a = core/ElementId.global "row_a"
+        id_b = core/ElementId.global "row_b"
+        id_ltr = core/ElementId.global "row_phys_ltr"
+        id_pa = core/ElementId.global "phys_a"
+        id_pb = core/ElementId.global "phys_b"
+
+        ;; LTR logical row with logical padding (inline_start = 10, inline_end = 30).
+        h.step. fun ().
+            core/row core/BoxDesc{
+                .sizing = core/fixed2 400.0 100.0
+                .style = core/StylePatch{
+                    .padding = core/padLogical 10.0 0.0 30.0 0.0
+                    .gap = 20.0
+                }
+            }. fun ().
+                core/box core/BoxDesc{ .id_raw = id_a, .sizing = core/fixed2 50.0 40.0 }. fun (). ()
+                core/box core/BoxDesc{ .id_raw = id_b, .sizing = core/fixed2 80.0 40.0 }. fun (). ()
+
+        ra = h.rectOf id_a orelse /ctrl/fail 'Missing "missing id_a"
+        rb = h.rectOf id_b orelse /ctrl/fail 'Missing "missing id_b"
+        test_drv/expectApprox ra.x 10.0 0.01
+        test_drv/expectApprox rb.x 80.0 0.01
+
+        ;; RTL logical row mirrors inline_start (10) to right edge and places A to the right of B.
+        h.step. fun ().
+            core/withDirection .rtl. fun ().
+                core/row core/BoxDesc{
+                    .sizing = core/fixed2 400.0 100.0
+                    .style = core/StylePatch{
+                        .padding = core/padLogical 10.0 0.0 30.0 0.0
+                        .gap = 20.0
+                    }
+                }. fun ().
+                    core/box core/BoxDesc{ .id_raw = id_a, .sizing = core/fixed2 50.0 40.0 }. fun (). ()
+                    core/box core/BoxDesc{ .id_raw = id_b, .sizing = core/fixed2 80.0 40.0 }. fun (). ()
+                ;; Physical `.row_ltr` stays left-to-right even inside `.rtl`.
+                core/box core/BoxDesc{
+                    .id_raw = id_ltr
+                    .layout = .row_ltr
+                    .sizing = core/fixed2 400.0 50.0
+                    .style = core/StylePatch{ .padding = core/padLTRB 12.0 0.0 4.0 0.0, .gap = 10.0 }
+                }. fun ().
+                    core/box core/BoxDesc{ .id_raw = id_pa, .sizing = core/fixed2 50.0 30.0 }. fun (). ()
+                    core/box core/BoxDesc{ .id_raw = id_pb, .sizing = core/fixed2 60.0 30.0 }. fun (). ()
+
+        ra_rtl = h.rectOf id_a orelse /ctrl/fail 'Missing "missing rtl id_a"
+        rb_rtl = h.rectOf id_b orelse /ctrl/fail 'Missing "missing rtl id_b"
+        ;; inner_x = 30 (inline_end on left), inner_w = 360 -> A sits at 30 + 360 - 50 = 340, B sits at 340 - 20 - 80 = 240.
+        test_drv/expectApprox ra_rtl.x 340.0 0.01
+        test_drv/expectApprox rb_rtl.x 240.0 0.01
+
+        rpa = h.rectOf id_pa orelse /ctrl/fail 'Missing "missing phys_a"
+        rpb = h.rectOf id_pb orelse /ctrl/fail 'Missing "missing phys_b"
+        test_drv/expectApprox rpa.x 12.0 0.01
+        test_drv/expectApprox rpb.x 72.0 0.01
+
+test flex_grow_weights_bounds_clamping_and_shrink = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 400.0 200.0
+        defer h.deinit ()
+
+        g1 = core/ElementId.global "g1"
+        g2 = core/ElementId.global "g2"
+        g3 = core/ElementId.global "g3"
+        s1 = core/ElementId.global "s1"
+        s2 = core/ElementId.global "s2"
+
+        h.step. fun ().
+            ;; Weighted grow with middle child capped at max=120 -> surplus redistributes to g1 & g3 (140 each).
+            core/row core/BoxDesc{ .sizing = core/fixed2 400.0 50.0 }. fun ().
+                core/box core/BoxDesc{ .id_raw = g1, .sizing = core/sizing (core/growWeight 1.0) (core/fixed 40.0) }. fun (). ()
+                core/box core/BoxDesc{
+                    .id_raw = g2
+                    .sizing = core/sizing (.grow core/GrowAxis{ .weight = 2.0, .bounds = core/SizeBounds{ .max = 120.0 } }) (core/fixed 40.0)
+                }. fun (). ()
+                core/box core/BoxDesc{ .id_raw = g3, .sizing = core/sizing (core/growWeight 1.0) (core/fixed 40.0) }. fun (). ()
+
+            ;; Shrink down to min bounds: 180px row with two flexible containers (min=60 & min=120) -> exact 60 & 120.
+            core/row core/BoxDesc{ .sizing = core/fixed2 180.0 50.0 }. fun ().
+                core/box core/BoxDesc{
+                    .id_raw = s1
+                    .sizing = core/sizing (core/fitRange 60.0 200.0) (core/fixed 40.0)
+                }. fun ().
+                    _ = core/text "aaaa bbbb cccc dddd" core/SpanDesc{}
+                core/box core/BoxDesc{
+                    .id_raw = s2
+                    .sizing = core/sizing (core/fitRange 120.0 200.0) (core/fixed 40.0)
+                }. fun ().
+                    _ = core/text "eeee ffff gggg hhhh" core/SpanDesc{}
+
+        rg1 = h.rectOf g1 orelse /ctrl/fail 'Missing "g1"
+        rg2 = h.rectOf g2 orelse /ctrl/fail 'Missing "g2"
+        rg3 = h.rectOf g3 orelse /ctrl/fail 'Missing "g3"
+        test_drv/expectApprox rg1.w 140.0 0.05
+        test_drv/expectApprox rg2.w 120.0 0.05
+        test_drv/expectApprox rg3.w 140.0 0.05
+
+        rs1 = h.rectOf s1 orelse /ctrl/fail 'Missing "s1"
+        rs2 = h.rectOf s2 orelse /ctrl/fail 'Missing "s2"
+        test_drv/expectApprox rs1.w 60.0 0.05
+        test_drv/expectApprox rs2.w 120.0 0.05
+        test_drv/expectApprox (rs1.w + rs2.w) 180.0 0.05
+
+test flex_wrap_multi_line_and_aspect_ratio = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 300.0 400.0
+        defer h.deinit ()
+
+        c0 = core/ElementId.global "wrap_0"
+        c1 = core/ElementId.global "wrap_1"
+        c2 = core/ElementId.global "wrap_2"
+        c3 = core/ElementId.global "wrap_3"
+        c4 = core/ElementId.global "wrap_4"
+        ar_id = core/ElementId.global "aspect_box"
+
+        h.step. fun ().
+            core/row core/BoxDesc{
+                .sizing = core/sizing (core/fixed 300.0) (core/fit ())
+                .wrap = true
+                .style = core/StylePatch{ .gap = 10.0, .cross_gap = 12.0 }
+            }. fun ().
+                core/box core/BoxDesc{ .id_raw = c0, .sizing = core/fixed2 120.0 30.0 }. fun (). ()
+                core/box core/BoxDesc{ .id_raw = c1, .sizing = core/fixed2 120.0 30.0 }. fun (). ()
+                core/box core/BoxDesc{ .id_raw = c2, .sizing = core/fixed2 120.0 40.0 }. fun (). ()
+                core/box core/BoxDesc{ .id_raw = c3, .sizing = core/fixed2 120.0 40.0 }. fun (). ()
+                core/box core/BoxDesc{ .id_raw = c4, .sizing = core/fixed2 120.0 25.0 }. fun (). ()
+
+            ;; 16:9 aspect ratio box with fixed width 160 -> fit height 90.
+            core/box core/BoxDesc{
+                .id_raw = ar_id
+                .sizing = core/sizing (core/fixed 160.0) (core/fit ())
+                .aspect_ratio = 16.0 / 9.0
+            }. fun (). ()
+
+        r0 = h.rectOf c0 orelse /ctrl/fail 'Missing "c0"
+        r1 = h.rectOf c1 orelse /ctrl/fail 'Missing "c1"
+        r2 = h.rectOf c2 orelse /ctrl/fail 'Missing "c2"
+        r3 = h.rectOf c3 orelse /ctrl/fail 'Missing "c3"
+        r4 = h.rectOf c4 orelse /ctrl/fail 'Missing "c4"
+        test_drv/expectApprox r0.y 0.0 0.01
+        test_drv/expectApprox r1.x 130.0 0.01
+        test_drv/expectApprox r1.y 0.0 0.01
+        test_drv/expectApprox r2.x 0.0 0.01
+        test_drv/expectApprox r2.y 42.0 0.01
+        test_drv/expectApprox r3.x 130.0 0.01
+        test_drv/expectApprox r4.y 94.0 0.01
+        test_drv/expectDisjoint r0 r1 0.01
+        test_drv/expectDisjoint r0 r2 0.01
+
+        rar = h.rectOf ar_id orelse /ctrl/fail 'Missing "ar"
+        test_drv/expectApprox rar.w 160.0 0.01
+        test_drv/expectApprox rar.h 90.0 0.05
+
+test stylesheet_single_inheritance_cycles_variants_and_overrides = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        ;; Verify cycle detection rejects cyclic inheritance graphs.
+        cyclic = local (core/StyleSheet 'Shared).empty
+        defer cyclic.deinit ()
+        ca = core/StyleClassId 100
+        cb = core/StyleClassId 101
+        cyclic.setClass core/StyleClassSpec{ .id = ca, .parent = cb }
+        cyclic.setClass core/StyleClassSpec{ .id = cb, .parent = ca }
+        caught_cycle = local false
+        (cyclic.compile ()) catch do
+            caught_cycle <- true
+        /testing/expect. caught_cycle
+
+        ;; Verify single inheritance, state variant precedence, scoped overrideClass, and tree-inherited text color.
+        sh = local core/defaultDarkSheet 'Shared
+        defer sh.deinit ()
+        parent_cls = sh.defineClass "custom_parent" core/class_control core/StyleClassSpec{
+            .base = core/StylePatch{ .padding = core/pad 10.0, .text_color = core/hex 0x112233 }
+            .hovered = core/StylePatch{ .bg = core/hex 0x445566 }
+            .pressed = core/StylePatch{ .bg = core/hex 0x778899 }
+            .disabled = core/StylePatch{ .opacity = 0.5 }
+        }
+        child_cls = sh.defineClass "custom_child" parent_cls core/StyleClassSpec{
+            .base = core/StylePatch{ .gap = 14.0 }
+            .selected = core/StylePatch{ .bg = core/hex 0xAABBCC }
+        }
+        sh.compile ()
+
+        ;; Precedence: hovered < pressed < selected < disabled.
+        f_hp = (core/StateFlags.none.withFlag core/StateFlags.bit_hovered true).withFlag core/StateFlags.bit_pressed true
+        r_hp = sh.resolve child_cls f_hp core/TextStyle{} (/mem/emptySlice 'Constant core/style/ClassOverrideEntry) core/StylePatch.empty
+        test_drv/expectApprox r_hp.padding.inline_start 10.0 0.01
+        test_drv/expectApprox r_hp.gap 14.0 0.01
+        test_drv/expectApprox r_hp.bg[0] (core/hex 0x778899)[0] 0.01
+
+        f_sel_dis = (f_hp.withFlag core/StateFlags.bit_selected true).withFlag core/StateFlags.bit_disabled true
+        r_sd = sh.resolve child_cls f_sel_dis core/TextStyle{} (/mem/emptySlice 'Constant core/style/ClassOverrideEntry) core/StylePatch.empty
+        test_drv/expectApprox r_sd.bg[0] (core/hex 0xAABBCC)[0] 0.01
+        test_drv/expectApprox r_sd.opacity 0.5 0.01
+
+        ;; Verify `overrideClassTree` and `withStyleSheet` inside live `UiContext`.
+        h = local (test_drv/TestHarness 'Shared).init 400.0 200.0
+        defer h.deinit ()
+        seen_gap = local F32 0.0
+        seen_text_r = local F32 0.0
+        h.step. fun ().
+            core/overrideClassTree core/class_button core/StylePatch{ .gap = 22.0 }. fun ().
+                rs = core/Ui.resolveClass core/class_button_primary core/StateFlags.none
+                seen_gap <- rs.gap
+            core/box core/BoxDesc{ .class = core/class_button_primary }. fun ().
+                ts = core/Ui.currentTextStyle ()
+                seen_text_r <- ts.color[0]
+        test_drv/expectApprox seen_gap 22.0 0.01
+        test_drv/expectApprox seen_text_r 1.0 0.01

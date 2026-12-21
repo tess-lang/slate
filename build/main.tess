@@ -27,6 +27,16 @@ private runTestTarget = fun
     defer t_font.deinit ()
     t_shape = local ctx.path "test/shape_test.tess"
     defer t_shape.deinit ()
+    t_layout = local ctx.path "test/layout_test.tess"
+    defer t_layout.deinit ()
+    t_inline = local ctx.path "test/inline_test.tess"
+    defer t_inline.deinit ()
+    t_float = local ctx.path "test/floating_test.tess"
+    defer t_float.deinit ()
+    t_state = local ctx.path "test/state_test.tess"
+    defer t_state.deinit ()
+    t_widgets = local ctx.path "test/widgets_test.tess"
+    defer t_widgets.deinit ()
 
     cmd = local ctx.tessCmd ()
     defer cmd.deinit ()
@@ -42,6 +52,11 @@ private runTestTarget = fun
     cmd.arg (t_sc.slice ())
     cmd.arg (t_font.slice ())
     cmd.arg (t_shape.slice ())
+    cmd.arg (t_layout.slice ())
+    cmd.arg (t_inline.slice ())
+    cmd.arg (t_float.slice ())
+    cmd.arg (t_state.slice ())
+    cmd.arg (t_widgets.slice ())
     cmd.setCwd (ctx.rootDir ())
     ctx.runChecked @cmd "slate unit tests failed"
 

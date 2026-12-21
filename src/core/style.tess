@@ -1,0 +1,702 @@
+;;; Single-class `StyleSheet` system with O(1) pre-flattened single inheritance, interactive
+;;; state variants, scoped subtree overrides, and built-in dark/light theme presets.
+
+t = ~/core/types
+
+;;; Definition of a single style class before inheritance flattening.
+public StyleClassSpec = struct {
+    ;;; `true` when this slot holds a defined class specification.
+    .defined: Bool = true
+    ;;; Numeric class identifier (`StyleClassId`).
+    .id: t/StyleClassId = t/class_none
+    ;;; Optional single parent class whose base and variant patches are inherited.
+    .parent: opt t/StyleClassId = null
+    ;;; Base visual, spacing, and typography properties for this class.
+    .base: t/StylePatch = t/StylePatch.empty
+    ;;; Sparse overlay applied when hovered.
+    .hovered: t/StylePatch = t/StylePatch.empty
+    ;;; Sparse overlay applied when keyboard-focused.
+    .focused: t/StylePatch = t/StylePatch.empty
+    ;;; Sparse overlay applied when pressed/active.
+    .pressed: t/StylePatch = t/StylePatch.empty
+    ;;; Sparse overlay applied when selected/checked.
+    .selected: t/StylePatch = t/StylePatch.empty
+    ;;; Sparse overlay applied when disabled.
+    .disabled: t/StylePatch = t/StylePatch.empty
+}
+
+;;; Pre-flattened O(1) lookup record compiled from a `StyleClassSpec` inheritance chain.
+public ResolvedClass = struct {
+    ;;; `true` when this slot holds a compiled class definition.
+    .defined: Bool = false
+    ;;; Direct parent class (retained for scoped `overrideClass` inheritance queries).
+    .parent: opt t/StyleClassId = null
+    ;;; Pre-flattened base patch (`root -> ... -> class`).
+    .base: t/StylePatch = t/StylePatch.empty
+    ;;; Pre-flattened hovered variant patch.
+    .hovered: t/StylePatch = t/StylePatch.empty
+    ;;; Pre-flattened focused variant patch.
+    .focused: t/StylePatch = t/StylePatch.empty
+    ;;; Pre-flattened pressed variant patch.
+    .pressed: t/StylePatch = t/StylePatch.empty
+    ;;; Pre-flattened selected variant patch.
+    .selected: t/StylePatch = t/StylePatch.empty
+    ;;; Pre-flattened disabled variant patch.
+    .disabled: t/StylePatch = t/StylePatch.empty
+}
+
+;;; Active scoped `overrideClass` entry pushed onto the builder override stack.
+public ClassOverrideEntry = struct {
+    ;;; Target class affected by this override.
+    .class_id: t/StyleClassId = t/class_none
+    ;;; Patch merged on top of the class base patch.
+    .patch: t/StylePatch = t/StylePatch.empty
+    ;;; When `true`, also applies to classes descending from `class_id`.
+    .include_descendants: Bool = false
+}
+
+;;; Reset all optional fields of a `StylePatch` in place without allocating stack temporaries.
+private clearPatch = fun p: ptr $Rp t/StylePatch -> () with [/mem/Write Rp].
+    p.padding <- null
+    p.gap <- null
+    p.cross_gap <- null
+    p.bg <- null
+    p.border_color <- null
+    p.border_widths <- null
+    p.corner_radii <- null
+    p.shadow <- null
+    p.focus_ring_color <- null
+    p.focus_ring_width <- null
+    p.opacity <- null
+    p.font_id <- null
+    p.font_size <- null
+    p.line_height <- null
+    p.letter_spacing <- null
+    p.text_color <- null
+    p.underline <- null
+    p.strikethrough <- null
+    p.language <- null
+
+private clearSpec = fun sp: ptr $Rp StyleClassSpec -> () with [/mem/Write Rp].
+    sp.defined <- false
+    sp.id <- t/class_none
+    sp.parent <- null
+    clearPatch @sp.base
+    clearPatch @sp.hovered
+    clearPatch @sp.focused
+    clearPatch @sp.pressed
+    clearPatch @sp.selected
+    clearPatch @sp.disabled
+
+private clearResolved = fun rc: ptr $Rp ResolvedClass -> () with [/mem/Write Rp].
+    rc.defined <- false
+    rc.parent <- null
+    clearPatch @rc.base
+    clearPatch @rc.hovered
+    clearPatch @rc.focused
+    clearPatch @rc.pressed
+    clearPatch @rc.selected
+    clearPatch @rc.disabled
+
+private copyPatchPtr = fun dst: ptr $Rd t/StylePatch, src: ptr $Rs t/StylePatch -> ()
+    with [/mem/Write Rd, /mem/Read Rs].
+        dst.padding <- src.padding
+        dst.gap <- src.gap
+        dst.cross_gap <- src.cross_gap
+        dst.bg <- src.bg
+        dst.border_color <- src.border_color
+        dst.border_widths <- src.border_widths
+        dst.corner_radii <- src.corner_radii
+        dst.shadow <- src.shadow
+        dst.focus_ring_color <- src.focus_ring_color
+        dst.focus_ring_width <- src.focus_ring_width
+        dst.opacity <- src.opacity
+        dst.font_id <- src.font_id
+        dst.font_size <- src.font_size
+        dst.line_height <- src.line_height
+        dst.letter_spacing <- src.letter_spacing
+        dst.text_color <- src.text_color
+        dst.underline <- src.underline
+        dst.strikethrough <- src.strikethrough
+        dst.language <- src.language
+
+;;; Apply a sparse `TextStylePatch` onto a concrete `TextStyle`.
+public applyTextPatch = fun base: t/TextStyle, patch: t/TextStylePatch -> t/TextStyle.
+    t/TextStyle{
+        .font_id = patch.font_id orelse base.font_id
+        .font_size = patch.font_size orelse base.font_size
+        .line_height = patch.line_height orelse base.line_height
+        .letter_spacing = patch.letter_spacing orelse base.letter_spacing
+        .color = patch.color orelse base.color
+        .underline = patch.underline orelse base.underline
+        .strikethrough = patch.strikethrough orelse base.strikethrough
+        .language = patch.language orelse base.language
+    }
+
+;;; Extract typographic overrides from `patch` and apply them over `inherited`.
+public applyStylePatchToText = fun inherited: t/TextStyle, patch: ptr $Rp t/StylePatch -> t/TextStyle
+    with [/mem/Read Rp].
+        t/TextStyle{
+            .font_id = patch.font_id orelse inherited.font_id
+            .font_size = patch.font_size orelse inherited.font_size
+            .line_height = patch.line_height orelse inherited.line_height
+            .letter_spacing = patch.letter_spacing orelse inherited.letter_spacing
+            .color = patch.text_color orelse inherited.color
+            .underline = patch.underline orelse inherited.underline
+            .strikethrough = patch.strikethrough orelse inherited.strikethrough
+            .language = patch.language orelse inherited.language
+        }
+
+private scaleAlpha = fun c: t/Color, opacity: F32 -> t/Color.
+    [c[0], c[1], c[2], c[3] * opacity]
+
+;;; Flatten one class slot `ci` from its already-flattened parent and raw spec in place.
+private flattenOneClass = fun
+    specs_sl: ptr $Ra slice StyleClassSpec
+    res_sl: ptr $Rb slice ResolvedClass
+    ci: USize
+-> () with [/mem/Read Ra, /mem/ReadWrite Rb].
+    sp = @specs_sl[ci]
+    when not sp.defined. return
+    dst = @res_sl[ci]
+    clearResolved dst
+    dst.defined <- true
+    dst.parent <- sp.parent
+    when sp.parent is val pid.
+        pidx = USize (pid.raw ())
+        when pidx < res_sl.len and res_sl[pidx].defined.
+            pr = @res_sl[pidx]
+            copyPatchPtr @dst.base @pr.base
+            copyPatchPtr @dst.hovered @pr.hovered
+            copyPatchPtr @dst.focused @pr.focused
+            copyPatchPtr @dst.pressed @pr.pressed
+            copyPatchPtr @dst.selected @pr.selected
+            copyPatchPtr @dst.disabled @pr.disabled
+    dst.base.mergeInPlace @sp.base
+    dst.hovered.mergeInPlace @sp.hovered
+    dst.focused.mergeInPlace @sp.focused
+    dst.pressed.mergeInPlace @sp.pressed
+    dst.selected.mergeInPlace @sp.selected
+    dst.disabled.mergeInPlace @sp.disabled
+
+;;; Single-inheritance compiled stylesheet supporting O(1) runtime style resolution.
+public StyleSheet = fun R: Region -> Type. newtype struct {
+    ;;; Raw unflattened class specifications indexed by `StyleClassId.raw ()`.
+    .specs: /mem/ArrayList R StyleClassSpec = (/mem/ArrayList R StyleClassSpec).empty
+    ;;; Pre-flattened O(1) class table populated by `compile ()`.
+    .resolved: /mem/ArrayList R ResolvedClass = (/mem/ArrayList R ResolvedClass).empty
+    ;;; Map from hashed class name to assigned `StyleClassId`.
+    .names: /mem/HashMap R U64 t/StyleClassId = (/mem/HashMap R U64 t/StyleClassId).empty
+    ;;; Next automatically assigned user class identifier (`>= class_user_base`).
+    .next_user_id: U32 = t/class_user_base
+    ;;; `true` when `resolved` reflects all current `specs`.
+    .compiled: Bool = false
+} with
+    ;;; Empty uncompiled stylesheet.
+    empty = Self{}
+
+    ;;; Release all backing collections owned by this stylesheet.
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+        self.specs.deinit ()
+        self.resolved.deinit ()
+        self.names.deinit ()
+
+    ;;; Ensure internal storage can index `id` directly without large stack temporaries.
+    private ensureSlot = fun self: ptr $Rs Self, id: t/StyleClassId -> ()
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            idx = USize (id.raw ())
+            when self.specs.len () <= idx.
+                old_n = self.specs.len ()
+                new_n = idx + 1
+                self.specs.ensureCapacity new_n
+                while self.specs.len () < new_n.
+                    self.specs.append (undefined : StyleClassSpec)
+                sl = self.specs.slice ()
+                k = local old_n
+                while k < new_n.
+                    clearSpec @sl[k]
+                    k <- k + 1
+            when self.resolved.len () <= idx.
+                old_n = self.resolved.len ()
+                new_n = idx + 1
+                self.resolved.ensureCapacity new_n
+                while self.resolved.len () < new_n.
+                    self.resolved.append (undefined : ResolvedClass)
+                rsl = self.resolved.slice ()
+                k = local old_n
+                while k < new_n.
+                    clearResolved @rsl[k]
+                    k <- k + 1
+
+    ;;; Reserve and reset class slot `id` with `parent`, returning a direct pointer to populate in place.
+    beginClass = fun
+        self: ptr $Rs Self
+        id: t/StyleClassId
+        parent: opt t/StyleClassId
+    -> ptr R StyleClassSpec with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        self.ensureSlot id
+        dst = @(self.specs.slice ())[USize (id.raw ())]
+        clearSpec dst
+        dst.defined <- true
+        dst.id <- id
+        dst.parent <- parent
+        self.compiled <- false
+        dst
+
+    ;;; Define or replace a class from a pointer to `StyleClassSpec`.
+    setClassPtr = fun self: ptr $Rs Self, spec: ptr $Rp StyleClassSpec -> ()
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /mem/Read Rp, /ctrl/Err].
+            dst = self.beginClass spec.id spec.parent
+            copyPatchPtr @dst.base @spec.base
+            copyPatchPtr @dst.hovered @spec.hovered
+            copyPatchPtr @dst.focused @spec.focused
+            copyPatchPtr @dst.pressed @spec.pressed
+            copyPatchPtr @dst.selected @spec.selected
+            copyPatchPtr @dst.disabled @spec.disabled
+
+    ;;; Define or replace a class at explicit `spec.id` (marks stylesheet dirty until `compile ()`).
+    setClass = fun self: ptr $Rs Self, spec: StyleClassSpec -> ()
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            loc = local spec
+            self.setClassPtr @loc
+
+    ;;; Register a named custom class inheriting from optional `parent` and return its `StyleClassId`.
+    defineClass = fun
+        self: ptr $Rs Self
+        name: ptr $Rn slice U8
+        parent: opt t/StyleClassId
+        spec_in: StyleClassSpec
+    -> t/StyleClassId with [
+        /mem/ReadWrite Rs
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /mem/Read Rn
+        /ctrl/Err
+    ].
+        h = /hash/fnv1aBytes name
+        id = match self.names.get h.
+            val existing => existing
+            null => do
+                nid = t/StyleClassId self.next_user_id
+                self.next_user_id <- self.next_user_id + 1
+                self.names.put h nid
+                nid
+        spec = local spec_in
+        spec.id <- id
+        spec.parent <- parent
+        spec.defined <- true
+        self.setClassPtr @spec
+        id
+
+    ;;; Look up a previously registered custom class by UTF-8 name.
+    findClass = fun self: ptr $Rs Self, name: ptr $Rn slice U8 -> opt t/StyleClassId
+        with [/mem/Read Rs, /mem/Read R, /mem/Read Rn].
+            self.names.get (/hash/fnv1aBytes name)
+
+    ;;; Validate against inheritance cycles and pre-flatten every class chain for O(1) lookup.
+    compile = fun self: ptr $Rs Self -> ()
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            n = self.specs.len ()
+            when n == 0.
+                self.compiled <- true
+                return
+            when self.resolved.len () < n.
+                self.ensureSlot (t/StyleClassId (/instr/castWrap U32 (n - 1)))
+            ;; Track visitation state (`0 = unvisited`, `1 = visiting`, `2 = done`).
+            visit = /mem/allocZeroed R U8 n
+            defer /mem/free visit
+            chain = local (/mem/ArrayList R USize).empty
+            defer chain.deinit ()
+
+            specs_sl = self.specs.slice ()
+            res_sl = self.resolved.slice ()
+
+            i = local USize 0
+            while i < n.
+                res_sl[i].defined <- false
+                i <- i + 1
+
+            i <- 0
+            while i < n.
+                when visit[i] == 0, specs_sl[i].defined.
+                    chain.clear ()
+                    cur = local (opt USize) i
+                    while cur is val ci.
+                        when visit[ci] == 1.
+                            /ctrl/fail 'InvalidStyleSheet "cycle detected in StyleSheet class inheritance"
+                        when visit[ci] == 2.
+                            break
+                        visit[ci] <- 1
+                        chain.append ci
+                        cur <- match specs_sl[ci].parent.
+                            val pid => do
+                                pidx = USize (pid.raw ())
+                                if pidx < n and specs_sl[pidx].defined. pidx else null
+                            null => null
+
+                    ;; Flatten from highest unresolved ancestor downward so each parent is already resolved.
+                    csl = chain.slice ()
+                    k = local csl.len
+                    while k > 0.
+                        k <- k - 1
+                        ci = csl[k]
+                        flattenOneClass specs_sl res_sl ci
+                        visit[ci] <- 2
+                i <- i + 1
+            self.compiled <- true
+
+    ;;; Return `true` when `class_id` equals `ancestor` or inherits from `ancestor`.
+    isDescendantOf = fun self: ptr $Rs Self, class_id: t/StyleClassId, ancestor: t/StyleClassId -> Bool
+        with [/mem/Read Rs, /mem/Read R].
+            when class_id == ancestor. return true
+            res_sl = self.resolved.slice ()
+            cur = local (opt t/StyleClassId) class_id
+            steps = local U32 0
+            while cur is val cid, steps < 64.
+                idx = USize (cid.raw ())
+                when idx >= res_sl.len. return false
+                when not res_sl[idx].defined. return false
+                if res_sl[idx].parent is val pid.
+                    when pid == ancestor. return true
+                    cur <- pid
+                else
+                    return false
+                steps <- steps + 1
+            false
+
+    ;;; Resolve an element's concrete style in strict O(1) precedence order, writing directly into `out`.
+    resolveInto = fun
+        self: ptr $Rs Self
+        class_id: t/StyleClassId
+        flags: t/StateFlags
+        inherited_text: ptr $Rt t/TextStyle
+        overrides: ptr $Ro slice ClassOverrideEntry
+        local_patch: ptr $Rp t/StylePatch
+        out: ptr $Rx t/ResolvedStyle
+    -> () with [/mem/Read Rs, /mem/Read R, /mem/Read Rt, /mem/Read Ro, /mem/Read Rp, /mem/Write Rx].
+        merged = local t/StylePatch.empty
+        res_sl = self.resolved.slice ()
+        idx = USize (class_id.raw ())
+        has_cls = idx < res_sl.len and res_sl[idx].defined
+
+        ;; Precedence 1: pre-flattened StyleSheet base chain.
+        when has_cls.
+            copyPatchPtr @merged @res_sl[idx].base
+
+        ;; Precedence 2: active scoped `overrideClass` patches in stack order.
+        oi = local USize 0
+        while oi < overrides.len.
+            ov = @overrides[oi]
+            matches = if ov.include_descendants.
+                self.isDescendantOf class_id ov.class_id
+            else
+                class_id == ov.class_id
+            when matches.
+                merged.mergeInPlace @ov.patch
+            oi <- oi + 1
+
+        ;; Precedence 3: interactive state variants (`hovered < focused < pressed < selected < disabled`).
+        when has_cls.
+            rc = @res_sl[idx]
+            when flags.has t/StateFlags.bit_hovered.
+                merged.mergeInPlace @rc.hovered
+            when flags.has t/StateFlags.bit_focused.
+                merged.mergeInPlace @rc.focused
+            when flags.has t/StateFlags.bit_pressed.
+                merged.mergeInPlace @rc.pressed
+            when flags.has t/StateFlags.bit_selected.
+                merged.mergeInPlace @rc.selected
+            when flags.has t/StateFlags.bit_disabled.
+                merged.mergeInPlace @rc.disabled
+
+        ;; Precedence 5 (applied over class/variants; unset typographic fields fall back to step 4 inherited_text).
+        merged.mergeInPlace local_patch
+
+        opacity = /math/clamp (merged.opacity orelse 1.0) (F32 0.0) (F32 1.0)
+        resolved_text = local applyStylePatchToText inherited_text.* @merged
+        resolved_text.color <- scaleAlpha resolved_text.color opacity
+
+        raw_bg = merged.bg orelse t/color_transparent
+        raw_border = merged.border_color orelse t/color_transparent
+        raw_shadow = local merged.shadow orelse t/ShadowDesc{}
+        raw_shadow.color <- scaleAlpha raw_shadow.color opacity
+        raw_focus = merged.focus_ring_color orelse t/color_transparent
+
+        out.padding <- merged.padding orelse t/EdgeInsets.zero
+        out.gap <- merged.gap orelse 0.0
+        out.cross_gap <- merged.cross_gap orelse 0.0
+        out.bg <- scaleAlpha raw_bg opacity
+        out.border_color <- scaleAlpha raw_border opacity
+        out.border_widths <- merged.border_widths orelse t/border_zero
+        out.corner_radii <- merged.corner_radii orelse t/radii_zero
+        out.shadow <- raw_shadow
+        out.focus_ring_color <- scaleAlpha raw_focus opacity
+        out.focus_ring_width <- merged.focus_ring_width orelse 0.0
+        out.opacity <- opacity
+        out.text <- resolved_text
+
+    ;;; Resolve an element's concrete style in strict O(1) precedence order.
+    resolve = fun
+        self: ptr $Rs Self
+        class_id: t/StyleClassId
+        flags: t/StateFlags
+        inherited_text: t/TextStyle
+        overrides: ptr $Ro slice ClassOverrideEntry
+        local_patch: t/StylePatch
+    -> t/ResolvedStyle with [/mem/Read Rs, /mem/Read R, /mem/Read Ro].
+        it = local inherited_text
+        lp = local local_patch
+        out = local t/ResolvedStyle{}
+        self.resolveInto class_id flags @it overrides @lp @out
+        out
+
+;;; Build and compile a `StyleSheet` parameterized by dark or light palette colors.
+private buildDefaultSheet = fun R: Region, is_dark: Bool -> StyleSheet R
+    with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        s = local (StyleSheet R).empty
+        unwind defer s.deinit ()
+
+        bg_panel = if is_dark. t/hex 0x161922 else t/hex 0xF3F5F9
+        bg_surface = if is_dark. t/hex 0x1E222E else t/hex 0xFFFFFF
+        bg_card = if is_dark. t/hex 0x242938 else t/hex 0xFFFFFF
+        bg_ctrl = if is_dark. t/hex 0x2C3245 else t/hex 0xE6EAF2
+        bg_ctrl_hover = if is_dark. t/hex 0x363D54 else t/hex 0xD8DFEC
+        bg_ctrl_press = if is_dark. t/hex 0x252B3B else t/hex 0xC6D0E4
+        bg_input = if is_dark. t/hex 0x13161E else t/hex 0xFFFFFF
+        bg_popover = if is_dark. t/hex 0x222736 else t/hex 0xFFFFFF
+        bg_tooltip = if is_dark. t/hex 0x0F1117 else t/hex 0x1E222E
+
+        fg_text = if is_dark. t/hex 0xEBEEF5 else t/hex 0x1A1E29
+        fg_muted = if is_dark. t/hex 0x98A2B8 else t/hex 0x5C667D
+        fg_on_accent = t/hex 0xFFFFFF
+        fg_tooltip = t/hex 0xF4F6FA
+
+        accent = t/hex 0x3B82F6
+        accent_hover = t/hex 0x5594FA
+        accent_press = t/hex 0x2563EB
+        danger = t/hex 0xDC2626
+        danger_hover = t/hex 0xEF4444
+        danger_press = t/hex 0xB91C1C
+        ok_bg = t/hex 0x16A34A
+
+        border = if is_dark. t/hex 0x363D52 else t/hex 0xCBD3E1
+        focus_ring = t/hex 0x60A5FA
+        shadow_sm = t/ShadowDesc{ .color = t/rgba 0.0 0.0 0.0 (if is_dark. 0.4 else 0.14), .offset = [0.0, 4.0], .blur = 12.0 }
+        shadow_lg = t/ShadowDesc{ .color = t/rgba 0.0 0.0 0.0 (if is_dark. 0.55 else 0.22), .offset = [0.0, 10.0], .blur = 24.0 }
+
+        c_root = s.beginClass t/class_root null
+        c_root.base.font_id <- t/FontId.default
+        c_root.base.font_size <- 14.0
+        c_root.base.line_height <- 1.35
+        c_root.base.text_color <- fg_text
+        c_root.base.focus_ring_color <- focus_ring
+        c_root.base.focus_ring_width <- 2.0
+
+        c_surf = s.beginClass t/class_surface t/class_root
+        c_surf.base.bg <- bg_surface
+        c_surf.base.padding <- t/pad 12.0
+        c_surf.base.gap <- 8.0
+        c_surf.base.corner_radii <- t/radiiAll 6.0
+
+        c_card = s.beginClass t/class_card t/class_surface
+        c_card.base.bg <- bg_card
+        c_card.base.border_color <- border
+        c_card.base.border_widths <- t/borderAll 1.0
+        c_card.base.corner_radii <- t/radiiAll 8.0
+        c_card.base.shadow <- shadow_sm
+
+        c_panel = s.beginClass t/class_panel t/class_surface
+        c_panel.base.bg <- bg_panel
+        c_panel.base.padding <- t/pad 16.0
+        c_panel.base.gap <- 12.0
+        c_panel.base.corner_radii <- t/radii_zero
+
+        c_head = s.beginClass t/class_heading t/class_root
+        c_head.base.font_size <- 20.0
+        c_head.base.line_height <- 1.25
+
+        c_cap = s.beginClass t/class_caption t/class_root
+        c_cap.base.font_size <- 12.0
+        c_cap.base.text_color <- fg_muted
+
+        c_link = s.beginClass t/class_link t/class_root
+        c_link.base.text_color <- accent
+        c_link.hovered.text_color <- accent_hover
+        c_link.hovered.underline <- true
+        c_link.pressed.text_color <- accent_press
+        c_link.pressed.underline <- true
+
+        c_ctrl = s.beginClass t/class_control t/class_root
+        c_ctrl.base.padding <- t/padXY 12.0 6.0
+        c_ctrl.base.gap <- 6.0
+        c_ctrl.base.bg <- bg_ctrl
+        c_ctrl.base.border_color <- border
+        c_ctrl.base.border_widths <- t/borderAll 1.0
+        c_ctrl.base.corner_radii <- t/radiiAll 6.0
+        c_ctrl.hovered.bg <- bg_ctrl_hover
+        c_ctrl.pressed.bg <- bg_ctrl_press
+        c_ctrl.disabled.opacity <- 0.45
+
+        _ = s.beginClass t/class_button t/class_control
+
+        c_btn_p = s.beginClass t/class_button_primary t/class_button
+        c_btn_p.base.bg <- accent
+        c_btn_p.base.border_color <- accent
+        c_btn_p.base.text_color <- fg_on_accent
+        c_btn_p.hovered.bg <- accent_hover
+        c_btn_p.hovered.border_color <- accent_hover
+        c_btn_p.pressed.bg <- accent_press
+        c_btn_p.pressed.border_color <- accent_press
+
+        c_btn_d = s.beginClass t/class_button_danger t/class_button
+        c_btn_d.base.bg <- danger
+        c_btn_d.base.border_color <- danger
+        c_btn_d.base.text_color <- fg_on_accent
+        c_btn_d.hovered.bg <- danger_hover
+        c_btn_d.hovered.border_color <- danger_hover
+        c_btn_d.pressed.bg <- danger_press
+        c_btn_d.pressed.border_color <- danger_press
+
+        c_ibtn = s.beginClass t/class_icon_button t/class_button
+        c_ibtn.base.padding <- t/pad 6.0
+
+        c_inp = s.beginClass t/class_input t/class_control
+        c_inp.base.bg <- bg_input
+        c_inp.base.padding <- t/padXY 10.0 6.0
+        c_inp.hovered.bg <- bg_input
+        c_inp.hovered.border_color <- accent_hover
+        c_inp.focused.bg <- bg_input
+        c_inp.focused.border_color <- accent
+        c_inp.pressed.bg <- bg_input
+
+        c_chk = s.beginClass t/class_checkbox t/class_control
+        c_chk.base.padding <- t/pad 0.0
+        c_chk.base.bg <- bg_input
+        c_chk.base.corner_radii <- t/radiiAll 4.0
+        c_chk.selected.bg <- accent
+        c_chk.selected.border_color <- accent
+        c_chk.selected.text_color <- fg_on_accent
+
+        c_tog = s.beginClass t/class_toggle t/class_control
+        c_tog.base.padding <- t/pad 2.0
+        c_tog.base.corner_radii <- t/radiiAll 999.0
+        c_tog.selected.bg <- accent
+        c_tog.selected.border_color <- accent
+
+        c_rad = s.beginClass t/class_radio t/class_checkbox
+        c_rad.base.corner_radii <- t/radiiAll 999.0
+
+        c_sl = s.beginClass t/class_slider t/class_root
+        c_sl.base.padding <- t/padXY 0.0 6.0
+
+        c_slt = s.beginClass t/class_slider_track t/class_root
+        c_slt.base.bg <- bg_ctrl
+        c_slt.base.corner_radii <- t/radiiAll 999.0
+
+        c_slth = s.beginClass t/class_slider_thumb t/class_control
+        c_slth.base.padding <- t/pad 0.0
+        c_slth.base.bg <- accent
+        c_slth.base.border_color <- fg_on_accent
+        c_slth.base.border_widths <- t/borderAll 1.5
+        c_slth.base.corner_radii <- t/radiiAll 999.0
+        c_slth.hovered.bg <- accent_hover
+        c_slth.pressed.bg <- accent_press
+
+        c_prog = s.beginClass t/class_progress t/class_root
+        c_prog.base.bg <- bg_ctrl
+        c_prog.base.corner_radii <- t/radiiAll 999.0
+
+        c_progf = s.beginClass t/class_progress_fill t/class_root
+        c_progf.base.bg <- accent
+        c_progf.base.corner_radii <- t/radiiAll 999.0
+
+        c_bdg = s.beginClass t/class_badge t/class_root
+        c_bdg.base.padding <- t/padXY 8.0 2.0
+        c_bdg.base.bg <- bg_ctrl
+        c_bdg.base.corner_radii <- t/radiiAll 999.0
+        c_bdg.base.font_size <- 12.0
+
+        c_bdga = s.beginClass t/class_badge_accent t/class_badge
+        c_bdga.base.bg <- accent
+        c_bdga.base.text_color <- fg_on_accent
+
+        c_bdgo = s.beginClass t/class_badge_ok t/class_badge
+        c_bdgo.base.bg <- ok_bg
+        c_bdgo.base.text_color <- fg_on_accent
+
+        c_chip = s.beginClass t/class_chip t/class_control
+        c_chip.base.padding <- t/padXY 10.0 4.0
+        c_chip.base.corner_radii <- t/radiiAll 999.0
+        c_chip.base.font_size <- 13.0
+        c_chip.selected.bg <- accent
+        c_chip.selected.border_color <- accent
+        c_chip.selected.text_color <- fg_on_accent
+
+        c_tt = s.beginClass t/class_tooltip t/class_root
+        c_tt.base.padding <- t/padXY 8.0 5.0
+        c_tt.base.bg <- bg_tooltip
+        c_tt.base.border_color <- border
+        c_tt.base.border_widths <- t/borderAll 1.0
+        c_tt.base.corner_radii <- t/radiiAll 4.0
+        c_tt.base.text_color <- fg_tooltip
+        c_tt.base.font_size <- 12.0
+        c_tt.base.shadow <- shadow_sm
+
+        c_pop = s.beginClass t/class_popover t/class_card
+        c_pop.base.bg <- bg_popover
+        c_pop.base.padding <- t/pad 8.0
+        c_pop.base.gap <- 4.0
+        c_pop.base.shadow <- shadow_lg
+
+        c_ddi = s.beginClass t/class_dropdown_item t/class_control
+        c_ddi.base.padding <- t/padXY 10.0 6.0
+        c_ddi.base.bg <- t/color_transparent
+        c_ddi.base.border_color <- t/color_transparent
+        c_ddi.base.border_widths <- t/border_zero
+        c_ddi.base.corner_radii <- t/radiiAll 4.0
+        c_ddi.hovered.bg <- bg_ctrl_hover
+        c_ddi.selected.bg <- accent
+        c_ddi.selected.text_color <- fg_on_accent
+
+        c_mod = s.beginClass t/class_modal t/class_card
+        c_mod.base.bg <- bg_popover
+        c_mod.base.padding <- t/pad 20.0
+        c_mod.base.gap <- 12.0
+        c_mod.base.corner_radii <- t/radiiAll 10.0
+        c_mod.base.shadow <- shadow_lg
+
+        c_tab = s.beginClass t/class_tab t/class_control
+        c_tab.base.padding <- t/padXY 12.0 8.0
+        c_tab.base.bg <- t/color_transparent
+        c_tab.base.border_color <- t/color_transparent
+        c_tab.base.border_widths <- t/border_zero
+        c_tab.hovered.bg <- bg_ctrl
+        c_tab.selected.bg <- bg_ctrl
+        c_tab.selected.border_color <- accent
+        c_tab.selected.border_widths <- t/EdgeWidths [0.0, 0.0, 0.0, 2.0]
+
+        c_sb = s.beginClass t/class_scrollbar t/class_root
+        c_sb.base.bg <- t/withAlpha bg_ctrl 0.5
+        c_sb.base.corner_radii <- t/radiiAll 999.0
+
+        c_sbt = s.beginClass t/class_scrollbar_thumb t/class_root
+        c_sbt.base.bg <- t/withAlpha fg_muted 0.55
+        c_sbt.base.corner_radii <- t/radiiAll 999.0
+        c_sbt.hovered.bg <- t/withAlpha fg_muted 0.85
+        c_sbt.pressed.bg <- accent
+
+        c_div = s.beginClass t/class_divider t/class_root
+        c_div.base.bg <- border
+
+        s.compile ()
+        s
+
+;;; Construct and compile the built-in dark theme `StyleSheet`.
+public defaultDarkSheet = fun R: Region -> StyleSheet R
+    with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        buildDefaultSheet R true
+
+;;; Construct and compile the built-in light theme `StyleSheet`.
+public defaultLightSheet = fun R: Region -> StyleSheet R
+    with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        buildDefaultSheet R false

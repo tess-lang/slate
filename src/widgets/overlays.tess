@@ -1,0 +1,278 @@
+;;; Floating overlay widgets built strictly on public `/slate/core`:
+;;; `tooltip`, `popover`, `dropdown`, and `modal`.
+
+core = ~/core
+controls = ~/widgets/controls
+
+;;; Configuration descriptor for `tooltip`.
+public TooltipDesc = struct {
+    ;;; Hover delay in seconds before displaying the tooltip (`0.0` shows immediately).
+    .delay_sec: F32 = 0.35
+    ;;; Anchor point on the target element.
+    .target_anchor: core/AttachPoint = .bottom_center
+    ;;; Anchor point on the tooltip box.
+    .element_anchor: core/AttachPoint = .top_center
+    ;;; Pixel offset from the anchor point.
+    .offset: /math/Vec2 = [0.0, 6.0]
+    ;;; Floating z-index (defaults to `200`).
+    .z_index: I16 = 200
+    ;;; Style class (defaults to `core/class_tooltip`).
+    .class: core/StyleClassId = core/class_tooltip
+}
+
+private TooltipState = struct {
+    .hover_time: F32 = 0.0
+}
+
+;;; Display a non-capturing floating tooltip attached to `target` after hovering for `delay_sec`.
+public tooltip = fun
+    target: core/Interaction
+    text: ptr $R slice U8
+    desc: TooltipDesc
+-> Bool with [core/Ui, /mem/Read R].
+    tt_id = core/ElementId.mixKey target.id 0x544F_4F4C_5449_5000
+    st = local core/readState TooltipState tt_id TooltipState{}
+    fi = local core/Ui.frameInput ()
+    if target.hovered.
+        st.hover_time <- st.hover_time + fi.dt
+    else
+        st.hover_time <- 0.0
+    core/writeState TooltipState tt_id st
+
+    visible = target.hovered and st.hover_time >= desc.delay_sec
+    when visible.
+        _ = core/floatingBox core/BoxDesc{
+            .id_raw = tt_id
+            .class = desc.class
+        } core/FloatingDesc{
+            .attach_to = .element target.id
+            .target_anchor = desc.target_anchor
+            .element_anchor = desc.element_anchor
+            .offset = desc.offset
+            .pointer_mode = .passthrough
+            .collision = .flip_and_clamp
+            .z_index = desc.z_index
+        }. fun ().
+            _ = core/text text core/SpanDesc{ .wrap = false }
+    visible
+
+;;; Configuration descriptor for `popover`.
+public PopoverDesc = struct {
+    ;;; Optional static string label ID.
+    .id: opt ptr 'Constant slice U8 = null
+    ;;; Optional explicit pre-hashed ID.
+    .id_raw: opt core/ElementId = null
+    ;;; Anchor point on the trigger element.
+    .target_anchor: core/AttachPoint = .bottom_start
+    ;;; Anchor point on the popover surface.
+    .element_anchor: core/AttachPoint = .top_start
+    ;;; Pixel offset from anchor.
+    .offset: /math/Vec2 = [0.0, 4.0]
+    ;;; Floating z-index (defaults to `120`).
+    .z_index: I16 = 120
+    ;;; Style class (defaults to `core/class_popover`).
+    .class: core/StyleClassId = core/class_popover
+    ;;; Optional local style override.
+    .style: core/StylePatch = core/StylePatch.empty
+    ;;; Sizing policy.
+    .sizing: core/Sizing = core/Sizing{}
+    ;;; Dismiss automatically when clicking outside the popover.
+    .dismiss_on_outside: Bool = true
+    ;;; Dismiss automatically when pressing `Escape`.
+    .dismiss_on_escape: Bool = true
+}
+
+;;; Render a floating capturing popover anchored to `anchor_id`, mutating `open` on dismissal.
+public popover = fun
+    anchor_id: core/ElementId
+    open: ptr $Ro Bool
+    desc: PopoverDesc
+    body: fun () -> () with [core/Ui, ...$Rest]
+-> Bool with [core/Ui, /mem/ReadWrite Ro, ...Rest].
+    unless open.*. return false
+    fi = local core/Ui.frameInput ()
+    when desc.dismiss_on_escape and fi.keyPressed core/key_escape.
+        open.* <- false
+        return false
+    inter = core/floatingBox core/BoxDesc{
+        .id = desc.id
+        .id_raw = desc.id_raw
+        .class = desc.class
+        .style = desc.style
+        .sizing = desc.sizing
+        .layout = .col
+    } core/FloatingDesc{
+        .attach_to = .element anchor_id
+        .target_anchor = desc.target_anchor
+        .element_anchor = desc.element_anchor
+        .offset = desc.offset
+        .pointer_mode = .capture
+        .collision = .flip_and_clamp
+        .z_index = desc.z_index
+    } body
+
+    when desc.dismiss_on_outside and inter.outside_clicked.
+        open.* <- false
+    open.*
+
+;;; Configuration descriptor for `dropdown`.
+public DropdownDesc = struct {
+    ;;; Optional static string label ID.
+    .id: opt ptr 'Constant slice U8 = null
+    ;;; Optional explicit pre-hashed ID.
+    .id_raw: opt core/ElementId = null
+    ;;; Sizing policy for the trigger button.
+    .sizing: core/Sizing = core/Sizing{ .width = core/fitMin 140.0, .height = core/fit () }
+    ;;; Floating z-index for the menu popup (defaults to `140`).
+    .z_index: I16 = 140
+    ;;; Disabled flag.
+    .disabled: Bool = false
+}
+
+private DropdownState = struct {
+    .open: Bool = false
+    .highlighted: U32 = 0
+}
+
+;;; Render a dropdown selector button with a floating keyboard-navigable menu mutating `selected`.
+public dropdown = fun
+    items: ptr $Ri slice (ptr $Rs slice U8)
+    selected: ptr $Ra USize
+    desc: DropdownDesc
+-> Bool with [core/Ui, /mem/Read Ri, /mem/Read Rs, /mem/ReadWrite Ra].
+    when items.len == 0. return false
+    cur_sel = /math/min selected.* (items.len - 1)
+    trig = controls/button items[cur_sel] controls/ButtonDesc{
+        .id = desc.id
+        .id_raw = desc.id_raw
+        .sizing = desc.sizing
+        .disabled = desc.disabled
+    }
+
+    st_id = core/ElementId.mixKey trig.id 0x4452_4F50_444F_574E
+    st = local core/readState DropdownState st_id DropdownState{ .highlighted = /instr/castWrap U32 cur_sel }
+    when trig.clicked and not desc.disabled.
+        st.open <- not st.open
+        st.highlighted <- /instr/castWrap U32 cur_sel
+
+    changed = local false
+    when st.open and not desc.disabled.
+        fi = local core/Ui.frameInput ()
+        when fi.keyPressed core/key_down.
+            st.highlighted <- if USize st.highlighted + 1 < items.len. st.highlighted + 1 else U32 0
+        when fi.keyPressed core/key_up.
+            st.highlighted <- if st.highlighted > 0. st.highlighted - 1 else /instr/castWrap U32 (items.len - 1)
+        when fi.keyPressed core/key_enter.
+            hi_idx = /math/min (USize st.highlighted) (items.len - 1)
+            when hi_idx != cur_sel.
+                selected.* <- hi_idx
+                changed <- true
+            st.open <- false
+
+        menu_id = core/ElementId.mixKey trig.id 0x4D45_4E55_504F_5000
+        m_id = core/Ui.openBox core/BoxDesc{
+            .id_raw = menu_id
+            .class = core/class_popover
+            .sizing = core/sizing (core/percent 1.0) (core/fit ())
+            .layout = .col
+            .floating = core/FloatingDesc{
+                .attach_to = .element trig.id
+                .target_anchor = .bottom_start
+                .element_anchor = .top_start
+                .offset = [0.0, 4.0]
+                .pointer_mode = .capture
+                .collision = .flip_and_clamp
+                .z_index = desc.z_index
+            }
+        }
+        do
+            defer core/Ui.closeBox ()
+            i = local USize 0
+            while i < items.len.
+                idx = i
+                core/Ui.pushIdScope (U64 idx)
+                do
+                    defer core/Ui.popIdScope ()
+                    is_hl = idx == USize st.highlighted
+                    item_id = core/Ui.openBox core/BoxDesc{
+                        .class = core/class_dropdown_item
+                        .sizing = core/growW ()
+                        .interactive = true
+                        .focusable = true
+                        .selected = is_hl
+                        .cursor = .pointer
+                    }
+                    do
+                        defer core/Ui.closeBox ()
+                        _ = core/text items[idx] core/SpanDesc{ .wrap = false }
+                    item_inter = core/Ui.queryInteraction item_id
+                    when item_inter.hovered.
+                        st.highlighted <- /instr/castWrap U32 idx
+                    when item_inter.clicked.
+                        when idx != cur_sel.
+                            selected.* <- idx
+                            changed <- true
+                        st.open <- false
+                i <- i + 1
+        menu_inter = core/Ui.queryInteraction m_id
+
+        when menu_inter.outside_clicked or fi.keyPressed core/key_escape.
+            st.open <- false
+
+    core/writeState DropdownState st_id st
+    changed
+
+;;; Configuration descriptor for `modal`.
+public ModalDesc = struct {
+    ;;; Optional static string label ID.
+    .id: opt ptr 'Constant slice U8 = null
+    ;;; Optional explicit pre-hashed ID.
+    .id_raw: opt core/ElementId = null
+    ;;; Semantic style class (defaults to `core/class_modal`).
+    .class: core/StyleClassId = core/class_modal
+    ;;; Optional local style override.
+    .style: core/StylePatch = core/StylePatch.empty
+    ;;; Sizing policy (defaults to constrained width up to 480px).
+    .sizing: core/Sizing = core/Sizing{ .width = core/fitRange 280.0 480.0, .height = core/fit () }
+    ;;; Full-viewport backdrop dim color.
+    .backdrop_color: opt core/Color = core/rgba 0.0 0.0 0.0 0.55
+    ;;; Floating z-index (defaults to `300`).
+    .z_index: I16 = 300
+    ;;; Dismiss automatically when pressing `Escape`.
+    .dismiss_on_escape: Bool = true
+    ;;; Dismiss automatically when clicking the modal backdrop.
+    .dismiss_on_backdrop: Bool = true
+}
+
+;;; Render a centered modal dialog with backdrop dim, focus trapping, and Escape/backdrop dismissal.
+public modal = fun
+    open: ptr $Ro Bool
+    desc: ModalDesc
+    body: fun () -> () with [core/Ui, ...$Rest]
+-> Bool with [core/Ui, /mem/ReadWrite Ro, ...Rest].
+    unless open.*. return false
+    fi = local core/Ui.frameInput ()
+    when desc.dismiss_on_escape and fi.keyPressed core/key_escape.
+        open.* <- false
+        return false
+    inter = core/floatingBox core/BoxDesc{
+        .id = desc.id
+        .id_raw = desc.id_raw
+        .class = desc.class
+        .style = desc.style
+        .sizing = desc.sizing
+        .layout = .col
+    } core/FloatingDesc{
+        .attach_to = .root
+        .target_anchor = .center
+        .element_anchor = .center
+        .pointer_mode = .capture
+        .collision = .clamp
+        .z_index = desc.z_index
+        .modal = true
+        .backdrop_color = desc.backdrop_color
+    } body
+
+    when desc.dismiss_on_backdrop and inter.outside_clicked.
+        open.* <- false
+    open.*

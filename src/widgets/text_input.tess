@@ -1,0 +1,414 @@
+;;; Single-line BiDi and grapheme-cluster-aware editable text field built strictly on `/slate/core`.
+;;;
+;;; Supports visual `Left`/`Right` caret motion across mixed LTR/RTL runs, click-to-caret
+;;; (with proportional ligature splitting), disjoint multi-rect selection highlights,
+;;; UAX #29 grapheme `Backspace`/`Delete`, `Home`/`End`, `Ctrl+A`/`C`/`X`/`V`, and horizontal scroll.
+
+core = ~/core
+
+;;; Configuration descriptor for `textInput`.
+public TextInputDesc = struct {
+    ;;; Optional static string label ID.
+    .id: opt ptr 'Constant slice U8 = null
+    ;;; Optional explicit pre-hashed ID.
+    .id_raw: opt core/ElementId = null
+    ;;; Placeholder string displayed when the input buffer is empty.
+    .placeholder: ptr 'Constant slice U8 = ""
+    ;;; Semantic style class (defaults to `core/class_input`).
+    .class: core/StyleClassId = core/class_input
+    ;;; Optional local style override.
+    .style: core/StylePatch = core/StylePatch.empty
+    ;;; Sizing policy (defaults to growing width, fitting height).
+    .sizing: core/Sizing = core/growW ()
+    ;;; Maximum allowed UTF-8 byte length.
+    .max_len: USize = 512
+    ;;; Optional explicit BiDi base direction (`null` uses `.auto` for natural BiDi typing).
+    .direction: opt core/Direction = null
+    ;;; Disabled flag blocking edits and focus.
+    .disabled: Bool = false
+}
+
+;;; Return status from `textInput` including caret, selection range, and disjoint rect count.
+public TextInputResult = struct {
+    ;;; `true` when the text buffer was modified on this frame.
+    .changed: Bool = false
+    ;;; `true` when `Enter` was pressed while focused.
+    .submitted: Bool = false
+    ;;; `true` when this input currently holds keyboard focus.
+    .focused: Bool = false
+    ;;; Current caret logical UTF-8 byte offset.
+    .caret_byte: USize = 0
+    ;;; Inclusive selection start logical byte offset.
+    .selection_start: USize = 0
+    ;;; Exclusive selection end logical byte offset.
+    .selection_end: USize = 0
+    ;;; Number of visual selection highlight rects produced for the current selection (`>= 2` when BiDi-disjoint).
+    .selection_rect_count: USize = 0
+    ;;; Underlying box `Interaction`.
+    .interaction: core/Interaction = core/Interaction{}
+}
+
+private TextInputState = struct {
+    .caret_byte: U32 = 0
+    .anchor_byte: U32 = 0
+    .scroll_x: F32 = 0.0
+    .initialized: Bool = false
+}
+
+;;; Delete byte range `[lo, hi)` from `buf` in place.
+private deleteRange = fun
+    buf: ptr $Rb (/mem/ArrayList $Ra U8)
+    lo: USize
+    hi: USize
+-> () with [/mem/ReadWrite Rb, /mem/ReadWrite Ra].
+    n = buf.len ()
+    when lo >= hi or hi > n. return
+    sl = buf.slice ()
+    tail = n - hi
+    i = local USize 0
+    while i < tail.
+        sl[lo + i] <- sl[hi + i]
+        i <- i + 1
+    buf.truncate (n - (hi - lo))
+
+;;; Insert `bytes` at byte index `pos` inside `buf`.
+private insertBytesAt = fun
+    buf: ptr $Rb (/mem/ArrayList $Ra U8)
+    pos: USize
+    bytes: ptr $Rs slice U8
+    max_len: USize
+-> USize with [/mem/ReadWrite Rb, /mem/ReadWrite Ra, /mem/Alloc Ra, /mem/Read Rs, /ctrl/Err].
+    n = buf.len ()
+    when bytes.len == 0 or n >= max_len. return 0
+    room = max_len - n
+    ins = /math/min bytes.len room
+    when ins == 0. return 0
+    ;; Append placeholder bytes then shift tail rightward.
+    i = local USize 0
+    while i < ins.
+        buf.append (U8 0)
+        i <- i + 1
+    sl = buf.slice ()
+    k = local n
+    while k > pos.
+        k <- k - 1
+        sl[k + ins] <- sl[k]
+    i <- 0
+    while i < ins.
+        sl[pos + i] <- bytes[i]
+        i <- i + 1
+    ins
+
+;;; Return the byte offset of the previous UAX #29 grapheme cluster boundary strictly before `caret`.
+private prevGraphemeByte = fun text: ptr $R slice U8, caret: USize -> USize with [/mem/Read R].
+    when caret == 0 or text.len == 0. return 0
+    lim = /math/min caret text.len
+    it = local /unicode/graphemeIter text[0 ..< lim]
+    prev = local USize 0
+    cur = local USize 0
+    while it.next () is val gr.
+        prev <- cur
+        cur <- cur + gr.len
+    prev
+
+;;; Return the byte offset of the next UAX #29 grapheme cluster boundary strictly after `caret`.
+private nextGraphemeByte = fun text: ptr $R slice U8, caret: USize -> USize with [/mem/Read R].
+    when caret >= text.len. return text.len
+    it = local /unicode/graphemeIter text[caret ..< text.len]
+    match it.next ().
+        val gr => caret + gr.len
+        null => text.len
+
+;;; Render a single-line BiDi-aware editable text field mutating `buf`.
+public textInput = fun
+    buf: ptr $Rb (/mem/ArrayList $Ra U8)
+    desc: TextInputDesc
+-> TextInputResult with [core/Ui, /mem/ReadWrite Rb, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
+    ;; Open the outer box first to obtain its resolved `ElementId` and previous-frame `Interaction`.
+    id = core/Ui.openBox core/BoxDesc{
+        .id = desc.id
+        .id_raw = desc.id_raw
+        .class = desc.class
+        .style = desc.style
+        .sizing = desc.sizing
+        .layout = .row
+        .align_items = .center
+        .clip = core/ClipDesc{ .clip_x = true, .clip_y = true }
+        .interactive = true
+        .focusable = true
+        .disabled = desc.disabled
+        .cursor = if desc.disabled. .not_allowed else .text
+    }
+    defer core/Ui.closeBox ()
+
+    inter = core/Ui.queryInteraction id
+    fi = local core/Ui.frameInput ()
+
+    ;; Acquire keyboard focus immediately on pointer press inside the input.
+    focused = local inter.focused
+    when not desc.disabled and inter.pressed and fi.isMousePressed core/mouse_left.
+        core/Ui.requestFocus id
+        focused <- true
+
+    st = local core/readState TextInputState id TextInputState{}
+    unless st.initialized.
+        st.initialized <- true
+        st.caret_byte <- /instr/castWrap U32 (buf.len ())
+        st.anchor_byte <- st.caret_byte
+
+    ;; Clamp persisted offsets against external caller mutations to `buf`.
+    cur_len = /instr/castWrap U32 (buf.len ())
+    when st.caret_byte > cur_len. st.caret_byte <- cur_len
+    when st.anchor_byte > cur_len. st.anchor_byte <- cur_len
+
+    ;; Resolve active typography and direction for single-line BiDi layout.
+    flags = local core/StateFlags.none
+    flags <- flags.withFlag core/StateFlags.bit_hovered inter.hovered
+    flags <- flags.withFlag core/StateFlags.bit_focused focused
+    flags <- flags.withFlag core/StateFlags.bit_disabled desc.disabled
+    rstyle = core/Ui.resolveClass desc.class flags
+    ts = rstyle.text
+    dir_pref: core/Direction = desc.direction orelse .auto
+
+    line = local (core/SingleLineLayout Ra).empty
+    defer line.deinit ()
+    core/Ui.layoutSingleLine (buf.slice ()) ts dir_pref @line
+
+    pins = rstyle.padding.resolvePhysical line.base_dir
+    inner_w = /math/max (F32 1.0) (inter.rect.w - pins.left - pins.right)
+
+    changed = local false
+    submitted = local false
+
+    unless desc.disabled.
+        ;; Click-to-caret and drag-to-select hit-testing.
+        when (inter.pressed or inter.dragging) and inter.rect.w > 0.0.
+            local_x = (fi.pointer_x - (inter.rect.x + pins.left)) + st.scroll_x
+            hit_b = core/hitTestSingleLineX @line (buf.slice ()) local_x
+            st.caret_byte <- /instr/castWrap U32 hit_b
+            when fi.isMousePressed core/mouse_left and not fi.modifiers.shift ().
+                st.anchor_byte <- st.caret_byte
+
+        ;; Keyboard navigation, selection, clipboard, and editing when focused.
+        when focused.
+            ki = local USize 0
+            kn = USize fi.key_event_count
+            while ki < kn.
+                ev = fi.key_events[ki]
+                when ev.pressed.
+                    has_sel = st.caret_byte != st.anchor_byte
+                    sel_lo = USize (/math/min st.caret_byte st.anchor_byte)
+                    sel_hi = USize (/math/max st.caret_byte st.anchor_byte)
+
+                    if ev.mods.ctrl () and ev.key == core/key_a.
+                        st.anchor_byte <- 0
+                        st.caret_byte <- /instr/castWrap U32 (buf.len ())
+                    else if ev.mods.ctrl () and ev.key == core/key_c.
+                        when has_sel.
+                            core/Ui.copyToClipboard (buf.slice ())[sel_lo ..< sel_hi]
+                    else if ev.mods.ctrl () and ev.key == core/key_x.
+                        when has_sel.
+                            core/Ui.copyToClipboard (buf.slice ())[sel_lo ..< sel_hi]
+                            deleteRange buf sel_lo sel_hi
+                            st.caret_byte <- /instr/castWrap U32 sel_lo
+                            st.anchor_byte <- st.caret_byte
+                            changed <- true
+                            core/Ui.layoutSingleLine (buf.slice ()) ts dir_pref @line
+                    else if ev.mods.ctrl () and ev.key == core/key_v.
+                        if fi.paste_len > 0.
+                            when has_sel.
+                                deleteRange buf sel_lo sel_hi
+                                st.caret_byte <- /instr/castWrap U32 sel_lo
+                                st.anchor_byte <- st.caret_byte
+                            ins = insertBytesAt buf (USize st.caret_byte) fi.paste_text[0 ..< USize fi.paste_len] desc.max_len
+                            st.caret_byte <- st.caret_byte + /instr/castWrap U32 ins
+                            st.anchor_byte <- st.caret_byte
+                            when ins > 0.
+                                changed <- true
+                                core/Ui.layoutSingleLine (buf.slice ()) ts dir_pref @line
+                        else
+                            core/Ui.requestPaste ()
+                    else if ev.key == core/key_left or ev.key == core/key_right.
+                        move_right = ev.key == core/key_right
+                        if has_sel and not ev.mods.shift ().
+                            ;; Collapse selection to the visual edge matching arrow direction.
+                            c_pos = core/caretXForByte @line (buf.slice ()) (USize st.caret_byte)
+                            a_pos = core/caretXForByte @line (buf.slice ()) (USize st.anchor_byte)
+                            pick_caret = if move_right. c_pos.x >= a_pos.x else c_pos.x <= a_pos.x
+                            target = if pick_caret. st.caret_byte else st.anchor_byte
+                            st.caret_byte <- target
+                            st.anchor_byte <- target
+                        else
+                            next_b = core/moveCaretVisual Ra @line (buf.slice ()) (USize st.caret_byte) move_right
+                            st.caret_byte <- /instr/castWrap U32 next_b
+                            unless ev.mods.shift ().
+                                st.anchor_byte <- st.caret_byte
+                    else if ev.key == core/key_home.
+                        st.caret_byte <- 0
+                        unless ev.mods.shift (). st.anchor_byte <- 0
+                    else if ev.key == core/key_end.
+                        st.caret_byte <- /instr/castWrap U32 (buf.len ())
+                        unless ev.mods.shift (). st.anchor_byte <- st.caret_byte
+                    else if ev.key == core/key_backspace.
+                        if has_sel.
+                            deleteRange buf sel_lo sel_hi
+                            st.caret_byte <- /instr/castWrap U32 sel_lo
+                            st.anchor_byte <- st.caret_byte
+                            changed <- true
+                            core/Ui.layoutSingleLine (buf.slice ()) ts dir_pref @line
+                        else if st.caret_byte > 0.
+                            pb = prevGraphemeByte (buf.slice ()) (USize st.caret_byte)
+                            deleteRange buf pb (USize st.caret_byte)
+                            st.caret_byte <- /instr/castWrap U32 pb
+                            st.anchor_byte <- st.caret_byte
+                            changed <- true
+                            core/Ui.layoutSingleLine (buf.slice ()) ts dir_pref @line
+                        else
+                            ()
+                    else if ev.key == core/key_delete.
+                        if has_sel.
+                            deleteRange buf sel_lo sel_hi
+                            st.caret_byte <- /instr/castWrap U32 sel_lo
+                            st.anchor_byte <- st.caret_byte
+                            changed <- true
+                            core/Ui.layoutSingleLine (buf.slice ()) ts dir_pref @line
+                        else if USize st.caret_byte < buf.len ().
+                            nb = nextGraphemeByte (buf.slice ()) (USize st.caret_byte)
+                            deleteRange buf (USize st.caret_byte) nb
+                            changed <- true
+                            core/Ui.layoutSingleLine (buf.slice ()) ts dir_pref @line
+                        else
+                            ()
+                    else if ev.key == core/key_enter.
+                        submitted <- true
+                    else
+                        ()
+                ki <- ki + 1
+
+            ;; Handle asynchronous host paste text arriving on a subsequent frame.
+            when fi.paste_len > 0 and not changed.
+                has_paste_key = local false
+                pk = local USize 0
+                while pk < kn.
+                    when
+                        fi.key_events[pk].pressed
+                        fi.key_events[pk].mods.ctrl ()
+                        fi.key_events[pk].key == core/key_v
+                    .
+                        has_paste_key <- true
+                    pk <- pk + 1
+                unless has_paste_key.
+                    when st.caret_byte != st.anchor_byte.
+                        lo = USize (/math/min st.caret_byte st.anchor_byte)
+                        hi = USize (/math/max st.caret_byte st.anchor_byte)
+                        deleteRange buf lo hi
+                        st.caret_byte <- /instr/castWrap U32 lo
+                        st.anchor_byte <- st.caret_byte
+                    ins = insertBytesAt buf (USize st.caret_byte) fi.paste_text[0 ..< USize fi.paste_len] desc.max_len
+                    st.caret_byte <- st.caret_byte + /instr/castWrap U32 ins
+                    st.anchor_byte <- st.caret_byte
+                    when ins > 0.
+                        changed <- true
+                        core/Ui.layoutSingleLine (buf.slice ()) ts dir_pref @line
+
+            ;; Insert typed UTF-32 characters at caret (replacing active selection if present).
+            ci = local USize 0
+            cn = USize fi.char_count
+            while ci < cn.
+                cp = fi.chars[ci]
+                when cp >= 0x20 and cp != 0x7F.
+                    when st.caret_byte != st.anchor_byte.
+                        lo = USize (/math/min st.caret_byte st.anchor_byte)
+                        hi = USize (/math/max st.caret_byte st.anchor_byte)
+                        deleteRange buf lo hi
+                        st.caret_byte <- /instr/castWrap U32 lo
+                        st.anchor_byte <- st.caret_byte
+                    enc_buf = local [U8 0] ** 4
+                    when /unicode/encodeUtf8 cp enc_buf[0 ..< 4] is val elen.
+                        ins = insertBytesAt buf (USize st.caret_byte) enc_buf[0 ..< USize elen] desc.max_len
+                        st.caret_byte <- st.caret_byte + /instr/castWrap U32 ins
+                        st.anchor_byte <- st.caret_byte
+                        when ins > 0. changed <- true
+                ci <- ci + 1
+
+            when changed.
+                core/Ui.layoutSingleLine (buf.slice ()) ts dir_pref @line
+
+    ;; Compute caret X and keep caret inside the visible horizontal scroll window.
+    caret_pos = core/caretXForByte @line (buf.slice ()) (USize st.caret_byte)
+    when inter.rect.w > 0.0.
+        if caret_pos.x < st.scroll_x.
+            st.scroll_x <- caret_pos.x
+        else if caret_pos.x > st.scroll_x + inner_w - 2.0.
+            st.scroll_x <- /math/max (F32 0.0) (caret_pos.x - inner_w + 2.0)
+        else
+            ()
+
+    sel_lo = USize (/math/min st.caret_byte st.anchor_byte)
+    sel_hi = USize (/math/max st.caret_byte st.anchor_byte)
+
+    sel_rects = local (/mem/ArrayList Ra core/Rect).empty
+    defer sel_rects.deinit ()
+    when focused and sel_lo < sel_hi.
+        core/selectionRectsForRange @line (buf.slice ()) sel_lo sel_hi 0.0 line.line_height @sel_rects
+
+    ;; Emit disjoint selection highlight overlays clipped to the input box.
+    sel_sl = sel_rects.slice ()
+    si = local USize 0
+    while si < sel_sl.len.
+        sr = sel_sl[si]
+        core/box core/BoxDesc{
+            .sizing = core/fixed2 sr.w sr.h
+            .style = core/StylePatch{ .bg = core/hexAlpha 0x3B82F6 0.35 }
+            .floating = core/FloatingDesc{
+                .attach_to = .parent
+                .target_anchor = .top_left
+                .element_anchor = .top_left
+                .offset = [pins.left + sr.x - st.scroll_x, pins.top]
+                .pointer_mode = .passthrough
+                .collision = .none
+                .clip_to = .attached_parent
+                .z_index = 1
+            }
+        }. fun (). ()
+        si <- si + 1
+
+    ;; Emit text content or muted placeholder.
+    if buf.len () > 0.
+        core/withDirection dir_pref. fun ().
+            _ = core/text (buf.slice ()) core/SpanDesc{ .wrap = false }
+    else
+        _ = core/text desc.placeholder core/SpanDesc{
+            .class = core/class_caption
+            .wrap = false
+        }
+
+    ;; Emit caret bar overlay while focused.
+    when focused and not desc.disabled.
+        core/box core/BoxDesc{
+            .sizing = core/fixed2 1.5 line.line_height
+            .style = core/StylePatch{ .bg = ts.color }
+            .floating = core/FloatingDesc{
+                .attach_to = .parent
+                .target_anchor = .top_left
+                .element_anchor = .top_left
+                .offset = [pins.left + caret_pos.x - st.scroll_x, pins.top]
+                .pointer_mode = .passthrough
+                .collision = .none
+                .clip_to = .attached_parent
+                .z_index = 2
+            }
+        }. fun (). ()
+
+    core/writeState TextInputState id st
+
+    TextInputResult{
+        .changed = changed
+        .submitted = submitted
+        .focused = focused
+        .caret_byte = USize st.caret_byte
+        .selection_start = sel_lo
+        .selection_end = sel_hi
+        .selection_rect_count = sel_sl.len
+        .interaction = inter
+    }

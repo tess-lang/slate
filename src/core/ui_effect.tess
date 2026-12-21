@@ -1,0 +1,1020 @@
+;;; Immediate-mode `effect Ui`, `UiContext R`, frame runner, and `defer`-safe scoped builder helpers.
+
+t = ~/core/types
+style_mod = ~/core/style
+inp = ~/core/input
+cmds = ~/core/commands
+state_mod = ~/core/state
+arena_mod = ~/core/arena
+inline_mod = ~/core/inline
+layout_mod = ~/core/layout
+
+;;; Immediate-mode UI builder effect designed with flat, region-free operations for future Wasm32 mod parity.
+public Ui = effect.
+    ;;; Open a container or visual box element and push it onto the active parent stack.
+    openBox : fun desc: t/BoxDesc -> t/ElementId
+    ;;; Close the topmost open box element on the active parent stack.
+    closeBox : fun () -> ()
+    ;;; Emit a standalone text leaf or inline span inside the current `.inline_flow` container.
+    emitText : fun text: ptr $R slice U8, desc: t/SpanDesc -> t/ElementId with [/mem/Read R]
+    ;;; Emit a textured image leaf element.
+    emitImage : fun desc: t/ImageDesc -> t/ElementId
+    ;;; Emit a backend-defined custom draw leaf element.
+    emitCustom : fun desc: t/CustomDesc -> t/ElementId
+    ;;; Emit an explicit mandatory line break inside the current `.inline_flow` container.
+    emitLineBreak : fun () -> ()
+    ;;; Push a keyed scope onto the hierarchical `ElementId` stack (for dynamic loops).
+    pushIdScope : fun key: U64 -> ()
+    ;;; Pop the topmost scope from the `ElementId` stack.
+    popIdScope : fun () -> ()
+    ;;; Push a bidirectional layout direction preference onto the direction stack.
+    pushDirection : fun dir: t/Direction -> ()
+    ;;; Pop the topmost direction preference from the direction stack.
+    popDirection : fun () -> ()
+    ;;; Push an active `StyleSheetId` for the enclosed subtree.
+    pushStyleSheet : fun sheet_id: t/StyleSheetId -> ()
+    ;;; Pop the topmost `StyleSheetId` from the stylesheet stack.
+    popStyleSheet : fun () -> ()
+    ;;; Push a scoped class override patch for the enclosed subtree.
+    pushClassOverride : fun class_id: t/StyleClassId, patch: t/StylePatch, include_descendants: Bool -> ()
+    ;;; Pop the topmost scoped class override.
+    popClassOverride : fun () -> ()
+    ;;; Push a sparse inherited `TextStylePatch` for the enclosed subtree.
+    pushTextStyle : fun patch: t/TextStylePatch -> ()
+    ;;; Pop the topmost inherited typography override.
+    popTextStyle : fun () -> ()
+    ;;; Query the active inherited `Direction` preference.
+    currentDirection : fun () -> t/Direction
+    ;;; Query the active inherited `TextStyle`.
+    currentTextStyle : fun () -> t/TextStyle
+    ;;; Resolve a style class with state flags against the active `StyleSheet` and override stack.
+    resolveClass : fun class_id: t/StyleClassId, flags: t/StateFlags -> t/ResolvedStyle
+    ;;; Query previous-frame bounds and current-frame pointer/focus interaction for `id`.
+    queryInteraction : fun id: t/ElementId -> t/Interaction
+    ;;; Return a copy of the current frame's `FrameInput` snapshot.
+    frameInput : fun () -> inp/FrameInput
+    ;;; Request a platform cursor shape hint for this frame.
+    setCursor : fun shape: t/CursorShape -> ()
+    ;;; Request copying UTF-8 `text` to the host clipboard in `FrameOutput`.
+    copyToClipboard : fun text: ptr $R slice U8 -> () with [/mem/Read R]
+    ;;; Request host clipboard paste text on the next frame in `FrameOutput`.
+    requestPaste : fun () -> ()
+    ;;; Programmatically move keyboard focus to `id`.
+    requestFocus : fun id: t/ElementId -> ()
+    ;;; Programmatically clear keyboard focus.
+    releaseFocus : fun () -> ()
+    ;;; Programmatically update persisted scroll offset `(sx, sy)` on scrollable container `id`.
+    setScrollOffset : fun id: t/ElementId, sx: F32, sy: F32 -> ()
+    ;;; Read raw bytes from persistent typed widget state slot `(id, type_hash)` into `dst`.
+    readStateRaw : fun id: t/ElementId, type_hash: U64, dst: ptr $Rd slice U8 -> Bool with [/mem/Write Rd]
+    ;;; Write raw bytes `src` into persistent typed widget state slot `(id, type_hash)`.
+    writeStateRaw : fun id: t/ElementId, type_hash: U64, src: ptr $Rs slice U8 -> () with [/mem/Read Rs]
+    ;;; Shape and UAX #9 L1/L2-reorder a single-line UTF-8 string for BiDi text widgets.
+    layoutSingleLine : fun
+        text: ptr $Rt slice U8
+        ts: t/TextStyle
+        dir: t/Direction
+        out: ptr $Ro (inline_mod/SingleLineLayout $Ra)
+    -> () with [/mem/Read Rt, /mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err]
+
+private IdScopeFrame = struct {
+    .base_id: t/ElementId = t/ElementId.none
+    .next_ordinal: U32 = 0
+}
+
+private OpenBoxFrame = struct {
+    .node_idx: U32 = 0
+    .pushed_dir: Bool = false
+    .pushed_text: Bool = false
+    .pushed_id: Bool = false
+}
+
+;;; Standalone region-polymorphic immediate-mode UI runtime context.
+public UiContext = fun R: Region -> Type. newtype struct {
+    ;;; Reusable zero-churn per-frame layout, inline, and command pools.
+    .arena: arena_mod/FrameArena R = (arena_mod/FrameArena R).empty
+    ;;; Persistent ID-keyed runtime state, scroll offsets, typed slots, and `FocusManager`.
+    .store: state_mod/StateStore R = (state_mod/StateStore R).empty
+    ;;; Compiled `StyleSheet` table indexed by `StyleSheetId.raw ()`.
+    .stylesheets: /mem/ArrayList R (style_mod/StyleSheet R) = (/mem/ArrayList R (style_mod/StyleSheet R)).empty
+    ;;; Previous frame's z-ordered `HitEntry` list queried during `beginFrame`.
+    .prev_hits: /mem/ArrayList R inp/HitEntry = (/mem/ArrayList R inp/HitEntry).empty
+    ;;; Current frame's input snapshot.
+    .input: inp/FrameInput = inp/FrameInput{}
+    ;;; Current frame's host output hints.
+    .output: inp/FrameOutput = inp/FrameOutput.empty
+    ;;; Result of running z-ordered hit-testing at `beginFrame`.
+    .hit: inp/HitTestResult = inp/HitTestResult{}
+    ;;; Element currently holding pointer capture while primary button is held.
+    .active_id: t/ElementId = t/ElementId.none
+    ;;; Element that completed a primary click on this frame.
+    .clicked_id: t/ElementId = t/ElementId.none
+    ;;; Element whose pointer capture ended on this frame.
+    .released_id: t/ElementId = t/ElementId.none
+    ;;; Monotonic frame counter (`1`-based once first frame starts).
+    .frame_index: U64 = 0
+    ;;; Active open box stack during tree construction.
+    .box_stack: /mem/ArrayList R OpenBoxFrame = (/mem/ArrayList R OpenBoxFrame).empty
+    ;;; Hierarchical `ElementId` scope stack.
+    .id_stack: /mem/ArrayList R IdScopeFrame = (/mem/ArrayList R IdScopeFrame).empty
+    ;;; Inherited `Direction` stack.
+    .dir_stack: /mem/ArrayList R t/Direction = (/mem/ArrayList R t/Direction).empty
+    ;;; Scoped `StyleSheetId` stack.
+    .sheet_stack: /mem/ArrayList R t/StyleSheetId = (/mem/ArrayList R t/StyleSheetId).empty
+    ;;; Scoped `overrideClass` patch stack.
+    .override_stack: /mem/ArrayList R style_mod/ClassOverrideEntry = (/mem/ArrayList R style_mod/ClassOverrideEntry).empty
+    ;;; Inherited `TextStyle` stack.
+    .text_style_stack: /mem/ArrayList R t/TextStyle = (/mem/ArrayList R t/TextStyle).empty
+} with
+    ;;; Initialize a `UiContext R` with built-in dark (`sheet_default`) and light (`sheet_light`) themes.
+    init = fun () -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        ctx = local Self{}
+        unwind defer ctx.deinit ()
+        dark = style_mod/defaultDarkSheet R
+        ctx.stylesheets.append dark
+        light = style_mod/defaultLightSheet R
+        ctx.stylesheets.append light
+        ctx
+
+    ;;; Release all per-frame arenas, persistent stores, and compiled stylesheets.
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+        self.arena.deinit ()
+        self.store.deinit ()
+        i = local USize 0
+        while i < self.stylesheets.len ().
+            (self.stylesheets.slice ())[i].deinit ()
+            i <- i + 1
+        self.stylesheets.deinit ()
+        self.prev_hits.deinit ()
+        self.box_stack.deinit ()
+        self.id_stack.deinit ()
+        self.dir_stack.deinit ()
+        self.sheet_stack.deinit ()
+        self.override_stack.deinit ()
+        self.text_style_stack.deinit ()
+
+    ;;; Register a custom `StyleSheet` (compiling if needed) and return its `StyleSheetId`.
+    registerStyleSheet = fun self: ptr $Rs Self, sheet_in: style_mod/StyleSheet R -> t/StyleSheetId
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            sheet = local sheet_in
+            unless sheet.compiled.
+                sheet.compile ()
+            id = t/StyleSheetId (/instr/castWrap U32 (self.stylesheets.len ()))
+            self.stylesheets.append sheet
+            id
+
+    ;;; Replace an existing compiled `StyleSheet` in place (ideal for live asset hot-reloading).
+    replaceStyleSheet = fun
+        self: ptr $Rs Self
+        id: t/StyleSheetId
+        sheet_in: style_mod/StyleSheet R
+    -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        idx = USize (id.raw ())
+        when idx >= self.stylesheets.len ().
+            /ctrl/fail 'InvalidStyleSheet "StyleSheetId out of range"
+        sheet = local sheet_in
+        unless sheet.compiled.
+            sheet.compile ()
+        (self.stylesheets.slice ())[idx].deinit ()
+        (self.stylesheets.slice ())[idx] <- sheet
+
+    ;;; Return the active compiled `StyleSheetId` from the top of `sheet_stack`.
+    private activeSheetIndex = fun self: ptr $Rs Self -> USize with [/mem/Read Rs, /mem/Read R].
+        n = self.sheet_stack.len ()
+        sid = if n > 0. (self.sheet_stack.slice ())[n - 1] else t/StyleSheetId.default
+        idx = USize (sid.raw ())
+        if idx < self.stylesheets.len (). idx else USize 0
+
+    ;;; Return the active inherited `Direction` preference.
+    private topDirection = fun self: ptr $Rs Self -> t/Direction with [/mem/Read Rs, /mem/Read R].
+        n = self.dir_stack.len ()
+        if n > 0. (self.dir_stack.slice ())[n - 1] else .ltr
+
+    ;;; Return the active inherited `TextStyle`.
+    private topTextStyle = fun self: ptr $Rs Self -> t/TextStyle with [/mem/Read Rs, /mem/Read R].
+        n = self.text_style_stack.len ()
+        if n > 0. (self.text_style_stack.slice ())[n - 1] else t/TextStyle{}
+
+    ;;; Derive a hierarchical `ElementId` from the current `id_stack` and optional explicit ID fields.
+    private nextElementId = fun
+        self: ptr $Rs Self
+        id_label: opt ptr 'Constant slice U8
+        id_raw: opt t/ElementId
+        id_index: U64
+    -> t/ElementId with [/mem/ReadWrite Rs, /mem/ReadWrite R].
+        when id_raw is val raw_id, raw_id.isValid ().
+            return raw_id
+        n = self.id_stack.len ()
+        when n == 0. return t/ElementId.fromRaw 1
+        top = @(self.id_stack.slice ())[n - 1]
+        ord = top.next_ordinal
+        top.next_ordinal <- ord + 1
+        match id_label.
+            val lbl => t/ElementId.mixLabel top.base_id lbl id_index
+            null => t/ElementId.mixOrdinal top.base_id ord
+
+    ;;; Compute previous-frame bounds and current-frame interaction state for `id`.
+    public queryInteractionFor = fun self: ptr $Rs Self, id: t/ElementId -> t/Interaction
+        with [/mem/Read Rs, /mem/Read R].
+            st = self.store.getElement id
+            rect = match st.
+                val s => s.rect
+                null => t/Rect.zero
+            clip_rect = match st.
+                val s => s.clip_rect
+                null => t/Rect.zero
+            scroll_off: /math/Vec2 = match st.
+                val s => [s.scroll_x, s.scroll_y]
+                null => [0.0, 0.0]
+            content_sz: /math/Vec2 = match st.
+                val s => [s.content_w, s.content_h]
+                null => [0.0, 0.0]
+
+            hovered = id != t/ElementId.none
+                and self.hit.hovered_id == id
+                and (self.active_id == t/ElementId.none or self.active_id == id)
+            pressed = id != t/ElementId.none and self.active_id == id
+            clicked = id != t/ElementId.none and self.clicked_id == id
+            released = id != t/ElementId.none and self.released_id == id
+            dragging = pressed and self.input.isMouseDown inp/mouse_left
+            focused = id != t/ElementId.none and self.store.focus.focused_id == id
+            focus_kb = focused and self.store.focus.focus_via_keyboard
+
+            primary_pressed = self.input.isMousePressed inp/mouse_left
+            outside_clicked = id != t/ElementId.none
+                and primary_pressed
+                and (
+                    self.hit.clicked_modal_backdrop_root == id
+                        or (st != null and not rect.isEmpty () and self.hit.hit_floating_root_id != id and not rect.contains self.input.pointer_x self.input.pointer_y)
+                )
+
+            t/Interaction{
+                .id = id
+                .rect = rect
+                .clip_rect = clip_rect
+                .hovered = hovered
+                .pressed = pressed
+                .clicked = clicked
+                .released = released
+                .dragging = dragging
+                .focused = focused
+                .focus_via_keyboard = focus_kb
+                .outside_clicked = outside_clicked
+                .scroll_offset = scroll_off
+                .content_size = content_sz
+            }
+
+    ;;; Resolve a style class with `flags` directly into `out` without copying `StylePatch` or `ResolvedStyle`.
+    private resolveStyleInto = fun
+        self: ptr $Rs Self
+        class_id: t/StyleClassId
+        flags: t/StateFlags
+        local_patch: ptr $Rp t/StylePatch
+        out: ptr $Ro t/ResolvedStyle
+    -> () with [/mem/Read Rs, /mem/Read R, /mem/Read Rp, /mem/Write Ro].
+        sidx = self.activeSheetIndex ()
+        sh = @(self.stylesheets.slice ())[sidx]
+        top_ts = local self.topTextStyle ()
+        sh.resolveInto class_id flags @top_ts (self.override_stack.slice ()) local_patch out
+
+    ;;; Resolve a style class with `flags` against the active `StyleSheet`, overrides, and local `patch`.
+    private resolveStyleFor = fun
+        self: ptr $Rs Self
+        class_id: t/StyleClassId
+        flags: t/StateFlags
+        local_patch: t/StylePatch
+    -> t/ResolvedStyle with [/mem/Read Rs, /mem/Read R].
+        lp = local local_patch
+        out = local t/ResolvedStyle{}
+        self.resolveStyleInto class_id flags @lp @out
+        out
+
+    ;;; Attach child node index `child_idx` to parent node index `parent_idx`.
+    private attachChildNode = fun self: ptr $Rs Self, parent_idx: U32, child_idx: U32 -> ()
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R].
+            pn = @(self.arena.nodes.slice ())[USize parent_idx]
+            if pn.first_child == arena_mod/no_idx.
+                pn.first_child <- child_idx
+                pn.last_child <- child_idx
+            else
+                prev_last = pn.last_child
+                (self.arena.nodes.slice ())[USize prev_last].next_sibling <- child_idx
+                pn.last_child <- child_idx
+            pn.child_count <- pn.child_count + 1
+
+    ;;; Append an `InlineItem` to `para_idx`'s singly-linked inline item list.
+    private appendInlineItem = fun
+        self: ptr $Rs Self
+        para_idx: U32
+        item_in: arena_mod/InlineItem
+    -> U32 with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        item = local item_in
+        item.para_idx <- para_idx
+        item.next_item <- arena_mod/no_idx
+        idx = /instr/castWrap U32 (self.arena.inline_items.len ())
+        self.arena.inline_items.append item
+        pp = @(self.arena.inline_paras.slice ())[USize para_idx]
+        if pp.first_item == arena_mod/no_idx.
+            pp.first_item <- idx
+            pp.last_item <- idx
+        else
+            prev_last = pp.last_item
+            (self.arena.inline_items.slice ())[USize prev_last].next_item <- idx
+            pp.last_item <- idx
+        pp.item_count <- pp.item_count + 1
+        idx
+
+    ;;; Begin a new immediate-mode frame: swap hit tables, resolve hover/capture/focus, and reset arenas.
+    public beginFrame = fun self: ptr $Rs Self, input: ptr $Ri inp/FrameInput -> ()
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /mem/Read Ri, /ctrl/Err].
+            self.frame_index <- self.frame_index + 1
+            self.input <- input.*
+            self.output <- inp/FrameOutput.empty
+
+            ;; Swap last frame's hit entries into `prev_hits` without reallocating after warmup.
+            self.prev_hits.clear ()
+            self.prev_hits.appendSlice (self.arena.hit_entries.slice ())
+
+            primary_pressed = self.input.isMousePressed inp/mouse_left
+            primary_released = self.input.isMouseReleased inp/mouse_left
+            primary_down = self.input.isMouseDown inp/mouse_left
+
+            self.hit <- inp/resolveHitTest (self.prev_hits.slice ()) self.input.pointer_x self.input.pointer_y self.input.pointer_in_window primary_pressed
+
+            ;; Route wheel scrolling to the topmost scrollable container under the pointer.
+            when self.hit.scroll_target_id != t/ElementId.none
+                and (/math/abs self.input.scroll_dx > 0.0001 or /math/abs self.input.scroll_dy > 0.0001)
+            .
+                self.store.scrollBy self.hit.scroll_target_id self.input.scroll_dx self.input.scroll_dy
+
+            ;; Update pointer capture (`active_id`) and single-frame `clicked_id`/`released_id` edges.
+            self.clicked_id <- t/ElementId.none
+            self.released_id <- t/ElementId.none
+            if primary_pressed.
+                self.active_id <- self.hit.hovered_id
+            else if primary_released.
+                self.released_id <- self.active_id
+                when self.active_id != t/ElementId.none and self.active_id == self.hit.hovered_id.
+                    self.clicked_id <- self.active_id
+                self.active_id <- t/ElementId.none
+            else unless primary_down.
+                self.active_id <- t/ElementId.none
+
+            ;; Process keyboard Tab/Shift+Tab navigation against last frame's modal-scoped focus ring.
+            self.store.focus.beginFrame @self.input
+
+            ;; Reset per-frame arenas and builder stacks while retaining capacity.
+            self.arena.reset ()
+            self.box_stack.clear ()
+            self.id_stack.clear ()
+            self.dir_stack.clear ()
+            self.sheet_stack.clear ()
+            self.override_stack.clear ()
+            self.text_style_stack.clear ()
+
+            self.id_stack.append IdScopeFrame{ .base_id = t/ElementId.fromRaw 0x9E37_79B9_7F4A_7C15, .next_ordinal = 0 }
+            self.dir_stack.append .ltr
+            self.sheet_stack.append t/StyleSheetId.default
+
+            ;; Seed default inherited typography from `class_root` of `sheet_default`.
+            root_style = self.resolveStyleFor t/class_root t/StateFlags.none t/StylePatch.empty
+            self.text_style_stack.append root_style.text
+
+            ;; Create implicit root viewport container at `nodes[0]` in place.
+            root_alloc = self.arena.allocNode ()
+            root_alloc.node.id <- t/ElementId.fromRaw 1
+            root_alloc.node.sizing <- t/fixed2 input.viewport_w input.viewport_h
+            root_alloc.node.layout <- .col
+            root_alloc.node.style.text <- root_style.text
+            self.box_stack.append OpenBoxFrame{ .node_idx = 0 }
+
+    ;;; Open a box node during tree build (pointer-based initialization for compact `wasm32` stack frames).
+    private opOpenBox = fun self: ptr $Rs Self, desc: ptr $Rd t/BoxDesc -> t/ElementId
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /mem/Read Rd, /ctrl/Err].
+            id = self.nextElementId desc.id desc.id_raw desc.id_index
+            inter = self.queryInteractionFor id
+
+            flags = local t/StateFlags.none
+            flags <- flags.withFlag t/StateFlags.bit_hovered (inter.hovered and not desc.disabled)
+            flags <- flags.withFlag t/StateFlags.bit_focused (inter.focused and not desc.disabled)
+            flags <- flags.withFlag t/StateFlags.bit_pressed (inter.pressed and not desc.disabled)
+            flags <- flags.withFlag t/StateFlags.bit_selected desc.selected
+            flags <- flags.withFlag t/StateFlags.bit_disabled desc.disabled
+            flags <- flags.withFlag t/StateFlags.bit_focus_via_keyboard (inter.focus_via_keyboard and not desc.disabled)
+
+            when inter.hovered and not desc.disabled.
+                when desc.cursor is val cur.
+                    self.output.cursor_shape <- cur
+
+            parent_idx = if self.box_stack.len () > 0.
+                (self.box_stack.slice ())[self.box_stack.len () - 1].node_idx
+            else
+                U32 0
+
+            dir_pref = desc.direction orelse self.topDirection ()
+            resolved_dir: t/ResolvedDirection = if dir_pref == .rtl. .rtl else .ltr
+
+            is_floating = desc.floating != null
+            parent_is_flow = not is_floating and (self.arena.nodes.slice ())[USize parent_idx].layout == .inline_flow
+
+            alloc = self.arena.allocNode ()
+            node_idx = alloc.idx
+            para_idx = local arena_mod/no_idx
+            when desc.layout == .inline_flow.
+                para_idx <- /instr/castWrap U32 (self.arena.inline_paras.len ())
+                self.arena.inline_paras.append arena_mod/InlineParagraph{
+                    .owner_node = node_idx
+                    .dir_pref = dir_pref
+                    .resolved_dir = resolved_dir
+                    .text_align = desc.text_align
+                    .line_gap = desc.line_gap
+                    .wrap = true
+                    .overflow_wrap = desc.overflow_wrap
+                }
+
+            float_idx = local arena_mod/no_idx
+            when desc.floating is val fdesc.
+                float_idx <- /instr/castWrap U32 (self.arena.floating_roots.len ())
+                self.arena.floating_roots.append arena_mod/FloatingRoot{
+                    .node_idx = node_idx
+                    .parent_node = parent_idx
+                    .desc = fdesc
+                    .decl_order = float_idx
+                }
+
+            nd = @(self.arena.nodes.slice ())[USize node_idx]
+            nd.id <- id
+            nd.kind <- .box_
+            nd.parent <- parent_idx
+            nd.is_inline_block <- parent_is_flow
+            nd.is_floating <- is_floating
+            nd.floating_idx <- float_idx
+            nd.para_idx <- para_idx
+            nd.sizing <- desc.sizing
+            nd.aspect_ratio <- desc.aspect_ratio
+            nd.layout <- desc.layout
+            nd.wrap <- desc.wrap
+            nd.justify <- desc.justify
+            nd.align_items <- desc.align_items
+            nd.align_content <- desc.align_content
+            nd.text_align <- desc.text_align
+            nd.line_gap <- desc.line_gap
+            nd.overflow_wrap <- desc.overflow_wrap
+            nd.direction <- resolved_dir
+            nd.dir_pref <- dir_pref
+            nd.clip <- desc.clip
+            nd.interactive <- desc.interactive
+            nd.focusable <- desc.focusable
+            nd.disabled <- desc.disabled
+            nd.cursor <- desc.cursor
+            nd.flags <- flags
+            self.resolveStyleInto desc.class flags @desc.style @nd.style
+            child_ts = nd.style.text
+
+            self.attachChildNode parent_idx node_idx
+
+            when parent_is_flow.
+                p_para = (self.arena.nodes.slice ())[USize parent_idx].para_idx
+                when p_para != arena_mod/no_idx.
+                    _ = self.appendInlineItem p_para arena_mod/InlineItem{
+                        .kind = .inline_block
+                        .id = id
+                        .node_idx = node_idx
+                        .text_style = child_ts
+                    }
+
+            pushed_dir = desc.direction != null
+            when desc.direction is val d.
+                self.dir_stack.append d
+            self.text_style_stack.append child_ts
+            self.id_stack.append IdScopeFrame{ .base_id = id, .next_ordinal = 0 }
+            self.box_stack.append OpenBoxFrame{
+                .node_idx = node_idx
+                .pushed_dir = pushed_dir
+                .pushed_text = true
+                .pushed_id = true
+            }
+            id
+
+    ;;; Close the topmost open box node and unwind its scoped stacks.
+    private opCloseBox = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R].
+        when self.box_stack.len () <= 1. return
+        when self.box_stack.pop () is val fr.
+            when fr.pushed_dir and self.dir_stack.len () > 1.
+                _ = self.dir_stack.pop ()
+            when fr.pushed_text and self.text_style_stack.len () > 1.
+                _ = self.text_style_stack.pop ()
+            when fr.pushed_id and self.id_stack.len () > 1.
+                _ = self.id_stack.pop ()
+
+    ;;; Emit either a styled span inside an `.inline_flow` parent or a standalone text leaf node.
+    private opEmitText = fun
+        self: ptr $Rs Self
+        text: ptr $Rt slice U8
+        desc: ptr $Rd t/SpanDesc
+    -> t/ElementId with [
+        /mem/ReadWrite Rs
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /mem/Read Rt
+        /mem/Read Rd
+        /ctrl/Err
+    ].
+        id = self.nextElementId desc.id desc.id_raw 0
+        inter = self.queryInteractionFor id
+        flags = local t/StateFlags.none
+        flags <- flags.withFlag t/StateFlags.bit_hovered inter.hovered
+        flags <- flags.withFlag t/StateFlags.bit_focused inter.focused
+        flags <- flags.withFlag t/StateFlags.bit_pressed inter.pressed
+        flags <- flags.withFlag t/StateFlags.bit_focus_via_keyboard inter.focus_via_keyboard
+
+        when inter.hovered.
+            when desc.cursor is val cur.
+                self.output.cursor_shape <- cur
+
+        resolved = local t/ResolvedStyle{}
+        self.resolveStyleInto desc.class flags @desc.style @resolved
+        final_ts = style_mod/applyTextPatch resolved.text desc.text_style
+        span_bg = if desc.bg is val c. val c else if resolved.bg[3] > 0.0001. val resolved.bg else null
+
+        text_start = /instr/castWrap U32 (self.arena.text_bytes.len ())
+        self.arena.text_bytes.appendSlice text
+        text_len = /instr/castWrap U32 text.len
+
+        parent_idx = if self.box_stack.len () > 0.
+            (self.box_stack.slice ())[self.box_stack.len () - 1].node_idx
+        else
+            U32 0
+
+        p_layout = (self.arena.nodes.slice ())[USize parent_idx].layout
+        p_para_idx = (self.arena.nodes.slice ())[USize parent_idx].para_idx
+        when p_layout == .inline_flow and p_para_idx != arena_mod/no_idx.
+            _ = self.appendInlineItem p_para_idx arena_mod/InlineItem{
+                .kind = .text_span
+                .id = id
+                .text_start = text_start
+                .text_len = text_len
+                .text_style = final_ts
+                .bg = span_bg
+                .bidi_mode = desc.bidi_mode
+                .interactive = desc.interactive
+                .focusable = desc.focusable
+                .cursor = desc.cursor
+                .flags = flags
+                .focus_ring_color = resolved.focus_ring_color
+                .focus_ring_width = resolved.focus_ring_width
+            }
+            return id
+
+        ;; Standalone leaf text node backed by a 1-item `InlineParagraph`.
+        alloc = self.arena.allocNode ()
+        node_idx = alloc.idx
+        para_idx = /instr/castWrap U32 (self.arena.inline_paras.len ())
+        dir_pref = self.topDirection ()
+        resolved_dir: t/ResolvedDirection = if dir_pref == .rtl. .rtl else .ltr
+        self.arena.inline_paras.append arena_mod/InlineParagraph{
+            .owner_node = node_idx
+            .dir_pref = dir_pref
+            .resolved_dir = resolved_dir
+            .text_align = desc.text_align
+            .wrap = desc.wrap
+            .overflow_wrap = desc.overflow_wrap
+        }
+        _ = self.appendInlineItem para_idx arena_mod/InlineItem{
+            .kind = .text_span
+            .id = id
+            .text_start = text_start
+            .text_len = text_len
+            .text_style = final_ts
+            .bg = span_bg
+            .bidi_mode = desc.bidi_mode
+            .interactive = desc.interactive
+            .focusable = desc.focusable
+            .cursor = desc.cursor
+            .flags = flags
+            .focus_ring_color = resolved.focus_ring_color
+            .focus_ring_width = resolved.focus_ring_width
+        }
+        nd = @(self.arena.nodes.slice ())[USize node_idx]
+        nd.id <- id
+        nd.kind <- .text
+        nd.parent <- parent_idx
+        nd.para_idx <- para_idx
+        nd.sizing <- t/Sizing{ .width = t/fit (), .height = t/fit () }
+        nd.text_align <- desc.text_align
+        nd.overflow_wrap <- desc.overflow_wrap
+        nd.text_wrap <- desc.wrap
+        nd.direction <- resolved_dir
+        nd.dir_pref <- dir_pref
+        nd.interactive <- desc.interactive
+        nd.focusable <- desc.focusable
+        nd.cursor <- desc.cursor
+        nd.flags <- flags
+        nd.style <- resolved
+        nd.style.text <- final_ts
+        nd.style.bg <- t/color_transparent
+        self.attachChildNode parent_idx node_idx
+        id
+
+    ;;; Emit a textured image leaf node.
+    private opEmitImage = fun self: ptr $Rs Self, desc: t/ImageDesc -> t/ElementId
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            id = self.nextElementId desc.id desc.id_raw 0
+            parent_idx = if self.box_stack.len () > 0.
+                (self.box_stack.slice ())[self.box_stack.len () - 1].node_idx
+            else
+                U32 0
+            is_ib = (self.arena.nodes.slice ())[USize parent_idx].layout == .inline_flow
+            alloc = self.arena.allocNode ()
+            node_idx = alloc.idx
+            nd = @(self.arena.nodes.slice ())[USize node_idx]
+            nd.id <- id
+            nd.kind <- .image
+            nd.parent <- parent_idx
+            nd.sizing <- desc.sizing
+            nd.aspect_ratio <- desc.aspect_ratio
+            nd.image_desc <- desc
+            nd.is_inline_block <- is_ib
+            self.attachChildNode parent_idx node_idx
+            when is_ib.
+                p_para = (self.arena.nodes.slice ())[USize parent_idx].para_idx
+                when p_para != arena_mod/no_idx.
+                    _ = self.appendInlineItem p_para arena_mod/InlineItem{
+                        .kind = .inline_block
+                        .id = id
+                        .node_idx = node_idx
+                        .text_style = self.topTextStyle ()
+                    }
+            id
+
+    ;;; Emit a backend-defined custom draw leaf node.
+    private opEmitCustom = fun self: ptr $Rs Self, desc: t/CustomDesc -> t/ElementId
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            id = self.nextElementId desc.id desc.id_raw 0
+            parent_idx = if self.box_stack.len () > 0.
+                (self.box_stack.slice ())[self.box_stack.len () - 1].node_idx
+            else
+                U32 0
+            is_ib = (self.arena.nodes.slice ())[USize parent_idx].layout == .inline_flow
+            alloc = self.arena.allocNode ()
+            node_idx = alloc.idx
+            nd = @(self.arena.nodes.slice ())[USize node_idx]
+            nd.id <- id
+            nd.kind <- .custom
+            nd.parent <- parent_idx
+            nd.sizing <- desc.sizing
+            nd.custom_desc <- desc
+            nd.is_inline_block <- is_ib
+            self.attachChildNode parent_idx node_idx
+            when is_ib.
+                p_para = (self.arena.nodes.slice ())[USize parent_idx].para_idx
+                when p_para != arena_mod/no_idx.
+                    _ = self.appendInlineItem p_para arena_mod/InlineItem{
+                        .kind = .inline_block
+                        .id = id
+                        .node_idx = node_idx
+                        .text_style = self.topTextStyle ()
+                    }
+            id
+
+    ;;; Emit an explicit mandatory line break inside the current `.inline_flow` container.
+    private opEmitLineBreak = fun self: ptr $Rs Self -> ()
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            when self.box_stack.len () == 0. return
+            parent_idx = (self.box_stack.slice ())[self.box_stack.len () - 1].node_idx
+            pn = (self.arena.nodes.slice ())[USize parent_idx]
+            when pn.layout == .inline_flow and pn.para_idx != arena_mod/no_idx.
+                _ = self.appendInlineItem pn.para_idx arena_mod/InlineItem{
+                    .kind = .line_break
+                    .text_style = self.topTextStyle ()
+                }
+
+    ;;; Execute `body` with `effect Ui` handled by this `UiContext`.
+    public runUi = fun
+        self: ptr $Rs Self
+        body: fun () -> $O with [Ui, ...$Rest]
+    -> O with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, t/TextShaper, /ctrl/Err, ...Rest].
+        do body () where
+            Ui.openBox desc => do
+                d_loc = local desc
+                self.opOpenBox @d_loc
+            Ui.closeBox () => self.opCloseBox ()
+            Ui.emitText text desc => do
+                d_loc = local desc
+                self.opEmitText text @d_loc
+            Ui.emitImage desc => self.opEmitImage desc
+            Ui.emitCustom desc => self.opEmitCustom desc
+            Ui.emitLineBreak () => self.opEmitLineBreak ()
+            Ui.pushIdScope key => do
+                n = self.id_stack.len ()
+                parent_id = if n > 0. (self.id_stack.slice ())[n - 1].base_id else t/ElementId.fromRaw 1
+                self.id_stack.append IdScopeFrame{
+                    .base_id = t/ElementId.mixKey parent_id key
+                    .next_ordinal = 0
+                }
+            Ui.popIdScope () => do
+                when self.id_stack.len () > 1.
+                    _ = self.id_stack.pop ()
+            Ui.pushDirection dir => self.dir_stack.append dir
+            Ui.popDirection () => do
+                when self.dir_stack.len () > 1.
+                    _ = self.dir_stack.pop ()
+            Ui.pushStyleSheet sid => self.sheet_stack.append sid
+            Ui.popStyleSheet () => do
+                when self.sheet_stack.len () > 1.
+                    _ = self.sheet_stack.pop ()
+            Ui.pushClassOverride cid patch inc =>
+                self.override_stack.append style_mod/ClassOverrideEntry{
+                    .class_id = cid
+                    .patch = patch
+                    .include_descendants = inc
+                }
+            Ui.popClassOverride () => do
+                when self.override_stack.len () > 0.
+                    _ = self.override_stack.pop ()
+            Ui.pushTextStyle patch => do
+                next_ts = style_mod/applyTextPatch (self.topTextStyle ()) patch
+                self.text_style_stack.append next_ts
+            Ui.popTextStyle () => do
+                when self.text_style_stack.len () > 1.
+                    _ = self.text_style_stack.pop ()
+            Ui.currentDirection () => self.topDirection ()
+            Ui.currentTextStyle () => self.topTextStyle ()
+            Ui.resolveClass cid flags => self.resolveStyleFor cid flags t/StylePatch.empty
+            Ui.queryInteraction id => self.queryInteractionFor id
+            Ui.frameInput () => self.input
+            Ui.setCursor shape => do
+                self.output.cursor_shape <- shape
+            Ui.copyToClipboard txt => self.output.setClipboardCopy txt
+            Ui.requestPaste () => do
+                self.output.request_clipboard_paste <- true
+            Ui.requestFocus id => self.store.focus.requestFocus id false
+            Ui.releaseFocus () => self.store.focus.releaseFocus ()
+            Ui.setScrollOffset id sx sy => self.store.setScroll id sx sy self.frame_index
+            Ui.readStateRaw id th dst => self.store.readSlotRaw id th dst self.frame_index
+            Ui.writeStateRaw id th src => self.store.writeSlotRaw id th src self.frame_index
+            Ui.layoutSingleLine text ts dir out =>
+                inline_mod/layoutSingleLine text ts dir out
+
+    ;;; Finalize the frame: execute the 6-pass layout solver, sweep dead state IDs, and return RenderCommands.
+    public endFrame = fun self: ptr $Rs Self -> ptr R slice cmds/RenderCommand
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, t/TextShaper, /ctrl/Err].
+            layout_mod/solveFrame R @self.arena @self.store @self.input self.frame_index
+            self.store.sweepDead self.frame_index
+            self.output.want_capture_pointer <- self.hit.pointer_captured_by_ui or self.active_id != t/ElementId.none
+            self.output.want_capture_keyboard <- self.store.focus.focused_id != t/ElementId.none
+            self.output.focused_id <- self.store.focus.focused_id
+            self.output.hovered_id <- self.hit.hovered_id
+            self.arena.commands.slice ()
+
+    ;;; Run a complete immediate-mode frame (`beginFrame`, `runUi`, `endFrame`) and return the RenderCommand slice.
+    public runFrame = fun
+        self: ptr $Rs Self
+        input: ptr $Ri inp/FrameInput
+        body: fun () -> () with [Ui, ...$Rest]
+    -> ptr R slice cmds/RenderCommand with [
+        /mem/ReadWrite Rs
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /mem/Read Ri
+        t/TextShaper
+        /ctrl/Err
+        ...Rest
+    ].
+        self.beginFrame input
+        self.runUi body
+        self.endFrame ()
+
+    ;;; Return the slice of visual left-to-right `ShapedGlyph`s referenced by this frame's `GlyphRunCmd`s.
+    public shapedGlyphs = fun self: ptr $Rs Self -> ptr R slice t/ShapedGlyph
+        with [/mem/Read Rs, /mem/Read R].
+            self.arena.shaped_glyphs.slice ()
+
+    ;;; Return the frame's `RenderCommand` slice produced by `endFrame ()`.
+    public commands = fun self: ptr $Rs Self -> ptr R slice cmds/RenderCommand
+        with [/mem/Read Rs, /mem/Read R].
+            self.arena.commands.slice ()
+
+    ;;; Return the host output hints (`cursor_shape`, capture flags, clipboard) for the completed frame.
+    public frameOutput = fun self: ptr $Rs Self -> inp/FrameOutput with [/mem/Read Rs].
+        self.output
+
+    ;;; Return the resolved bounding rectangle for `id` from the latest completed frame, or `null`.
+    public rectOf = fun self: ptr $Rs Self, id: t/ElementId -> opt t/Rect
+        with [/mem/Read Rs, /mem/Read R].
+            match self.arena.node_rects.get id.
+                val r => r
+                null => match self.store.getElement id.
+                    val st => st.rect
+                    null => null
+
+    ;;; Return the current frame's resolved `LineBox` slice for layout assertions and testing.
+    public lineBoxes = fun self: ptr $Rs Self -> ptr R slice arena_mod/LineBox
+        with [/mem/Read Rs, /mem/Read R].
+            self.arena.line_boxes.slice ()
+
+    ;;; Return the current frame's resolved `VisualRun` slice for layout assertions and testing.
+    public visualRuns = fun self: ptr $Rs Self -> ptr R slice arena_mod/VisualRun
+        with [/mem/Read Rs, /mem/Read R].
+            self.arena.visual_runs.slice ()
+
+;;; Open a general container box, run `body`, and close the box cleanly even on early return or unwind.
+public box = fun
+    desc: t/BoxDesc
+    body: fun () -> $O with [Ui, ...$Rest]
+-> O with [Ui, ...Rest].
+    _ = Ui.openBox desc
+    defer Ui.closeBox ()
+    body ()
+
+;;; Open a box, run `body`, close it, and return its `Interaction` state.
+public boxInteract = fun
+    desc: t/BoxDesc
+    body: fun () -> () with [Ui, ...$Rest]
+-> t/Interaction with [Ui, ...Rest].
+    id = Ui.openBox desc
+    do
+        defer Ui.closeBox ()
+        body ()
+    Ui.queryInteraction id
+
+;;; Open a logical horizontal flex row container (`.layout = .row`).
+public row = fun
+    desc_in: t/BoxDesc
+    body: fun () -> $O with [Ui, ...$Rest]
+-> O with [Ui, ...Rest].
+    desc = local desc_in
+    desc.layout <- .row
+    box desc body
+
+;;; Open a vertical flex column container (`.layout = .col`).
+public col = fun
+    desc_in: t/BoxDesc
+    body: fun () -> $O with [Ui, ...$Rest]
+-> O with [Ui, ...Rest].
+    desc = local desc_in
+    desc.layout <- .col
+    box desc body
+
+;;; Open a rich BiDi inline formatting container (`.layout = .inline_flow`).
+public flow = fun
+    desc_in: t/BoxDesc
+    body: fun () -> $O with [Ui, ...$Rest]
+-> O with [Ui, ...Rest].
+    desc = local desc_in
+    desc.layout <- .inline_flow
+    box desc body
+
+;;; Open an inline-block widget container inside an `.inline_flow` paragraph.
+public inlineBox = fun
+    desc: t/BoxDesc
+    body: fun () -> $O with [Ui, ...$Rest]
+-> O with [Ui, ...Rest].
+    box desc body
+
+;;; Open a detached z-ordered floating root container.
+public floating = fun
+    fdesc: t/FloatingDesc
+    body: fun () -> $O with [Ui, ...$Rest]
+-> O with [Ui, ...Rest].
+    box t/BoxDesc{ .floating = fdesc } body
+
+;;; Open a detached z-ordered floating container with full `BoxDesc` styling and return its `Interaction`.
+public floatingBox = fun
+    desc_in: t/BoxDesc
+    fdesc: t/FloatingDesc
+    body: fun () -> () with [Ui, ...$Rest]
+-> t/Interaction with [Ui, ...Rest].
+    desc = local desc_in
+    desc.floating <- fdesc
+    boxInteract desc body
+
+;;; Open a scrollable clip container and return its `Interaction` (including `scroll_offset` and `content_size`).
+public scroll = fun
+    desc_in: t/BoxDesc
+    clip: t/ClipDesc
+    body: fun () -> () with [Ui, ...$Rest]
+-> t/Interaction with [Ui, ...Rest].
+    desc = local desc_in
+    desc.clip <- clip
+    boxInteract desc body
+
+;;; Emit a flexible empty spacer growing along the main axis.
+public spacer = fun () -> () with [Ui].
+    _ = Ui.openBox t/BoxDesc{ .sizing = t/grow2 () }
+    Ui.closeBox ()
+
+;;; Emit a text leaf or inline span and return its `ElementId`.
+public text = fun
+    s: ptr $R slice U8
+    desc: t/SpanDesc
+-> t/ElementId with [Ui, /mem/Read R].
+    Ui.emitText s desc
+
+;;; Emit a styled inline span inside an `.inline_flow` container and return its `Interaction`.
+public span = fun
+    s: ptr $R slice U8
+    desc: t/SpanDesc
+-> t/Interaction with [Ui, /mem/Read R].
+    id = Ui.emitText s desc
+    Ui.queryInteraction id
+
+;;; Emit an explicit mandatory line break inside an `.inline_flow` container.
+public lineBreak = fun () -> () with [Ui].
+    Ui.emitLineBreak ()
+
+;;; Emit a textured image leaf element and return its `ElementId`.
+public image = fun desc: t/ImageDesc -> t/ElementId with [Ui].
+    Ui.emitImage desc
+
+;;; Emit a custom backend draw leaf element and return its `ElementId`.
+public custom = fun desc: t/CustomDesc -> t/ElementId with [Ui].
+    Ui.emitCustom desc
+
+;;; Run `body` inside a keyed hierarchical `ElementId` scope (ideal for dynamic loops).
+public idScope = fun
+    key: U64
+    body: fun () -> $O with [Ui, ...$Rest]
+-> O with [Ui, ...Rest].
+    Ui.pushIdScope key
+    defer Ui.popIdScope ()
+    body ()
+
+;;; Run `body` inside a UTF-8 string-keyed hierarchical `ElementId` scope.
+public idScopeStr = fun
+    key: ptr $R slice U8
+    body: fun () -> $O with [Ui, ...$Rest]
+-> O with [Ui, /mem/Read R, ...Rest].
+    Ui.pushIdScope (/hash/fnv1aBytes key)
+    defer Ui.popIdScope ()
+    body ()
+
+;;; Run `body` with an overridden inherited bidirectional `Direction` preference.
+public withDirection = fun
+    dir: t/Direction
+    body: fun () -> $O with [Ui, ...$Rest]
+-> O with [Ui, ...Rest].
+    Ui.pushDirection dir
+    defer Ui.popDirection ()
+    body ()
+
+;;; Run `body` with an alternate registered `StyleSheetId` active for the subtree.
+public withStyleSheet = fun
+    sheet_id: t/StyleSheetId
+    body: fun () -> $O with [Ui, ...$Rest]
+-> O with [Ui, ...Rest].
+    Ui.pushStyleSheet sheet_id
+    defer Ui.popStyleSheet ()
+    body ()
+
+;;; Run `body` with a temporary scoped `StylePatch` merged onto `class_id` (and optionally its descendants).
+public overrideClass = fun
+    class_id: t/StyleClassId
+    patch: t/StylePatch
+    body: fun () -> $O with [Ui, ...$Rest]
+-> O with [Ui, ...Rest].
+    Ui.pushClassOverride class_id patch false
+    defer Ui.popClassOverride ()
+    body ()
+
+;;; Run `body` with a temporary scoped `StylePatch` merged onto `class_id` and all classes inheriting from it.
+public overrideClassTree = fun
+    class_id: t/StyleClassId
+    patch: t/StylePatch
+    body: fun () -> $O with [Ui, ...$Rest]
+-> O with [Ui, ...Rest].
+    Ui.pushClassOverride class_id patch true
+    defer Ui.popClassOverride ()
+    body ()
+
+;;; Run `body` with an overridden inherited `TextStylePatch`.
+public withTextStyle = fun
+    patch: t/TextStylePatch
+    body: fun () -> $O with [Ui, ...$Rest]
+-> O with [Ui, ...Rest].
+    Ui.pushTextStyle patch
+    defer Ui.popTextStyle ()
+    body ()
+
+;;; Read a persisted fixed-size widget state struct `T` for `id`, returning `default_val` if absent.
+public readState = fun
+    T: Type
+    id: t/ElementId
+    default_val: T
+-> T with [Ui].
+    :'H do
+        val_loc = local default_val
+        dst: ptr 'H slice U8 = /unsafe/eraseAction (/mem/asBytes @val_loc)
+        found = Ui.readStateRaw id (/refl/layoutHash T) dst
+        if found. val_loc else default_val
+
+;;; Persist a fixed-size widget state struct `T` for `id` across frames.
+public writeState = fun
+    T: Type
+    id: t/ElementId
+    value: T
+-> () with [Ui].
+    :'H do
+        val_loc = local value
+        src: ptr 'H slice U8 = /unsafe/eraseAction (/mem/asBytes @val_loc)
+        Ui.writeStateRaw id (/refl/layoutHash T) src

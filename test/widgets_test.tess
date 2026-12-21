@@ -1,0 +1,290 @@
+;;; Freestanding end-to-end synthetic interaction tests for the layered `/slate/widgets` kit:
+;;; controls, keyboard navigation, pointer-capture sliders, scrollView, tabs, BiDi grapheme
+;;; `textInput`, and floating overlays (`tooltip`, `popover`, `dropdown`, `modal`).
+
+core = ~/core
+w = ~/widgets
+test_drv = ~/testing
+
+heap_buf = shared (array 2097152 U8) undefined
+
+private test_tab_labels : array 3 (ptr 'Constant slice U8) = [
+    "General"
+    "Shaders"
+    "Plugins"
+]
+
+private test_dd_items : array 3 (ptr 'Constant slice U8) = [
+    "Low"
+    "Medium"
+    "High"
+]
+
+private withHeap = fun
+    body: fun () -> () with [/mem/Alloc 'Shared, /mem/ReadWrite 'Shared, /ctrl/Err]
+-> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    alloc = local (/mem/FreeListAllocator 'Shared).empty
+    /testing/expect. alloc.initSlice heap_buf[0 ..< 2097152]
+    alloc.run body
+
+test controls_mouse_keyboard_and_disabled_interactions = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
+        defer h.deinit ()
+
+        btn_id = core/ElementId.global "w_btn"
+        dis_id = core/ElementId.global "w_dis_btn"
+        chk_id = core/ElementId.global "w_chk"
+        tog_id = core/ElementId.global "w_tog"
+        rad1_id = core/ElementId.global "w_rad1"
+
+        clicks = local U32 0
+        dis_clicks = local U32 0
+        checked = local false
+        toggled = local false
+        radio_val = local U32 0
+
+        build = fun ().
+            core/col core/BoxDesc{ .sizing = core/grow2 (), .style = core/StylePatch{ .gap = 8.0 } }. fun ().
+                when (w/button "Save" w/ButtonDesc{ .id_raw = btn_id, .class = core/class_button_primary }).clicked.
+                    clicks <- clicks + 1
+                when (w/button "Disabled" w/ButtonDesc{ .id_raw = dis_id, .disabled = true }).clicked.
+                    dis_clicks <- dis_clicks + 1
+                _ = w/checkbox "Enable" @checked w/CheckDesc{ .id_raw = chk_id }
+                _ = w/toggle "Dark Mode" @toggled w/CheckDesc{ .id_raw = tog_id }
+                _ = w/radio "Option A" @radio_val 0 w/CheckDesc{}
+                _ = w/radio "Option B" @radio_val 1 w/CheckDesc{ .id_raw = rad1_id }
+
+        h.step build
+
+        ;; Click primary button.
+        rb = h.rectOf btn_id orelse /ctrl/fail 'Missing "btn"
+        h.clickAt (rb.centerX ()) (rb.centerY ()) build
+        /testing/expect. clicks == 1
+
+        ;; Click disabled button -> must not fire!
+        rd = h.rectOf dis_id orelse /ctrl/fail 'Missing "dis"
+        h.clickAt (rd.centerX ()) (rd.centerY ()) build
+        /testing/expect. dis_clicks == 0
+
+        ;; Click checkbox, toggle, and radio option B.
+        rc = h.rectOf chk_id orelse /ctrl/fail 'Missing "chk"
+        h.clickAt (rc.centerX ()) (rc.centerY ()) build
+        /testing/expect. checked
+
+        rt = h.rectOf tog_id orelse /ctrl/fail 'Missing "tog"
+        h.clickAt (rt.centerX ()) (rt.centerY ()) build
+        /testing/expect. toggled
+
+        rr = h.rectOf rad1_id orelse /ctrl/fail 'Missing "rad1"
+        h.clickAt (rr.centerX ()) (rr.centerY ()) build
+        /testing/expect. radio_val == 1
+
+        ;; Tab focuses first focusable (`btn_id`), then Enter activates it via keyboard!
+        h.pressKey core/key_tab core/Modifiers.none build
+        h.pressKey core/key_enter core/Modifiers.none build
+        /testing/expect. clicks == 2
+
+test slider_pointer_capture_drag_outside_bounds_and_keys = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 400.0 200.0
+        defer h.deinit ()
+
+        sl_id = core/ElementId.global "w_slider"
+        val_f = local F32 0.25
+
+        build = fun ().
+            core/col core/BoxDesc{ .sizing = core/fixed2 200.0 100.0 }. fun ().
+                _ = w/slider @val_f w/SliderDesc{ .id_raw = sl_id, .min_val = 0.0, .max_val = 100.0, .step = 5.0 }
+                w/progressBar (val_f / 100.0) w/ProgressBarDesc{}
+
+        h.step build
+        rs = h.rectOf sl_id orelse /ctrl/fail 'Missing "slider"
+
+        ;; Press inside slider at 50% (x=100), then drag vertically FAR outside bounds (y=180, x=150 = 75%).
+        h.input.setPointer (rs.x + rs.w * 0.5) (rs.centerY ())
+        h.input.pressMouse core/mouse_left
+        h.step build
+        test_drv/expectApprox val_f 50.0 0.05
+
+        h.input.setPointer (rs.x + rs.w * 0.75) 180.0
+        h.step build
+        test_drv/expectApprox val_f 75.0 0.05
+
+        h.input.releaseMouse core/mouse_left
+        h.step build
+
+        ;; Tab focus + Right arrow increments by step (5.0 -> 80.0), Home resets to 0.0.
+        h.pressKey core/key_tab core/Modifiers.none build
+        h.pressKey core/key_right core/Modifiers.none build
+        test_drv/expectApprox val_f 80.0 0.05
+        h.pressKey core/key_home core/Modifiers.none build
+        test_drv/expectApprox val_f 0.0 0.05
+
+test scroll_view_and_tabs_navigation = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
+        defer h.deinit ()
+
+        tab_idx = local USize 0
+        sv_id = core/ElementId.global "w_scroll_view"
+        sv_scroll_y = local F32 0.0
+        tab_sl = test_tab_labels[0 ..< 3]
+
+        build = fun ().
+            core/col core/BoxDesc{ .sizing = core/grow2 () }. fun ().
+                _ = w/tabBar tab_sl @tab_idx w/TabBarDesc{}
+                sv = w/scrollView w/ScrollViewDesc{
+                    .id_raw = sv_id
+                    .sizing = core/fixed2 200.0 80.0
+                }. fun ().
+                    core/box core/BoxDesc{ .sizing = core/fixed2 180.0 240.0 }. fun (). ()
+                sv_scroll_y <- sv.scroll_offset[1]
+
+        h.step build
+        ;; Tab focuses first tab header, Right arrow switches to tab 1 ("Shaders").
+        h.pressKey core/key_tab core/Modifiers.none build
+        h.pressKey core/key_right core/Modifiers.none build
+        /testing/expect. tab_idx == 1
+
+        ;; Wheel scroll over scrollView scrolls cleanly.
+        rsv = h.rectOf sv_id orelse /ctrl/fail 'Missing "sv"
+        h.input.setPointer (rsv.centerX ()) (rsv.centerY ())
+        h.input.scroll_dy <- 60.0
+        h.step build
+        h.step build
+        test_drv/expectApprox sv_scroll_y 60.0 0.05
+
+test text_input_bidi_grapheme_editing_disjoint_selection_and_clipboard = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 400.0 200.0
+        defer h.deinit ()
+
+        ti_id = core/ElementId.global "w_text_input"
+        buf = local (/mem/ArrayList 'Shared U8).empty
+        defer buf.deinit ()
+        last_res = local w/TextInputResult{}
+
+        build = fun ().
+            core/col core/BoxDesc{ .sizing = core/fixed2 320.0 100.0 }. fun ().
+                last_res <- w/textInput @buf w/TextInputDesc{
+                    .id_raw = ti_id
+                    .placeholder = "Type here..."
+                }
+
+        h.step build
+        rti = h.rectOf ti_id orelse /ctrl/fail 'Missing "textInput"
+
+        ;; Click input to focus, type "e\u{0301}!" (1 combining grapheme + '!').
+        h.clickAt (rti.x + 12.0) (rti.centerY ()) build
+        /testing/expect. last_res.focused
+        h.typeUtf8 "e\u{0301}!" build
+        /testing/expect. /mem/eql (buf.slice ()) "e\u{0301}!"
+
+        ;; Backspace deletes '!', second Backspace deletes the ENTIRE combining grapheme "e\u{0301}"!
+        h.pressKey core/key_backspace core/Modifiers.none build
+        /testing/expect. /mem/eql (buf.slice ()) "e\u{0301}"
+        h.pressKey core/key_backspace core/Modifiers.none build
+        /testing/expect. buf.len () == 0
+
+        ;; Type mixed LTR + RTL "ab \u{05D0}\u{05D1}\u{05D2} cd" (12 UTF-8 bytes) and verify Ctrl+C/Ctrl+V clipboard.
+        h.typeUtf8 "ab \u{05D0}\u{05D1}\u{05D2} cd" build
+        /testing/expect. buf.len () == 12
+
+        ;; Move to Home, Right 1 (byte 1), then Shift+Right across mixed LTR/RTL to trigger disjoint selection rects.
+        h.pressKey core/key_home core/Modifiers.none build
+        h.pressKey core/key_right core/Modifiers.none build
+        ;; Visual order is ["ab "] [גבא] [" cd"]. Stepping Shift+Right 4 visual stops moves from 'b' into Hebrew 'א'!
+        shift_mod = core/Modifiers.none.withBit core/Modifiers.bit_shift
+        h.pressKey core/key_right shift_mod build
+        h.pressKey core/key_right shift_mod build
+        h.pressKey core/key_right shift_mod build
+        h.pressKey core/key_right shift_mod build
+        /testing/expect. last_res.selection_rect_count == 2
+
+        ;; Select all + Ctrl+C copies entire text to FrameOutput.
+        ctrl_mod = core/Modifiers.none.withBit core/Modifiers.bit_ctrl
+        h.pressKey core/key_a ctrl_mod build
+        h.pressKey core/key_c ctrl_mod build
+        out = local h.ctx.frameOutput ()
+        /testing/expect. /mem/eql (out.clipboardCopySlice ()) "ab \u{05D0}\u{05D1}\u{05D2} cd"
+
+        ;; Paste replaces selected buffer with "OK".
+        h.input.setPasteText "OK"
+        h.pressKey core/key_v ctrl_mod build
+        /testing/expect. /mem/eql (buf.slice ()) "OK"
+
+test tooltip_popover_dropdown_and_modal_lifecycle = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
+        defer h.deinit ()
+
+        tt_btn = core/ElementId.global "tt_target"
+        pop_btn = core/ElementId.global "pop_anchor"
+        dd_btn = core/ElementId.global "dd_trigger"
+
+        tt_visible = local false
+        pop_open = local false
+        modal_open = local false
+        dd_sel = local USize 0
+        dd_sl = test_dd_items[0 ..< 3]
+
+        build = fun ().
+            core/col core/BoxDesc{ .sizing = core/grow2 (), .style = core/StylePatch{ .gap = 8.0 } }. fun ().
+                bi = w/button "Hover me" w/ButtonDesc{ .id_raw = tt_btn }
+                tt_visible <- w/tooltip bi "Delayed hint" w/TooltipDesc{ .delay_sec = 0.25 }
+
+                pi = w/button "Open Popover" w/ButtonDesc{ .id_raw = pop_btn }
+                when pi.clicked. pop_open <- true
+                _ = w/popover pi.id @pop_open w/PopoverDesc{}. fun ().
+                    _ = w/label "Popover content" w/LabelDesc{}
+
+                _ = w/dropdown dd_sl @dd_sel w/DropdownDesc{ .id_raw = dd_btn }
+
+                _ = w/modal @modal_open w/ModalDesc{}. fun ().
+                    _ = w/label "Confirm action" w/LabelDesc{}
+
+        h.step build
+
+        ;; Tooltip appears only after hovering >= 0.25s across frames.
+        r_tt = h.rectOf tt_btn orelse /ctrl/fail 'Missing "tt_btn"
+        h.input.dt <- 0.10
+        h.moveTo (r_tt.centerX ()) (r_tt.centerY ()) build
+        /testing/expect. not tt_visible
+        h.input.dt <- 0.20
+        h.step build
+        /testing/expect. tt_visible
+
+        ;; Open popover by clicking trigger, then dismiss via Escape.
+        r_pop = h.rectOf pop_btn orelse /ctrl/fail 'Missing "pop_btn"
+        h.clickAt (r_pop.centerX ()) (r_pop.centerY ()) build
+        /testing/expect. pop_open
+        h.pressKey core/key_escape core/Modifiers.none build
+        /testing/expect. not pop_open
+
+        ;; Open dropdown, press Down then Enter -> selects "Medium" (index 1).
+        r_dd = h.rectOf dd_btn orelse /ctrl/fail 'Missing "dd_btn"
+        h.clickAt (r_dd.centerX ()) (r_dd.centerY ()) build
+        h.pressKey core/key_down core/Modifiers.none build
+        h.pressKey core/key_enter core/Modifiers.none build
+        /testing/expect. dd_sel == 1
+
+        ;; Open modal and dismiss via Escape.
+        modal_open <- true
+        h.step build
+        /testing/expect. modal_open
+        h.pressKey core/key_escape core/Modifiers.none build
+        /testing/expect. not modal_open
+        test_drv/expectValidCommands (h.ctx.commands ()) (h.ctx.shapedGlyphs ())

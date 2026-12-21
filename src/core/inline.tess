@@ -1,0 +1,1364 @@
+;;; Rich BiDi inline paragraph assembly, UAX #14 line wrapping with `unsafe_to_break`
+;;; boundary re-shaping, UAX #9 L1/L2 visual line reordering, and single-line BiDi caret
+;;; and disjoint multi-rect selection geometry.
+
+t = ~/core/types
+arena_mod = ~/core/arena
+bidi = ~/text/bidi
+lb = ~/text/linebreak
+script_mod = ~/text/script
+text_types = ~/text/types
+
+;;; Result of querying the visual caret geometry for a logical UTF-8 byte offset.
+public CaretPos = struct {
+    ;;; Horizontal X offset in logical pixels relative to line left edge.
+    .x: F32 = 0.0
+    ;;; `true` when the caret lies inside an RTL visual run.
+    .is_rtl: Bool = false
+}
+
+;;; Single-line BiDi-reordered layout used by `textInput` and BiDi editing tests.
+public SingleLineLayout = fun R: Region -> Type. newtype struct {
+    ;;; Resolved paragraph base direction (`.ltr` or `.rtl`).
+    .base_dir: t/ResolvedDirection = .ltr
+    ;;; Resolved UAX #9 paragraph base embedding level (`0` or `1`).
+    .para_level: U8 = 0
+    ;;; Total visual line width in logical pixels.
+    .total_w: F32 = 0.0
+    ;;; Line ascent above baseline in logical pixels.
+    .ascent: F32 = 0.0
+    ;;; Line descent below baseline (positive magnitude downward) in logical pixels.
+    .descent: F32 = 0.0
+    ;;; Total line height in logical pixels.
+    .line_height: F32 = 0.0
+    ;;; Visual left-to-right runs covering the line.
+    .runs: /mem/ArrayList R arena_mod/VisualRun = (/mem/ArrayList R arena_mod/VisualRun).empty
+    ;;; Shaped glyphs in visual left-to-right order referenced by `runs`.
+    .glyphs: /mem/ArrayList R t/ShapedGlyph = (/mem/ArrayList R t/ShapedGlyph).empty
+} with
+    ;;; Empty single-line layout.
+    empty = Self{}
+
+    ;;; Release owned run and glyph buffers.
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+        self.runs.deinit ()
+        self.glyphs.deinit ()
+
+    ;;; Reset run and glyph buffers while retaining capacity.
+    clear = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R].
+        self.base_dir <- .ltr
+        self.para_level <- 0
+        self.total_w <- 0.0
+        self.ascent <- 0.0
+        self.descent <- 0.0
+        self.line_height <- 0.0
+        self.runs.clear ()
+        self.glyphs.clear ()
+
+private appendUtf8Const = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    b0: U8
+    b1: U8
+    b2: U8
+-> () with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out.append b0
+    out.append b1
+    out.append b2
+
+private ensureTextScratch = fun
+    arena: ptr $Ra (arena_mod/FrameArena $R)
+    needed: USize
+-> () with [/mem/ReadWrite Ra, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    target = /math/max (USize 65536) needed
+    when arena.text_scratch.len () < target.
+        arena.text_scratch.ensureCapacity target
+        while arena.text_scratch.len () < target.
+            arena.text_scratch.append (U8 0)
+
+;;; Compute vertical metrics `(ascent, descent_pos, line_height)` for a `TextStyle`.
+public resolvedLineMetrics = fun ts: t/TextStyle -> struct { .ascent: F32, .descent: F32, .height: F32 }
+    with [t/TextShaper].
+        m = t/TextShaper.fontMetrics ts.font_id ts.font_size
+        asc = if m.ascent > 0.0. m.ascent else ts.font_size * 0.8
+        desc = if m.descent < 0.0. -m.descent else if m.descent > 0.0. m.descent else ts.font_size * 0.2
+        natural = /math/max (F32 1.0) (asc + desc + m.line_gap)
+        h = if ts.line_height > 0.0. /math/max natural (ts.font_size * ts.line_height) else natural
+        extra = /math/max (F32 0.0) (h - (asc + desc))
+        {
+            .ascent = asc + extra * 0.5
+            .descent = desc + extra * 0.5
+            .height = h
+        }
+
+;;; Assemble logical paragraph bytes and span ranges for `para_idx` into `FrameArena`.
+public assembleParagraph = fun
+    arena: ptr $Ra (arena_mod/FrameArena $R)
+    para_idx: U32
+-> () with [/mem/ReadWrite Ra, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    p_start = /instr/castWrap U32 (arena.para_bytes.len ())
+    r_start = /instr/castWrap U32 (arena.span_ranges.len ())
+
+    first_it = (arena.inline_paras.slice ())[USize para_idx].first_item
+    cur = local first_it
+    while cur != arena_mod/no_idx.
+        it = (arena.inline_items.slice ())[USize cur]
+        match it.kind.
+            .text_span => do
+                ;; Optional BiDi isolate/override opening controls.
+                match it.bidi_mode.
+                    .isolate => do
+                        cs = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                        appendUtf8Const @arena.para_bytes 0xE2 0x81 0xA8
+                        ce = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                        arena.span_ranges.append arena_mod/InlineSpanRange{
+                            .byte_start = cs, .byte_end = ce, .item_idx = cur, .is_control = true
+                        }
+                    .ltr_override => do
+                        cs = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                        appendUtf8Const @arena.para_bytes 0xE2 0x81 0xA6
+                        appendUtf8Const @arena.para_bytes 0xE2 0x80 0xAD
+                        ce = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                        arena.span_ranges.append arena_mod/InlineSpanRange{
+                            .byte_start = cs, .byte_end = ce, .item_idx = cur, .is_control = true
+                        }
+                    .rtl_override => do
+                        cs = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                        appendUtf8Const @arena.para_bytes 0xE2 0x81 0xA7
+                        appendUtf8Const @arena.para_bytes 0xE2 0x80 0xAE
+                        ce = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                        arena.span_ranges.append arena_mod/InlineSpanRange{
+                            .byte_start = cs, .byte_end = ce, .item_idx = cur, .is_control = true
+                        }
+                    .normal => ()
+
+                when it.text_len > 0.
+                    ts = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                    src_s = USize it.text_start
+                    src_e = src_s + USize it.text_len
+                    arena.para_bytes.appendSlice ((arena.text_bytes.slice ())[src_s ..< src_e])
+                    te = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                    arena.span_ranges.append arena_mod/InlineSpanRange{
+                        .byte_start = ts, .byte_end = te, .item_idx = cur
+                    }
+
+                ;; Optional BiDi isolate/override closing controls.
+                match it.bidi_mode.
+                    .isolate => do
+                        cs = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                        appendUtf8Const @arena.para_bytes 0xE2 0x81 0xA9
+                        ce = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                        arena.span_ranges.append arena_mod/InlineSpanRange{
+                            .byte_start = cs, .byte_end = ce, .item_idx = cur, .is_control = true
+                        }
+                    .ltr_override => do
+                        cs = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                        appendUtf8Const @arena.para_bytes 0xE2 0x80 0xAC
+                        appendUtf8Const @arena.para_bytes 0xE2 0x81 0xA9
+                        ce = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                        arena.span_ranges.append arena_mod/InlineSpanRange{
+                            .byte_start = cs, .byte_end = ce, .item_idx = cur, .is_control = true
+                        }
+                    .rtl_override => do
+                        cs = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                        appendUtf8Const @arena.para_bytes 0xE2 0x80 0xAC
+                        appendUtf8Const @arena.para_bytes 0xE2 0x81 0xA9
+                        ce = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                        arena.span_ranges.append arena_mod/InlineSpanRange{
+                            .byte_start = cs, .byte_end = ce, .item_idx = cur, .is_control = true
+                        }
+                    .normal => ()
+            .inline_block => do
+                ;; Wrap U+FFFC inside FSI..PDI so internal BiDi never leaks and UAX #14 treats it as CB.
+                c0 = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                appendUtf8Const @arena.para_bytes 0xE2 0x81 0xA8
+                c1 = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                arena.span_ranges.append arena_mod/InlineSpanRange{
+                    .byte_start = c0, .byte_end = c1, .item_idx = cur, .is_control = true
+                }
+                appendUtf8Const @arena.para_bytes 0xEF 0xBF 0xBC
+                c2 = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                arena.span_ranges.append arena_mod/InlineSpanRange{
+                    .byte_start = c1, .byte_end = c2, .item_idx = cur, .is_inline_block = true
+                }
+                appendUtf8Const @arena.para_bytes 0xE2 0x81 0xA9
+                c3 = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                arena.span_ranges.append arena_mod/InlineSpanRange{
+                    .byte_start = c2, .byte_end = c3, .item_idx = cur, .is_control = true
+                }
+            .line_break => do
+                c0 = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                appendUtf8Const @arena.para_bytes 0xE2 0x80 0xA8
+                c1 = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+                arena.span_ranges.append arena_mod/InlineSpanRange{
+                    .byte_start = c0, .byte_end = c1, .item_idx = cur, .is_control = true
+                }
+        cur <- it.next_item
+
+    p_len = /instr/castWrap U32 (arena.para_bytes.len ()) - p_start
+    r_cnt = /instr/castWrap U32 (arena.span_ranges.len ()) - r_start
+    pp = @(arena.inline_paras.slice ())[USize para_idx]
+    pp.assembled_start <- p_start
+    pp.assembled_len <- p_len
+    pp.range_start <- r_start
+    pp.range_count <- r_cnt
+
+private bidiLevelAtByte = fun
+    offs: ptr $Ro slice U32
+    lvls: ptr $Rl slice U8
+    byte_off: U32
+    fallback: U8
+-> U8 with [/mem/Read Ro, /mem/Read Rl].
+    n = lvls.len
+    when n == 0. return fallback
+    lo = local USize 0
+    hi = local n
+    while lo < hi.
+        mid = lo + ((hi - lo) bshr 1)
+        if offs[mid] <= byte_off. lo <- mid + 1 else hi <- mid
+    idx = if lo > 0. lo - 1 else USize 0
+    lvl = lvls[idx]
+    if lvl == bidi/level_removed. fallback else lvl
+
+private cpIndexForByte = fun
+    offs: ptr $Ro slice U32
+    cp_count: USize
+    byte_off: U32
+-> USize with [/mem/Read Ro].
+    lo = local USize 0
+    hi = local cp_count
+    while lo < hi.
+        mid = lo + ((hi - lo) bshr 1)
+        if offs[mid] < byte_off. lo <- mid + 1 else hi <- mid
+    lo
+
+private isBreakByte = fun pbytes: ptr $R slice U8, off: USize -> Bool with [/mem/Read R].
+    when off >= pbytes.len. return false
+    b = pbytes[off]
+    when b == 0x0A or b == 0x0D. return true
+    when b == 0xE2 and off + 2 < pbytes.len and pbytes[off + 1] == 0x80 and pbytes[off + 2] == 0xA8.
+        return true
+    false
+
+private isTrailingSpaceAt = fun pbytes: ptr $R slice U8, off: USize -> Bool with [/mem/Read R].
+    when off >= pbytes.len. return false
+    b = pbytes[off]
+    b == 0x20 or b == 0x09
+
+;;; Compute width of glyphs inside `[seg_start, seg_end)` from an `UnwrappedRun`.
+private runSliceWidth = fun
+    glyphs: ptr $Rg slice t/ShapedGlyph
+    run: arena_mod/UnwrappedRun
+    seg_start: U32
+    seg_end: U32
+-> F32 with [/mem/Read Rg].
+    when run.is_inline_block.
+        return if seg_start <= run.byte_start and seg_end >= run.byte_end. run.width else 0.0
+    when run.is_line_break. return 0.0
+    g_s = USize run.glyph_start
+    g_e = g_s + USize run.glyph_count
+    w = local F32 0.0
+    i = local g_s
+    while i < g_e.
+        g = glyphs[i]
+        when g.cluster >= seg_start and g.cluster < seg_end.
+            w <- w + g.x_advance
+        i <- i + 1
+    w
+
+;;; Return `true` when splitting `run` at `cut_byte` crosses an `unsafe_to_break` glyph or ligature cluster.
+private isUnsafeBoundary = fun
+    glyphs: ptr $Rg slice t/ShapedGlyph
+    run: arena_mod/UnwrappedRun
+    cut_byte: U32
+-> Bool with [/mem/Read Rg].
+    when cut_byte <= run.byte_start or cut_byte >= run.byte_end. return false
+    g_s = USize run.glyph_start
+    g_e = g_s + USize run.glyph_count
+    when g_s == g_e. return false
+
+    ;; Track the closest cluster strictly before `cut_byte` and at/after `cut_byte`.
+    has_exact_cut = local false
+    prev_cluster = local U32 0
+    has_prev = local false
+    next_cluster = local U32 0xFFFFFFFF
+    has_next = local false
+
+    i = local g_s
+    while i < g_e.
+        cl = glyphs[i].cluster
+        when cl == cut_byte. has_exact_cut <- true
+        if cl < cut_byte.
+            when not has_prev or cl > prev_cluster.
+                prev_cluster <- cl
+                has_prev <- true
+        else
+            when not has_next or cl < next_cluster.
+                next_cluster <- cl
+                has_next <- true
+        i <- i + 1
+
+    ;; If no glyph starts at `cut_byte`, a multi-character ligature spans across `cut_byte`.
+    unless has_exact_cut. return true
+
+    ;; Check whether any glyph in the boundary clusters carries `unsafe_to_break`.
+    i <- g_s
+    while i < g_e.
+        g = glyphs[i]
+        when g.flags.isUnsafeToBreak ().
+            when (has_prev and g.cluster == prev_cluster) or (has_next and g.cluster == next_cluster).
+                return true
+        i <- i + 1
+    false
+
+;;; Pass 1: assemble paragraph, run UAX #9 BiDi, UAX #14 LineBreak, UAX #24 Script, and shape unwrapped runs.
+public measureInlineParagraph = fun
+    R: Region
+    arena: ptr $Ra (arena_mod/FrameArena R)
+    para_idx: U32
+-> () with [/mem/ReadWrite Ra, /mem/ReadWrite R, /mem/Alloc R, t/TextShaper, /ctrl/Err].
+    assembleParagraph arena para_idx
+
+    para_copy = (arena.inline_paras.slice ())[USize para_idx]
+    p_s = USize para_copy.assembled_start
+    p_e = p_s + USize para_copy.assembled_len
+    when p_s == p_e.
+        pp = @(arena.inline_paras.slice ())[USize para_idx]
+        pp.fit_w <- 0.0
+        pp.min_w <- 0.0
+        pp.resolved_dir <- if pp.dir_pref == .rtl. .rtl else .ltr
+        pp.para_level <- if pp.resolved_dir == .rtl. 1 else 0
+        return
+
+    ensureTextScratch arena (USize para_copy.assembled_len * 160 + 32768)
+
+    ;; Run UAX #9 BiDi inside the reusable FixedBufferAllocator scratch slab (0 heap allocs after warmup).
+    bidi_cp_start = /instr/castWrap U32 (arena.para_bidi_levels.len ())
+    bidi_off_start = /instr/castWrap U32 (arena.para_bidi_byte_offs.len ())
+    para_lvl = local U8 0
+    resolved_dir = local t/ResolvedDirection .ltr
+    bidi_cp_count = local U32 0
+    do
+        fba = local /mem/fixedBufferAllocator (arena.text_scratch.slice ())
+        pbytes = (arena.para_bytes.slice ())[p_s ..< p_e]
+        bp = local fba.run (fun (). bidi/resolveParagraph R pbytes para_copy.dir_pref)
+        para_lvl <- bp.para_level
+        resolved_dir <- bp.baseDirection ()
+        bidi_cp_count <- /instr/castWrap U32 (bp.len ())
+        arena.para_bidi_levels.appendSlice (bp.levels.slice ())
+        arena.para_bidi_orig.appendSlice (bp.orig_classes.slice ())
+        offs_sl = bp.byte_offsets.slice ()
+        oi = local USize 0
+        while oi < offs_sl.len.
+            arena.para_bidi_byte_offs.append (/instr/castWrap U32 offs_sl[oi])
+            oi <- oi + 1
+
+    ;; Run UAX #14 LineBreak inside the same reusable scratch slab.
+    break_start = /instr/castWrap U32 (arena.para_breaks.len ())
+    break_count = local U32 0
+    do
+        fba = local /mem/fixedBufferAllocator (arena.text_scratch.slice ())
+        pbytes = (arena.para_bytes.slice ())[p_s ..< p_e]
+        brks = local fba.run (fun (). lb/findLineBreaks R pbytes)
+        break_count <- /instr/castWrap U32 (brks.len ())
+        arena.para_breaks.appendSlice (brks.slice ())
+
+    ;; Run UAX #24 Script Itemization inside the scratch slab and split into homogeneous UnwrappedRuns.
+    unwrapped_start = /instr/castWrap U32 (arena.unwrapped_runs.len ())
+    do
+        fba = local /mem/fixedBufferAllocator (arena.text_scratch.slice ())
+        pbytes = (arena.para_bytes.slice ())[p_s ..< p_e]
+        sruns = local fba.run (fun (). script_mod/itemizeScripts R pbytes)
+        sruns_sl = sruns.slice ()
+
+        r_s = USize para_copy.range_start
+        r_e = r_s + USize para_copy.range_count
+        offs_sl = (arena.para_bidi_byte_offs.slice ())[USize bidi_off_start ..< USize bidi_off_start + USize bidi_cp_count + 1]
+        lvls_sl = (arena.para_bidi_levels.slice ())[USize bidi_cp_start ..< USize bidi_cp_start + USize bidi_cp_count]
+
+        ri = local r_s
+        while ri < r_e.
+            sr = (arena.span_ranges.slice ())[ri]
+            it = (arena.inline_items.slice ())[USize sr.item_idx]
+
+            if sr.is_inline_block.
+                lvl = bidiLevelAtByte offs_sl lvls_sl sr.byte_start para_lvl
+                ib_w = (arena.nodes.slice ())[USize it.node_idx].fit_w
+                arena.unwrapped_runs.append arena_mod/UnwrappedRun{
+                    .byte_start = sr.byte_start
+                    .byte_end = sr.byte_end
+                    .item_idx = sr.item_idx
+                    .bidi_level = lvl
+                    .script = t/Script.common
+                    .is_inline_block = true
+                    .node_idx = it.node_idx
+                    .width = ib_w
+                }
+            else if sr.is_control.
+                when it.kind == .line_break.
+                    arena.unwrapped_runs.append arena_mod/UnwrappedRun{
+                        .byte_start = sr.byte_start
+                        .byte_end = sr.byte_end
+                        .item_idx = sr.item_idx
+                        .bidi_level = para_lvl
+                        .is_line_break = true
+                    }
+            else
+                ;; Intersect this text span range with UAX #24 script runs and UAX #9 BiDi level runs.
+                pos = local sr.byte_start
+                while pos < sr.byte_end.
+                    cur_lvl = bidiLevelAtByte offs_sl lvls_sl pos para_lvl
+                    cur_sc = local t/Script.latin
+                    sc_end = local sr.byte_end
+                    si = local USize 0
+                    while si < sruns_sl.len.
+                        srun = sruns_sl[si]
+                        when USize pos >= srun.byte_start and USize pos < srun.byte_end.
+                            cur_sc <- srun.script
+                            sc_end <- /math/min sr.byte_end (/instr/castWrap U32 srun.byte_end)
+                            break
+                        si <- si + 1
+
+                    ;; Advance until script boundary, BiDi level change, or mandatory newline.
+                    run_end = local pos
+                    cp_i = local cpIndexForByte offs_sl (USize bidi_cp_count) pos
+                    while cp_i < USize bidi_cp_count and offs_sl[cp_i] < sc_end.
+                        b_off = offs_sl[cp_i]
+                        b_next = offs_sl[cp_i + 1]
+                        lvl_here = lvls_sl[cp_i]
+                        eff_lvl = if lvl_here == bidi/level_removed. cur_lvl else lvl_here
+                        when b_off > pos and eff_lvl != cur_lvl. break
+                        when isBreakByte ((arena.para_bytes.slice ())[p_s ..< p_e]) (USize b_off).
+                            when b_off > pos. break
+                            run_end <- /math/min sc_end b_next
+                            break
+                        run_end <- /math/min sc_end b_next
+                        cp_i <- cp_i + 1
+
+                    when run_end <= pos. run_end <- sc_end
+
+                    if isBreakByte ((arena.para_bytes.slice ())[p_s ..< p_e]) (USize pos).
+                        arena.unwrapped_runs.append arena_mod/UnwrappedRun{
+                            .byte_start = pos
+                            .byte_end = run_end
+                            .item_idx = sr.item_idx
+                            .bidi_level = para_lvl
+                            .is_line_break = true
+                        }
+                    else
+                        g_start = /instr/castWrap U32 (arena.unwrapped_glyphs.len ())
+                        req = t/ShapeRunRequest{
+                            .font_id = it.text_style.font_id
+                            .font_size = it.text_style.font_size
+                            .letter_spacing = it.text_style.letter_spacing
+                            .script = cur_sc
+                            .language = it.text_style.language
+                            .direction = if cur_lvl band 1 == 0. .ltr else .rtl
+                            .start_of_line = pos == 0
+                            .end_of_line = run_end == para_copy.assembled_len
+                        }
+                        sub_s = p_s + USize pos
+                        sub_e = p_s + USize run_end
+                        t/TextShaper.shapeRun req ((arena.para_bytes.slice ())[sub_s ..< sub_e]) pos @arena.unwrapped_glyphs
+                        g_cnt = /instr/castWrap U32 (arena.unwrapped_glyphs.len ()) - g_start
+                        rw = local F32 0.0
+                        gi = local USize g_start
+                        while gi < USize g_start + USize g_cnt.
+                            rw <- rw + (arena.unwrapped_glyphs.slice ())[gi].x_advance
+                            gi <- gi + 1
+                        arena.unwrapped_runs.append arena_mod/UnwrappedRun{
+                            .byte_start = pos
+                            .byte_end = run_end
+                            .item_idx = sr.item_idx
+                            .bidi_level = cur_lvl
+                            .script = cur_sc
+                            .glyph_start = g_start
+                            .glyph_count = g_cnt
+                            .width = rw
+                        }
+                    pos <- run_end
+            ri <- ri + 1
+
+    unwrapped_count = /instr/castWrap U32 (arena.unwrapped_runs.len ()) - unwrapped_start
+
+    ;; Compute `fit_w` (widest unwrapped line across mandatory breaks) and `min_w` (widest UAX #14 segment).
+    fit_w = local F32 0.0
+    cur_line_w = local F32 0.0
+    runs_sl = (arena.unwrapped_runs.slice ())[USize unwrapped_start ..< USize unwrapped_start + USize unwrapped_count]
+    ri2 = local USize 0
+    while ri2 < runs_sl.len.
+        r = runs_sl[ri2]
+        if r.is_line_break.
+            fit_w <- /math/max fit_w cur_line_w
+            cur_line_w <- 0.0
+        else
+            cur_line_w <- cur_line_w + r.width
+        ri2 <- ri2 + 1
+    fit_w <- /math/max fit_w cur_line_w
+
+    min_w = local F32 0.0
+    brks_sl = (arena.para_breaks.slice ())[USize break_start ..< USize break_start + USize break_count]
+    glyphs_sl = arena.unwrapped_glyphs.slice ()
+    pbytes_sl = (arena.para_bytes.slice ())[p_s ..< p_e]
+    seg_s = local U32 0
+    bi = local USize 0
+    while bi < brks_sl.len.
+        seg_e = /instr/castWrap U32 brks_sl[bi].byte_offset
+        ;; Exclude trailing ASCII spaces from unbreakable segment min-width.
+        vis_e = local seg_e
+        while vis_e > seg_s and isTrailingSpaceAt pbytes_sl (USize (vis_e - 1)).
+            vis_e <- vis_e - 1
+        sw = local F32 0.0
+        k = local USize 0
+        while k < runs_sl.len.
+            r = runs_sl[k]
+            when r.byte_end > seg_s and r.byte_start < vis_e.
+                if r.is_inline_block.
+                    sw <- sw + (arena.nodes.slice ())[USize r.node_idx].min_w
+                else unless r.is_line_break.
+                    o_s = /math/max seg_s r.byte_start
+                    o_e = /math/min vis_e r.byte_end
+                    sw <- sw + runSliceWidth glyphs_sl r o_s o_e
+            k <- k + 1
+        min_w <- /math/max min_w sw
+        seg_s <- seg_e
+        bi <- bi + 1
+
+    pp = @(arena.inline_paras.slice ())[USize para_idx]
+    pp.para_level <- para_lvl
+    pp.resolved_dir <- resolved_dir
+    pp.bidi_cp_start <- bidi_cp_start
+    pp.bidi_cp_count <- bidi_cp_count
+    pp.bidi_off_start <- bidi_off_start
+    pp.break_start <- break_start
+    pp.break_count <- break_count
+    pp.unwrapped_start <- unwrapped_start
+    pp.unwrapped_count <- unwrapped_count
+    pp.fit_w <- fit_w
+    pp.min_w <- min_w
+
+;;; Emit one wrapped line `[line_b_start, line_b_end)` with `unsafe_to_break` re-shaping and UAX #9 L1/L2 reordering.
+private emitWrappedLine = fun
+    R: Region
+    arena: ptr $Ra (arena_mod/FrameArena R)
+    para_idx: U32
+    line_b_start: U32
+    line_b_end: U32
+    max_width: F32
+    y_cursor: F32
+-> F32 with [/mem/ReadWrite Ra, /mem/ReadWrite R, /mem/Alloc R, t/TextShaper, /ctrl/Err].
+    para = (arena.inline_paras.slice ())[USize para_idx]
+    p_s = USize para.assembled_start
+    p_e = p_s + USize para.assembled_len
+    u_s = USize para.unwrapped_start
+    u_e = u_s + USize para.unwrapped_count
+
+    ;; Trim trailing hard break character from rendered byte range.
+    vis_end = local line_b_end
+    while
+        vis_end > line_b_start
+        isBreakByte ((arena.para_bytes.slice ())[p_s ..< p_e]) (USize (vis_end - 1))
+    .
+        vis_end <- vis_end - 1
+    ;; Also trim UTF-8 3-byte U+2028 (`E2 80 A8`) if line ended on explicit lineBreak.
+    when vis_end >= line_b_start + 3.
+        pb = (arena.para_bytes.slice ())[p_s ..< p_e]
+        o = USize (vis_end - 3)
+        when pb[o] == 0xE2 and pb[o + 1] == 0x80 and pb[o + 2] == 0xA8.
+            vis_end <- vis_end - 3
+
+    ;; Compute UAX #9 Rule L1 line-adjusted embedding levels for this line's codepoints.
+    offs_all = (arena.para_bidi_byte_offs.slice ())[USize para.bidi_off_start ..< USize para.bidi_off_start + USize para.bidi_cp_count + 1]
+    cp_s = cpIndexForByte offs_all (USize para.bidi_cp_count) line_b_start
+    cp_e = cpIndexForByte offs_all (USize para.bidi_cp_count) vis_end
+    cp_cnt = if cp_e > cp_s. cp_e - cp_s else USize 0
+
+    arena.scratch_line_lvls.clear ()
+    when cp_cnt > 0.
+        base_lvls = (arena.para_bidi_levels.slice ())[USize para.bidi_cp_start ..< USize para.bidi_cp_start + USize para.bidi_cp_count]
+        orig_cls = (arena.para_bidi_orig.slice ())[USize para.bidi_cp_start ..< USize para.bidi_cp_start + USize para.bidi_cp_count]
+        arena.scratch_line_lvls.ensureCapacity cp_cnt
+        ci = local USize 0
+        while ci < cp_cnt.
+            arena.scratch_line_lvls.append base_lvls[cp_s + ci]
+            ci <- ci + 1
+        ;; Apply UAX #9 Rule L1 reset on trailing whitespace/isolates.
+        ll_sl = arena.scratch_line_lvls.slice ()
+        reset_run = local true
+        k = local cp_cnt
+        while k > 0.
+            k <- k - 1
+            c = orig_cls[cp_s + k]
+            if c == .b or c == .s.
+                ll_sl[k] <- para.para_level
+                reset_run <- true
+            else if c == .rle or c == .lre or c == .rlo or c == .lro or c == .pdf or c == .bn.
+                ()
+            else if c == .ws or c == .lri or c == .rli or c == .fsi or c == .pdi.
+                when reset_run. ll_sl[k] <- para.para_level
+            else
+                reset_run <- false
+
+    ;; Build logical visual run pieces for this line, re-shaping across `unsafe_to_break` boundaries.
+    arena.scratch_temp_runs.clear ()
+    arena.scratch_temp_spans.clear ()
+
+    ll_slice = arena.scratch_line_lvls.slice ()
+    ri = local u_s
+    while ri < u_e.
+        ur = (arena.unwrapped_runs.slice ())[ri]
+        when ur.is_line_break or ur.byte_end <= line_b_start or ur.byte_start >= vis_end.
+            ri <- ri + 1
+            continue
+
+        seg_s = /math/max line_b_start ur.byte_start
+        seg_e = /math/min vis_end ur.byte_end
+        when seg_s >= seg_e.
+            ri <- ri + 1
+            continue
+
+        it = (arena.inline_items.slice ())[USize ur.item_idx]
+
+        if ur.is_inline_block.
+            ib_node = (arena.nodes.slice ())[USize ur.node_idx]
+            ;; Lookup L1-adjusted level for this inline-block codepoint.
+            ib_cp = cpIndexForByte offs_all (USize para.bidi_cp_count) seg_s
+            ib_lvl = if
+                ib_cp >= cp_s
+                ib_cp < cp_e
+                ll_slice[ib_cp - cp_s] != bidi/level_removed
+            .
+                ll_slice[ib_cp - cp_s]
+            else
+                ur.bidi_level
+            ib_asc = if ib_node.baseline > 0.0. ib_node.baseline else ib_node.resolved_h
+            ib_desc = /math/max (F32 0.0) (ib_node.resolved_h - ib_asc)
+            idx_u32 = /instr/castWrap U32 (arena.scratch_temp_runs.len ())
+            arena.scratch_temp_runs.append arena_mod/VisualRun{
+                .item_idx = ur.item_idx
+                .id = it.id
+                .is_inline_block = true
+                .node_idx = ur.node_idx
+                .bidi_level = ib_lvl
+                .byte_start = seg_s
+                .byte_end = seg_e
+                .width = ib_node.resolved_w
+                .ascent = ib_asc
+                .descent = ib_desc
+                .text_style = it.text_style
+                .interactive = false
+            }
+            arena.scratch_temp_spans.append bidi/VisualRunSpan{ .index = idx_u32, .level = ib_lvl }
+        else
+            ;; Split along any L1 level changes inside `[seg_s, seg_e)` (e.g. trailing whitespace).
+            sub_s = local seg_s
+            while sub_s < seg_e.
+                c0 = cpIndexForByte offs_all (USize para.bidi_cp_count) sub_s
+                sub_lvl = if c0 >= cp_s and c0 < cp_e and ll_slice[c0 - cp_s] != bidi/level_removed.
+                    ll_slice[c0 - cp_s]
+                else
+                    ur.bidi_level
+                sub_e = local sub_s
+                ck = local c0
+                while ck < cp_e and offs_all[ck] < seg_e.
+                    lv = ll_slice[ck - cp_s]
+                    eff = if lv == bidi/level_removed. sub_lvl else lv
+                    when offs_all[ck] > sub_s and eff != sub_lvl. break
+                    sub_e <- /math/min seg_e offs_all[ck + 1]
+                    ck <- ck + 1
+                when sub_e <= sub_s. sub_e <- seg_e
+
+                need_reshape = (sub_s > ur.byte_start and isUnsafeBoundary (arena.unwrapped_glyphs.slice ()) ur sub_s)
+                    or (sub_e < ur.byte_end and isUnsafeBoundary (arena.unwrapped_glyphs.slice ()) ur sub_e)
+                    or sub_lvl != ur.bidi_level
+
+                g_start = /instr/castWrap U32 (arena.shaped_glyphs.len ())
+                if need_reshape.
+                    req = t/ShapeRunRequest{
+                        .font_id = it.text_style.font_id
+                        .font_size = it.text_style.font_size
+                        .letter_spacing = it.text_style.letter_spacing
+                        .script = ur.script
+                        .language = it.text_style.language
+                        .direction = if sub_lvl band 1 == 0. .ltr else .rtl
+                        .start_of_line = sub_s == line_b_start
+                        .end_of_line = sub_e == vis_end
+                    }
+                    t/TextShaper.shapeRun req ((arena.para_bytes.slice ())[p_s + USize sub_s ..< p_s + USize sub_e]) sub_s @arena.shaped_glyphs
+                else
+                    ;; Copy matching glyphs directly from unwrapped Pass 1 shaping buffer.
+                    ug_sl = arena.unwrapped_glyphs.slice ()
+                    gi = local USize ur.glyph_start
+                    g_lim = gi + USize ur.glyph_count
+                    while gi < g_lim.
+                        g = ug_sl[gi]
+                        when g.cluster >= sub_s and g.cluster < sub_e.
+                            arena.shaped_glyphs.append g
+                        gi <- gi + 1
+
+                g_cnt = /instr/castWrap U32 (arena.shaped_glyphs.len ()) - g_start
+                w = local F32 0.0
+                gi2 = local USize g_start
+                while gi2 < USize g_start + USize g_cnt.
+                    w <- w + (arena.shaped_glyphs.slice ())[gi2].x_advance
+                    gi2 <- gi2 + 1
+
+                lm = resolvedLineMetrics it.text_style
+                idx_u32 = /instr/castWrap U32 (arena.scratch_temp_runs.len ())
+                arena.scratch_temp_runs.append arena_mod/VisualRun{
+                    .item_idx = ur.item_idx
+                    .id = it.id
+                    .is_inline_block = false
+                    .bidi_level = sub_lvl
+                    .byte_start = sub_s
+                    .byte_end = sub_e
+                    .glyph_start = g_start
+                    .glyph_count = g_cnt
+                    .width = w
+                    .ascent = lm.ascent
+                    .descent = lm.descent
+                    .text_style = it.text_style
+                    .bg = it.bg
+                    .interactive = it.interactive
+                    .focusable = it.focusable
+                    .flags = it.flags
+                    .focus_ring_color = it.focus_ring_color
+                    .focus_ring_width = it.focus_ring_width
+                }
+                arena.scratch_temp_spans.append bidi/VisualRunSpan{ .index = idx_u32, .level = sub_lvl }
+                sub_s <- sub_e
+        ri <- ri + 1
+
+    ;; Apply UAX #9 Rule L2 visual reordering across all text runs and inline-blocks on this line.
+    bidi/reorderVisualRuns (arena.scratch_temp_spans.slice ())
+
+    ;; Emit reordered VisualRuns and compute shared baseline metrics and horizontal alignment.
+    v_start = /instr/castWrap U32 (arena.visual_runs.len ())
+    max_asc = local F32 0.0
+    max_desc = local F32 0.0
+    cur_x = local F32 0.0
+    spans_sl = arena.scratch_temp_spans.slice ()
+    truns_sl = arena.scratch_temp_runs.slice ()
+
+    vi = local USize 0
+    while vi < spans_sl.len.
+        vr = local truns_sl[USize spans_sl[vi].index]
+        vr.x <- cur_x
+        cur_x <- cur_x + vr.width
+        max_asc <- /math/max max_asc vr.ascent
+        max_desc <- /math/max max_desc vr.descent
+        arena.visual_runs.append vr
+        vi <- vi + 1
+
+    ;; Ensure empty lines (e.g. consecutive explicit line breaks) still have valid font line height.
+    when max_asc + max_desc <= 0.0.
+        owner_ts = (arena.nodes.slice ())[USize para.owner_node].style.text
+        lm = resolvedLineMetrics owner_ts
+        max_asc <- lm.ascent
+        max_desc <- lm.descent
+
+    line_h = max_asc + max_desc
+    line_w = cur_x
+    free_w = /math/max (F32 0.0) (max_width - line_w)
+    x_off = match para.text_align.
+        .left => F32 0.0
+        .right => free_w
+        .center => free_w * 0.5
+        .start => if para.resolved_dir == .rtl. free_w else F32 0.0
+        .end => if para.resolved_dir == .rtl. F32 0.0 else free_w
+
+    v_cnt = /instr/castWrap U32 (arena.visual_runs.len ()) - v_start
+    arena.line_boxes.append arena_mod/LineBox{
+        .run_start = v_start
+        .run_count = v_cnt
+        .x_offset = x_off
+        .y_offset = y_cursor
+        .width = line_w
+        .height = line_h
+        .ascent = max_asc
+        .descent = max_desc
+        .baseline_offset = max_asc
+    }
+    line_h
+
+;;; Pass 3: wrap an `InlineParagraph` to `max_width`, re-shaping `unsafe_to_break` cuts and reordering L2.
+public layoutInlineParagraph = fun
+    R: Region
+    arena: ptr $Ra (arena_mod/FrameArena R)
+    para_idx: U32
+    max_width: F32
+-> () with [/mem/ReadWrite Ra, /mem/ReadWrite R, /mem/Alloc R, t/TextShaper, /ctrl/Err].
+    para = (arena.inline_paras.slice ())[USize para_idx]
+    line_start = /instr/castWrap U32 (arena.line_boxes.len ())
+
+    ;; Refresh unwrapped inline-block widths from Pass 2 resolved widths before wrapping.
+    u_s = USize para.unwrapped_start
+    u_e = u_s + USize para.unwrapped_count
+    ui = local u_s
+    while ui < u_e.
+        ur = @(arena.unwrapped_runs.slice ())[ui]
+        when ur.is_inline_block.
+            ur.width <- (arena.nodes.slice ())[USize ur.node_idx].resolved_w
+        ui <- ui + 1
+
+    when para.assembled_len == 0.
+        owner_ts = (arena.nodes.slice ())[USize para.owner_node].style.text
+        lm = resolvedLineMetrics owner_ts
+        pp = @(arena.inline_paras.slice ())[USize para_idx]
+        pp.line_start <- line_start
+        pp.line_count <- 0
+        pp.total_h <- 0.0
+        pp.first_baseline <- lm.ascent
+        return
+
+    p_s = USize para.assembled_start
+    p_e = p_s + USize para.assembled_len
+    brk_s = USize para.break_start
+    brk_e = brk_s + USize para.break_count
+
+    y_cur = local F32 0.0
+    line_b_s = local U32 0
+    line_w_acc = local F32 0.0
+    seg_s = local U32 0
+    has_content_on_line = local false
+    emitted_lines = local U32 0
+
+    bi = local brk_s
+    while bi < brk_e.
+        bo = (arena.para_breaks.slice ())[bi]
+        seg_e = /instr/castWrap U32 bo.byte_offset
+
+        ;; Measure segment `[seg_s, seg_e)` width (excluding trailing whitespace for wrap threshold).
+        vis_e = local seg_e
+        while
+            vis_e > seg_s
+            isTrailingSpaceAt ((arena.para_bytes.slice ())[p_s ..< p_e]) (USize (vis_e - 1))
+        .
+            vis_e <- vis_e - 1
+
+        seg_vis_w = local F32 0.0
+        seg_full_w = local F32 0.0
+        k = local u_s
+        while k < u_e.
+            ur = (arena.unwrapped_runs.slice ())[k]
+            when ur.byte_end > seg_s and ur.byte_start < seg_e and not ur.is_line_break.
+                if ur.is_inline_block.
+                    seg_full_w <- seg_full_w + ur.width
+                    when ur.byte_start < vis_e. seg_vis_w <- seg_vis_w + ur.width
+                else
+                    o_s = /math/max seg_s ur.byte_start
+                    o_e = /math/min seg_e ur.byte_end
+                    seg_full_w <- seg_full_w + runSliceWidth (arena.unwrapped_glyphs.slice ()) ur o_s o_e
+                    when ur.byte_start < vis_e.
+                        vo_e = /math/min vis_e ur.byte_end
+                        when o_s < vo_e.
+                            seg_vis_w <- seg_vis_w + runSliceWidth (arena.unwrapped_glyphs.slice ()) ur o_s vo_e
+            k <- k + 1
+
+        ;; Wrap before this segment when it overflows `max_width` and the current line is non-empty.
+        when para.wrap and has_content_on_line and line_w_acc + seg_vis_w > max_width + 0.001.
+            when emitted_lines > 0. y_cur <- y_cur + para.line_gap
+            lh = emitWrappedLine R arena para_idx line_b_s seg_s max_width y_cur
+            y_cur <- y_cur + lh
+            emitted_lines <- emitted_lines + 1
+            line_b_s <- seg_s
+            line_w_acc <- 0.0
+            has_content_on_line <- false
+
+        ;; Optional `.break_word` cluster splitting when a single segment exceeds `max_width`.
+        if
+            para.wrap
+            para.overflow_wrap == .break_word
+            not has_content_on_line
+            seg_vis_w > max_width + 0.001
+        .
+            offs_all = (arena.para_bidi_byte_offs.slice ())[USize para.bidi_off_start ..< USize para.bidi_off_start + USize para.bidi_cp_count + 1]
+            cur_s = local seg_s
+            while cur_s < seg_e.
+                cp_i = local cpIndexForByte offs_all (USize para.bidi_cp_count) cur_s
+                piece_w = local F32 0.0
+                piece_e = local cur_s
+                while cp_i < USize para.bidi_cp_count and offs_all[cp_i] < seg_e.
+                    b0 = offs_all[cp_i]
+                    b1 = /math/min seg_e offs_all[cp_i + 1]
+                    cw = local F32 0.0
+                    rk = local u_s
+                    while rk < u_e.
+                        ur = (arena.unwrapped_runs.slice ())[rk]
+                        when ur.byte_end > b0 and ur.byte_start < b1 and not ur.is_line_break.
+                            cw <- cw + runSliceWidth (arena.unwrapped_glyphs.slice ()) ur (/math/max b0 ur.byte_start) (/math/min b1 ur.byte_end)
+                        rk <- rk + 1
+                    when piece_e > cur_s and piece_w + cw > max_width + 0.001. break
+                    piece_w <- piece_w + cw
+                    piece_e <- b1
+                    cp_i <- cp_i + 1
+                when piece_e <= cur_s. piece_e <- seg_e
+                if piece_e < seg_e.
+                    when emitted_lines > 0. y_cur <- y_cur + para.line_gap
+                    lh = emitWrappedLine R arena para_idx cur_s piece_e max_width y_cur
+                    y_cur <- y_cur + lh
+                    emitted_lines <- emitted_lines + 1
+                    cur_s <- piece_e
+                    line_b_s <- piece_e
+                else
+                    line_b_s <- cur_s
+                    line_w_acc <- piece_w
+                    has_content_on_line <- true
+                    cur_s <- seg_e
+        else
+            line_w_acc <- line_w_acc + seg_full_w
+            has_content_on_line <- true
+
+        when bo.kind == .mandatory.
+            when emitted_lines > 0. y_cur <- y_cur + para.line_gap
+            lh = emitWrappedLine R arena para_idx line_b_s seg_e max_width y_cur
+            y_cur <- y_cur + lh
+            emitted_lines <- emitted_lines + 1
+            line_b_s <- seg_e
+            line_w_acc <- 0.0
+            has_content_on_line <- false
+
+        seg_s <- seg_e
+        bi <- bi + 1
+
+    when has_content_on_line and line_b_s < para.assembled_len.
+        when emitted_lines > 0. y_cur <- y_cur + para.line_gap
+        lh = emitWrappedLine R arena para_idx line_b_s para.assembled_len max_width y_cur
+        y_cur <- y_cur + lh
+        emitted_lines <- emitted_lines + 1
+
+    first_bl = if emitted_lines > 0.
+        (arena.line_boxes.slice ())[USize line_start].baseline_offset
+    else
+        (resolvedLineMetrics ((arena.nodes.slice ())[USize para.owner_node].style.text)).ascent
+
+    pp = @(arena.inline_paras.slice ())[USize para_idx]
+    pp.line_start <- line_start
+    pp.line_count <- emitted_lines
+    pp.total_h <- y_cur
+    pp.first_baseline <- first_bl
+
+;;; Shape and UAX #9 L1/L2-reorder a single-line UTF-8 string for BiDi text editing and hit-testing.
+public layoutSingleLine = fun
+    text: ptr $Rt slice U8
+    ts: t/TextStyle
+    dir_pref: t/Direction
+    out: ptr $Ro (SingleLineLayout $R)
+-> () with [
+    /mem/Read Rt
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    t/TextShaper
+    /ctrl/Err
+].
+    out.clear ()
+    lm = resolvedLineMetrics ts
+    out.ascent <- lm.ascent
+    out.descent <- lm.descent
+    out.line_height <- lm.height
+
+    when text.len == 0.
+        out.base_dir <- if dir_pref == .rtl. .rtl else .ltr
+        out.para_level <- if out.base_dir == .rtl. 1 else 0
+        return
+
+    bp = local bidi/resolveParagraph R text dir_pref
+    defer bp.deinit ()
+    out.para_level <- bp.para_level
+    out.base_dir <- bp.baseDirection ()
+
+    n_cps = bp.len ()
+    when n_cps == 0. return
+
+    line_lvls = /mem/allocZeroed R U8 n_cps
+    defer /mem/free line_lvls
+    bidi/resolveLineLevels @bp 0 n_cps line_lvls
+
+    sruns = local script_mod/itemizeScripts R text
+    defer sruns.deinit ()
+    sruns_sl = sruns.slice ()
+    offs = bp.byte_offsets.slice ()
+
+    temp_runs = local (/mem/ArrayList R arena_mod/VisualRun).empty
+    defer temp_runs.deinit ()
+    temp_spans = local (/mem/ArrayList R bidi/VisualRunSpan).empty
+    defer temp_spans.deinit ()
+
+    pos = local USize 0
+    while pos < text.len.
+        ;; Find codepoint index and L1 level at `pos`.
+        cp_i = local USize 0
+        while cp_i < n_cps and offs[cp_i] < pos.
+            cp_i <- cp_i + 1
+        lvl = if
+            cp_i < n_cps
+            line_lvls[cp_i] != bidi/level_removed
+        .
+            line_lvls[cp_i] else bp.para_level
+
+        cur_sc = local t/Script.latin
+        sc_end = local text.len
+        si = local USize 0
+        while si < sruns_sl.len.
+            when pos >= sruns_sl[si].byte_start and pos < sruns_sl[si].byte_end.
+                cur_sc <- sruns_sl[si].script
+                sc_end <- sruns_sl[si].byte_end
+                break
+            si <- si + 1
+
+        run_end = local pos
+        ck = local cp_i
+        while ck < n_cps and offs[ck] < sc_end.
+            lv = line_lvls[ck]
+            eff = if lv == bidi/level_removed. lvl else lv
+            when offs[ck] > pos and eff != lvl. break
+            run_end <- /math/min sc_end offs[ck + 1]
+            ck <- ck + 1
+        when run_end <= pos. run_end <- sc_end
+
+        g_start = /instr/castWrap U32 (out.glyphs.len ())
+        req = t/ShapeRunRequest{
+            .font_id = ts.font_id
+            .font_size = ts.font_size
+            .letter_spacing = ts.letter_spacing
+            .script = cur_sc
+            .language = ts.language
+            .direction = if lvl band 1 == 0. .ltr else .rtl
+            .start_of_line = pos == 0
+            .end_of_line = run_end == text.len
+        }
+        t/TextShaper.shapeRun req text[pos ..< run_end] (/instr/castWrap U32 pos) @out.glyphs
+        g_cnt = /instr/castWrap U32 (out.glyphs.len ()) - g_start
+
+        w = local F32 0.0
+        gi = local USize g_start
+        while gi < USize g_start + USize g_cnt.
+            w <- w + (out.glyphs.slice ())[gi].x_advance
+            gi <- gi + 1
+
+        ridx = /instr/castWrap U32 (temp_runs.len ())
+        temp_runs.append arena_mod/VisualRun{
+            .bidi_level = lvl
+            .byte_start = /instr/castWrap U32 pos
+            .byte_end = /instr/castWrap U32 run_end
+            .glyph_start = g_start
+            .glyph_count = g_cnt
+            .width = w
+            .ascent = lm.ascent
+            .descent = lm.descent
+            .text_style = ts
+        }
+        temp_spans.append bidi/VisualRunSpan{ .index = ridx, .level = lvl }
+        pos <- run_end
+
+    bidi/reorderVisualRuns (temp_spans.slice ())
+    cur_x = local F32 0.0
+    i = local USize 0
+    while i < temp_spans.len ().
+        vr = local (temp_runs.slice ())[USize (temp_spans.slice ())[i].index]
+        vr.x <- cur_x
+        cur_x <- cur_x + vr.width
+        out.runs.append vr
+        i <- i + 1
+    out.total_w <- cur_x
+
+;;; Return the logical byte range `[c_start, c_end)` owned by cluster index `g_idx` inside visual run `vr`.
+private glyphClusterByteSpan = fun
+    glyphs: ptr $Rg slice t/ShapedGlyph
+    vr: arena_mod/VisualRun
+    g_idx: USize
+-> struct { .start: USize, .end: USize, .x0: F32, .w: F32 } with [/mem/Read Rg].
+    g_s = USize vr.glyph_start
+    g_e = g_s + USize vr.glyph_count
+    is_rtl = vr.bidi_level band 1 == 1
+    cl = glyphs[g_idx].cluster
+
+    ;; Coalesce contiguous glyphs sharing the exact same cluster into one visual cell.
+    cell_lo = local g_idx
+    while cell_lo > g_s and glyphs[cell_lo - 1].cluster == cl.
+        cell_lo <- cell_lo - 1
+    cell_hi = local g_idx + 1
+    while cell_hi < g_e and glyphs[cell_hi].cluster == cl.
+        cell_hi <- cell_hi + 1
+
+    x0 = local vr.x
+    k = local g_s
+    while k < cell_lo.
+        x0 <- x0 + glyphs[k].x_advance
+        k <- k + 1
+    w = local F32 0.0
+    k <- cell_lo
+    while k < cell_hi.
+        w <- w + glyphs[k].x_advance
+        k <- k + 1
+
+    c_start = USize cl
+    c_end = if is_rtl.
+        if cell_lo > g_s. USize glyphs[cell_lo - 1].cluster else USize vr.byte_end
+    else
+        if cell_hi < g_e. USize glyphs[cell_hi].cluster else USize vr.byte_end
+    clamped_end = if c_end >= c_start. c_end else USize vr.byte_end
+    { .start = c_start, .end = clamped_end, .x0 = x0, .w = w }
+
+;;; Count UAX #29 grapheme clusters in `text[start ..< end_b]` and optionally return the k-th boundary byte offset.
+private graphemeCountAndBoundary = fun
+    text: ptr $Rt slice U8
+    start: USize
+    end_b: USize
+    target_idx: USize
+-> struct { .count: USize, .boundary_byte: USize } with [/mem/Read Rt].
+    when start >= end_b or end_b > text.len.
+        return { .count = 1, .boundary_byte = start }
+    it = local /unicode/graphemeIter text[start ..< end_b]
+    cnt = local USize 0
+    found = local end_b
+    cur = local start
+    while it.next () is val gr.
+        when cnt == target_idx. found <- cur
+        cur <- cur + gr.len
+        cnt <- cnt + 1
+    when target_idx >= cnt. found <- end_b
+    { .count = if cnt == 0. USize 1 else cnt, .boundary_byte = found }
+
+;;; Map a visual X coordinate (relative to line left edge) to the nearest logical UTF-8 byte offset.
+public hitTestSingleLineX = fun
+    line: ptr $Rl (SingleLineLayout $R)
+    text: ptr $Rt slice U8
+    local_x: F32
+-> USize with [/mem/Read Rl, /mem/Read R, /mem/Read Rt].
+    runs = line.runs.slice ()
+    when runs.len == 0 or text.len == 0. return 0
+
+    when local_x <= 0.0.
+        r0 = runs[0]
+        return if r0.bidi_level band 1 == 1. USize r0.byte_end else USize r0.byte_start
+    when local_x >= line.total_w.
+        rl = runs[runs.len - 1]
+        return if rl.bidi_level band 1 == 1. USize rl.byte_start else USize rl.byte_end
+
+    glyphs = line.glyphs.slice ()
+    ri = local USize 0
+    while ri < runs.len.
+        vr = runs[ri]
+        when local_x >= vr.x and local_x <= vr.x + vr.width.
+            is_rtl = vr.bidi_level band 1 == 1
+            g_s = USize vr.glyph_start
+            g_e = g_s + USize vr.glyph_count
+            gx = local vr.x
+            gi = local g_s
+            while gi < g_e.
+                cell = glyphClusterByteSpan glyphs vr gi
+                when local_x <= cell.x0 + cell.w or gi + 1 == g_e.
+                    gc = graphemeCountAndBoundary text cell.start cell.end 0
+                    frac = if cell.w > 0.0001.
+                        /math/clamp ((local_x - cell.x0) / cell.w) (F32 0.0) (F32 1.0)
+                    else
+                        F32 0.0
+                    logical_frac = if is_rtl. 1.0 - frac else frac
+                    step = /instr/floatToIntSat USize (/math/round (logical_frac * /refl/convert F32 gc.count))
+                    res = graphemeCountAndBoundary text cell.start cell.end step
+                    return res.boundary_byte
+                gx <- cell.x0 + cell.w
+                ;; Advance past all glyphs sharing this cluster.
+                cur_cl = glyphs[gi].cluster
+                while gi < g_e and glyphs[gi].cluster == cur_cl.
+                    gi <- gi + 1
+            return if is_rtl. USize vr.byte_start else USize vr.byte_end
+        ri <- ri + 1
+    text.len
+
+;;; Compute the visual caret X coordinate for logical UTF-8 byte offset `byte_off`.
+public caretXForByte = fun
+    line: ptr $Rl (SingleLineLayout $R)
+    text: ptr $Rt slice U8
+    byte_off: USize
+-> CaretPos with [/mem/Read Rl, /mem/Read R, /mem/Read Rt].
+    runs = line.runs.slice ()
+    when runs.len == 0 or text.len == 0.
+        return CaretPos{ .x = 0.0, .is_rtl = line.base_dir == .rtl }
+
+    glyphs = line.glyphs.slice ()
+    ri = local USize 0
+    while ri < runs.len.
+        vr = runs[ri]
+        is_rtl = vr.bidi_level band 1 == 1
+        rs = USize vr.byte_start
+        re = USize vr.byte_end
+        when byte_off >= rs and byte_off <= re.
+            when byte_off == rs.
+                return CaretPos{ .x = if is_rtl. vr.x + vr.width else vr.x, .is_rtl = is_rtl }
+            when byte_off == re.
+                ;; Prefer the start of a later run if `byte_off` is at the exact run boundary and another run owns it.
+                has_next_owner = local false
+                nj = local USize 0
+                while nj < runs.len.
+                    when nj != ri and USize runs[nj].byte_start == byte_off.
+                        has_next_owner <- true
+                        break
+                    nj <- nj + 1
+                unless has_next_owner.
+                    return CaretPos{ .x = if is_rtl. vr.x else vr.x + vr.width, .is_rtl = is_rtl }
+
+            ;; Locate the cluster cell containing `byte_off` (with proportional ligature interpolation).
+            g_s = USize vr.glyph_start
+            g_e = g_s + USize vr.glyph_count
+            gi = local g_s
+            while gi < g_e.
+                cell = glyphClusterByteSpan glyphs vr gi
+                when byte_off >= cell.start and byte_off <= cell.end.
+                    when byte_off == cell.start.
+                        return CaretPos{ .x = if is_rtl. cell.x0 + cell.w else cell.x0, .is_rtl = is_rtl }
+                    when byte_off == cell.end.
+                        return CaretPos{ .x = if is_rtl. cell.x0 else cell.x0 + cell.w, .is_rtl = is_rtl }
+                    ;; Interpolate proportionally across multi-grapheme clusters (e.g. ligatures).
+                    total_g = (graphemeCountAndBoundary text cell.start cell.end 0).count
+                    it = local /unicode/graphemeIter text[cell.start ..< cell.end]
+                    idx = local USize 0
+                    cur = local cell.start
+                    while it.next () is val gr.
+                        when cur >= byte_off. break
+                        cur <- cur + gr.len
+                        idx <- idx + 1
+                    frac = /refl/convert F32 idx / /refl/convert F32 total_g
+                    px = if is_rtl. cell.x0 + cell.w * (1.0 - frac) else cell.x0 + cell.w * frac
+                    return CaretPos{ .x = px, .is_rtl = is_rtl }
+                cur_cl = glyphs[gi].cluster
+                while gi < g_e and glyphs[gi].cluster == cur_cl.
+                    gi <- gi + 1
+        ri <- ri + 1
+
+    ;; Fallback: end of paragraph edge matching base direction.
+    if line.base_dir == .rtl.
+        CaretPos{ .x = 0.0, .is_rtl = true }
+    else
+        CaretPos{ .x = line.total_w, .is_rtl = false }
+
+;;; Compute coalesced (and naturally disjoint across mixed BiDi runs) selection highlight rects for `[lo_byte, hi_byte)`.
+public selectionRectsForRange = fun
+    line: ptr $Rl (SingleLineLayout $R)
+    text: ptr $Rt slice U8
+    lo_byte: USize
+    hi_byte: USize
+    y_top: F32
+    height: F32
+    out: ptr $Ro (/mem/ArrayList $Ra t/Rect)
+-> () with [
+    /mem/Read Rl
+    /mem/Read R
+    /mem/Read Rt
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    when lo_byte >= hi_byte. return
+    runs = line.runs.slice ()
+    glyphs = line.glyphs.slice ()
+
+    ri = local USize 0
+    while ri < runs.len.
+        vr = runs[ri]
+        is_rtl = vr.bidi_level band 1 == 1
+        rs = USize vr.byte_start
+        re = USize vr.byte_end
+        ov_s = /math/max lo_byte rs
+        ov_e = /math/min hi_byte re
+        when ov_s < ov_e.
+            ;; Compute visual `[x_min, x_max]` covering `[ov_s, ov_e)` inside this visual run.
+            rx0 = local (if ov_s == rs and ov_e == re. vr.x else t/size_unbounded)
+            rx1 = local (if ov_s == rs and ov_e == re. vr.x + vr.width else F32 -1.0)
+            unless ov_s == rs and ov_e == re.
+                g_s = USize vr.glyph_start
+                g_e = g_s + USize vr.glyph_count
+                gi = local g_s
+                while gi < g_e.
+                    cell = glyphClusterByteSpan glyphs vr gi
+                    cs = /math/max ov_s cell.start
+                    ce = /math/min ov_e cell.end
+                    when cs < ce.
+                        total_g = (graphemeCountAndBoundary text cell.start cell.end 0).count
+                        ;; Compute fractional start/end within the cluster cell.
+                        f0 = local F32 0.0
+                        f1 = local F32 1.0
+                        when cs > cell.start or ce < cell.end.
+                            it = local /unicode/graphemeIter text[cell.start ..< cell.end]
+                            idx = local USize 0
+                            cur = local cell.start
+                            g0 = local USize 0
+                            g1 = local total_g
+                            while it.next () is val gr.
+                                when cur == cs. g0 <- idx
+                                cur <- cur + gr.len
+                                idx <- idx + 1
+                                when cur == ce. g1 <- idx
+                            f0 <- /refl/convert F32 g0 / /refl/convert F32 total_g
+                            f1 <- /refl/convert F32 g1 / /refl/convert F32 total_g
+                        cx0 = if is_rtl. cell.x0 + cell.w * (1.0 - f1) else cell.x0 + cell.w * f0
+                        cx1 = if is_rtl. cell.x0 + cell.w * (1.0 - f0) else cell.x0 + cell.w * f1
+                        rx0 <- /math/min rx0 cx0
+                        rx1 <- /math/max rx1 cx1
+                    cur_cl = glyphs[gi].cluster
+                    while gi < g_e and glyphs[gi].cluster == cur_cl.
+                        gi <- gi + 1
+
+            when rx1 > rx0.
+                ;; Coalesce only when strictly adjacent to the previous visual selection rect.
+                merged = local false
+                when out.len () > 0.
+                    prev = @(out.slice ())[out.len () - 1]
+                    when /math/abs (prev.x + prev.w - rx0) < 0.05.
+                        prev.w <- rx1 - prev.x
+                        merged <- true
+                unless merged.
+                    out.append t/Rect{ .x = rx0, .y = y_top, .w = rx1 - rx0, .h = height }
+        ri <- ri + 1
+
+private CaretStop = struct {
+    .x: F32 = 0.0
+    .byte_off: USize = 0
+}
+
+;;; Move the caret one UAX #29 grapheme stop visually left or right across mixed LTR/RTL runs.
+public moveCaretVisual = fun
+    Rtmp: Region
+    line: ptr $Rl (SingleLineLayout $R)
+    text: ptr $Rt slice U8
+    cur_byte: USize
+    move_right: Bool
+-> USize with [
+    /mem/Read Rl
+    /mem/Read R
+    /mem/Read Rt
+    /mem/ReadWrite Rtmp
+    /mem/Alloc Rtmp
+    /ctrl/Err
+].
+    runs = line.runs.slice ()
+    when runs.len == 0 or text.len == 0. return 0
+
+    ;; Collect all unique grapheme boundaries with their visual X coordinates, sorted left-to-right.
+    stops = local (/mem/ArrayList Rtmp CaretStop).empty
+    defer stops.deinit ()
+
+    it = local /unicode/graphemeIter text
+    pos = local USize 0
+    stops.append CaretStop{ .x = (caretXForByte line text 0).x, .byte_off = 0 }
+    while it.next () is val gr.
+        pos <- pos + gr.len
+        stops.append CaretStop{ .x = (caretXForByte line text pos).x, .byte_off = pos }
+
+    /mem/sort (stops.slice ()) (fun a, b. a.x < b.x or (a.x == b.x and a.byte_off < b.byte_off))
+
+    sl = stops.slice ()
+    cur_idx = local USize 0
+    i = local USize 0
+    while i < sl.len.
+        when sl[i].byte_off == cur_byte.
+            cur_idx <- i
+            break
+        i <- i + 1
+
+    if move_right.
+        if cur_idx + 1 < sl.len. sl[cur_idx + 1].byte_off else sl[sl.len - 1].byte_off
+    else
+        if cur_idx > 0. sl[cur_idx - 1].byte_off else sl[0].byte_off

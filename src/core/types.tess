@@ -1,0 +1,1034 @@
+;;; Foundational geometry, sizing, styling, layout, floating, and interaction types for `/slate/core`.
+;;;
+;;; All descriptors are flat, region-free value types suitable for deterministic cross-target
+;;; execution (`x86_64`, `aarch64`, `wasm32`) and future sandboxed Wasm32 mod boundaries.
+
+text_types = ~/text/types
+
+;;; Re-exported bidirectional layout direction preference.
+public Direction = text_types/Direction
+;;; Re-exported concrete resolved reading direction.
+public ResolvedDirection = text_types/ResolvedDirection
+;;; Re-exported registered font identifier.
+public FontId = text_types/FontId
+;;; Re-exported scaled vertical font metrics.
+public FontMetrics = text_types/FontMetrics
+;;; Re-exported 4-byte OpenType tag.
+public OtTag = text_types/OtTag
+;;; Re-exported Unicode script identifier.
+public Script = text_types/Script
+;;; Re-exported shaped glyph safety flags.
+public GlyphFlags = text_types/GlyphFlags
+;;; Re-exported scaled positioned shaped glyph.
+public ShapedGlyph = text_types/ShapedGlyph
+;;; Re-exported homogeneous shaping run request.
+public ShapeRunRequest = text_types/ShapeRunRequest
+;;; Re-exported pluggable text shaping effect.
+public TextShaper = text_types/TextShaper
+
+;;; Large finite upper bound sentinel for unconstrained layout sizing (avoids `Inf - Inf` NaN hazards).
+public size_unbounded : F32 = 1.0e30
+
+;;; Hierarchical 64-bit stable identifier for UI elements across frames.
+public ElementId = newtype U64 with
+    ;;; Empty invalid element identifier (`0`).
+    none = Self 0
+
+    ;;; Wrap a raw 64-bit integer as an `ElementId`.
+    fromRaw = fun v: U64 -> Self. Self v
+
+    ;;; Return the underlying 64-bit identifier value.
+    raw = fun self: Self -> U64. U64 self
+
+    ;;; Return `true` when this identifier is non-zero.
+    isValid = fun self: Self -> Bool. U64 self != 0
+
+    ;;; Hash a UTF-8 byte slice into a standalone global `ElementId`.
+    global = fun label: ptr $R slice U8 -> Self with [/mem/Read R].
+        h = /hash/fnv1aBytes label
+        Self (if h == 0. U64 1 else h)
+
+    ;;; Mix a child ordinal into a parent `ElementId`.
+    mixOrdinal = fun parent: Self, ordinal: U32 -> Self.
+        h = /hash/fnvMixU32 (U64 parent) ordinal
+        Self (if h == 0. U64 1 else h)
+
+    ;;; Mix a UTF-8 label and optional index into a parent `ElementId`.
+    mixLabel = fun parent: Self, label: ptr $R slice U8, index: U64 -> Self with [/mem/Read R].
+        h0 = /hash/mixU64 (U64 parent) (/hash/fnv1aBytes label)
+        h1 = /hash/mixU64 h0 index
+        Self (if h1 == 0. U64 1 else h1)
+
+    ;;; Mix an arbitrary 64-bit key into a parent `ElementId` (used by `idScope`).
+    mixKey = fun parent: Self, key: U64 -> Self.
+        h = /hash/mixU64 (U64 parent) key
+        Self (if h == 0. U64 1 else h)
+
+    instance /ops/Eq Self.
+        eq = fun a, b. U64 a == U64 b
+
+    instance /ops/Ord Self.
+        lt = fun a, b. U64 a < U64 b
+
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU64 /hash/fnv_offset (U64 self)
+        eql = fun a, b. U64 a == U64 b
+
+;;; RGBA color array in `[0.0, 1.0]` channel order `[r, g, b, a]` (4-byte aligned for compact `opt Color`).
+public Color = array 4 F32
+
+;;; Construct an RGBA `Color` from normalized `[0.0, 1.0]` components.
+public rgba = fun r: F32, g: F32, b: F32, a: F32 -> Color. [r, g, b, a]
+
+;;; Construct an opaque RGB `Color` from normalized `[0.0, 1.0]` components.
+public rgb = fun r: F32, g: F32, b: F32 -> Color. [r, g, b, 1.0]
+
+;;; Construct an opaque `Color` from a packed `0xRRGGBB` integer.
+public hex = fun rgb_hex: U32 -> Color.
+    r = /refl/convert F32 ((rgb_hex bshr 16) band 0xFF) / 255.0
+    g = /refl/convert F32 ((rgb_hex bshr 8) band 0xFF) / 255.0
+    b = /refl/convert F32 (rgb_hex band 0xFF) / 255.0
+    [r, g, b, 1.0]
+
+;;; Construct an RGBA `Color` from a packed `0xRRGGBB` integer and normalized alpha.
+public hexAlpha = fun rgb_hex: U32, a: F32 -> Color.
+    c = hex rgb_hex
+    [c[0], c[1], c[2], a]
+
+;;; Fully transparent black color.
+public color_transparent : Color = [0.0, 0.0, 0.0, 0.0]
+
+;;; Return `c` with its alpha channel replaced by `a`.
+public withAlpha = fun c: Color, a: F32 -> Color.
+    [c[0], c[1], c[2], a]
+
+;;; Per-corner radii in `[top_left, top_right, bottom_right, bottom_left]` logical pixel order.
+public CornerRadii = array 4 F32
+
+;;; Uniform corner radii across all four corners.
+public radiiAll = fun r: F32 -> CornerRadii. [r, r, r, r]
+
+;;; Zero corner radii.
+public radii_zero : CornerRadii = [0.0, 0.0, 0.0, 0.0]
+
+;;; Per-edge border thicknesses in `[left, top, right, bottom]` logical pixel order.
+public EdgeWidths = array 4 F32
+
+;;; Uniform border thickness across all four edges.
+public borderAll = fun w: F32 -> EdgeWidths. [w, w, w, w]
+
+;;; Zero border widths.
+public border_zero : EdgeWidths = [0.0, 0.0, 0.0, 0.0]
+
+;;; Axis-aligned 2D rectangle in logical pixels.
+public Rect = newtype struct {
+    ;;; Left edge coordinate in logical pixels.
+    .x: F32 = 0.0
+    ;;; Top edge coordinate in logical pixels.
+    .y: F32 = 0.0
+    ;;; Horizontal extent in logical pixels.
+    .w: F32 = 0.0
+    ;;; Vertical extent in logical pixels.
+    .h: F32 = 0.0
+} with
+    ;;; Empty zero-origin rectangle.
+    zero = Self{}
+
+    ;;; Construct a rectangle from `(x, y, w, h)`.
+    make = fun x: F32, y: F32, w: F32, h: F32 -> Self.
+        Self{ .x = x, .y = y, .w = w, .h = h }
+
+    ;;; Return the right edge coordinate (`x + w`).
+    right = fun self: Self -> F32. self.x + self.w
+
+    ;;; Return the bottom edge coordinate (`y + h`).
+    bottom = fun self: Self -> F32. self.y + self.h
+
+    ;;; Return the horizontal center coordinate.
+    centerX = fun self: Self -> F32. self.x + self.w * 0.5
+
+    ;;; Return the vertical center coordinate.
+    centerY = fun self: Self -> F32. self.y + self.h * 0.5
+
+    ;;; Return `true` when either dimension is non-positive.
+    isEmpty = fun self: Self -> Bool. self.w <= 0.0 or self.h <= 0.0
+
+    ;;; Return the area of this rectangle (`0.0` when empty).
+    area = fun self: Self -> F32.
+        if self.w <= 0.0 or self.h <= 0.0. 0.0 else self.w * self.h
+
+    ;;; Return `true` when `(px, py)` lies inside `[x, x + w) x [y, y + h)`.
+    contains = fun self: Self, px: F32, py: F32 -> Bool.
+        px >= self.x and px < self.x + self.w and py >= self.y and py < self.y + self.h
+
+    ;;; Return the intersection of two rectangles (empty if disjoint).
+    intersect = fun self: Self, other: Self -> Self.
+        x0 = /math/max self.x other.x
+        y0 = /math/max self.y other.y
+        x1 = /math/min (self.x + self.w) (other.x + other.w)
+        y1 = /math/min (self.y + self.h) (other.y + other.h)
+        Self{
+            .x = x0
+            .y = y0
+            .w = /math/max (F32 0.0) (x1 - x0)
+            .h = /math/max (F32 0.0) (y1 - y0)
+        }
+
+    ;;; Inflate this rectangle symmetrically by `(ex, ey)`.
+    expand = fun self: Self, ex: F32, ey: F32 -> Self.
+        Self{
+            .x = self.x - ex
+            .y = self.y - ey
+            .w = /math/max (F32 0.0) (self.w + ex * 2.0)
+            .h = /math/max (F32 0.0) (self.h + ey * 2.0)
+        }
+
+    ;;; Inset this rectangle by physical `(left, top, right, bottom)` margins.
+    inset = fun self: Self, left: F32, top: F32, right_m: F32, bottom_m: F32 -> Self.
+        Self{
+            .x = self.x + left
+            .y = self.y + top
+            .w = /math/max (F32 0.0) (self.w - left - right_m)
+            .h = /math/max (F32 0.0) (self.h - top - bottom_m)
+        }
+
+    ;;; Snap rectangle edges to physical device pixels given `scale_factor`.
+    snapToPixel = fun self: Self, scale_factor: F32 -> Self.
+        sf = if scale_factor > 0.0. scale_factor else 1.0
+        x0 = /math/round (self.x * sf) / sf
+        y0 = /math/round (self.y * sf) / sf
+        x1 = /math/round ((self.x + self.w) * sf) / sf
+        y1 = /math/round ((self.y + self.h) * sf) / sf
+        Self{
+            .x = x0
+            .y = y0
+            .w = /math/max (F32 0.0) (x1 - x0)
+            .h = /math/max (F32 0.0) (y1 - y0)
+        }
+
+;;; Resolved physical edge padding in `[left, top, right, bottom]` logical pixels.
+public PhysicalInsets = struct {
+    ;;; Physical left inset.
+    .left: F32 = 0.0
+    ;;; Physical top inset.
+    .top: F32 = 0.0
+    ;;; Physical right inset.
+    .right: F32 = 0.0
+    ;;; Physical bottom inset.
+    .bottom: F32 = 0.0
+}
+
+;;; Direction-aware edge padding supporting both logical (`inline_start`/`inline_end`) and physical insets.
+public EdgeInsets = newtype struct {
+    ;;; Logical inline-start inset (or physical left when `is_physical` is `true`).
+    .inline_start: F32 = 0.0
+    ;;; Logical inline-end inset (or physical right when `is_physical` is `true`).
+    .inline_end: F32 = 0.0
+    ;;; Block-start (top) inset.
+    .block_start: F32 = 0.0
+    ;;; Block-end (bottom) inset.
+    .block_end: F32 = 0.0
+    ;;; When `true`, `inline_start`/`inline_end` stay physical left/right under RTL.
+    .is_physical: Bool = false
+} with
+    ;;; Zero edge insets.
+    zero = Self{}
+
+    ;;; Resolve these insets to physical `(left, top, right, bottom)` for reading direction `dir`.
+    resolvePhysical = fun self: Self, dir: ResolvedDirection -> PhysicalInsets.
+        if self.is_physical or dir == .ltr.
+            PhysicalInsets{
+                .left = self.inline_start
+                .top = self.block_start
+                .right = self.inline_end
+                .bottom = self.block_end
+            }
+        else
+            PhysicalInsets{
+                .left = self.inline_end
+                .top = self.block_start
+                .right = self.inline_start
+                .bottom = self.block_end
+            }
+
+    ;;; Return total horizontal padding (`inline_start + inline_end`).
+    horizontal = fun self: Self -> F32. self.inline_start + self.inline_end
+
+    ;;; Return total vertical padding (`block_start + block_end`).
+    vertical = fun self: Self -> F32. self.block_start + self.block_end
+
+;;; Construct uniform padding on all four edges.
+public pad = fun all: F32 -> EdgeInsets.
+    EdgeInsets{
+        .inline_start = all
+        .inline_end = all
+        .block_start = all
+        .block_end = all
+        .is_physical = false
+    }
+
+;;; Construct symmetric horizontal (`x`) and vertical (`y`) padding.
+public padXY = fun x: F32, y: F32 -> EdgeInsets.
+    EdgeInsets{
+        .inline_start = x
+        .inline_end = x
+        .block_start = y
+        .block_end = y
+        .is_physical = false
+    }
+
+;;; Construct logical direction-aware padding (`inline_start`, `block_start`, `inline_end`, `block_end`).
+public padLogical = fun inline_start: F32, block_start: F32, inline_end: F32, block_end: F32 -> EdgeInsets.
+    EdgeInsets{
+        .inline_start = inline_start
+        .inline_end = inline_end
+        .block_start = block_start
+        .block_end = block_end
+        .is_physical = false
+    }
+
+;;; Construct physical direction-invariant padding (`left`, `top`, `right`, `bottom`).
+public padLTRB = fun left: F32, top: F32, right_p: F32, bottom_p: F32 -> EdgeInsets.
+    EdgeInsets{
+        .inline_start = left
+        .inline_end = right_p
+        .block_start = top
+        .block_end = bottom_p
+        .is_physical = true
+    }
+
+;;; Drop-shadow visual descriptor for box elements.
+public ShadowDesc = struct {
+    ;;; Shadow tint and opacity.
+    .color: Color = [0.0, 0.0, 0.0, 0.0]
+    ;;; Horizontal and vertical shadow offset in logical pixels.
+    .offset: /math/Vec2 = [0.0, 0.0]
+    ;;; Gaussian-like SDF blur radius in logical pixels.
+    .blur: F32 = 0.0
+}
+
+;;; Minimum and maximum clamping bounds along a single layout axis.
+public SizeBounds = struct {
+    ;;; Minimum allowed extent in logical pixels.
+    .min: F32 = 0.0
+    ;;; Maximum allowed extent in logical pixels.
+    .max: F32 = size_unbounded
+}
+
+;;; Flexible `.grow` axis configuration with optional bounds and distribution weight.
+public GrowAxis = struct {
+    ;;; Minimum and maximum bounds clamping the resolved extent.
+    .bounds: SizeBounds = SizeBounds{}
+    ;;; Relative share of surplus main-axis space compared to sibling `.grow` nodes.
+    .weight: F32 = 1.0
+}
+
+;;; Proportional `.percent` axis configuration resolving against the parent's inner extent.
+public PercentAxis = struct {
+    ;;; Fraction of the parent's inner extent (`0.0..=1.0`).
+    .fraction: F32 = 1.0
+    ;;; Minimum and maximum bounds clamping the resolved extent.
+    .bounds: SizeBounds = SizeBounds{}
+}
+
+;;; Single-axis sizing strategy matching Clay's `FIT` / `GROW` / `FIXED` / `PERCENT` model.
+public AxisSize = union [/attr/tagged] {
+    ;;; Shrink-wrap to intrinsic child content clamped to `SizeBounds`.
+    .fit: SizeBounds
+    ;;; Expand to share available parent space weighted by `GrowAxis.weight`.
+    .grow: GrowAxis
+    ;;; Exact logical pixel size.
+    .fixed: F32
+    ;;; Fraction of the parent's inner extent (or attach target for floating roots).
+    .percent: PercentAxis
+}
+
+;;; Combined horizontal and vertical sizing configuration for an element.
+public Sizing = struct {
+    ;;; Horizontal sizing strategy.
+    .width: AxisSize = .fit SizeBounds{}
+    ;;; Vertical sizing strategy.
+    .height: AxisSize = .fit SizeBounds{}
+}
+
+;;; Unconstrained `.fit` axis size.
+public fit = fun () -> AxisSize. .fit SizeBounds{}
+
+;;; `.fit` axis size with a minimum logical pixel extent.
+public fitMin = fun min_v: F32 -> AxisSize. .fit SizeBounds{ .min = min_v }
+
+;;; `.fit` axis size with a maximum logical pixel extent.
+public fitMax = fun max_v: F32 -> AxisSize. .fit SizeBounds{ .max = max_v }
+
+;;; `.fit` axis size with explicit `[min_v, max_v]` bounds.
+public fitRange = fun min_v: F32, max_v: F32 -> AxisSize.
+    .fit SizeBounds{ .min = min_v, .max = max_v }
+
+;;; Standard `.grow` axis size with weight `1.0`.
+public grow = fun () -> AxisSize. .grow GrowAxis{}
+
+;;; Weighted `.grow` axis size.
+public growWeight = fun weight: F32 -> AxisSize. .grow GrowAxis{ .weight = weight }
+
+;;; `.grow` axis size with explicit `[min_v, max_v]` bounds.
+public growRange = fun min_v: F32, max_v: F32 -> AxisSize.
+    .grow GrowAxis{ .bounds = SizeBounds{ .min = min_v, .max = max_v } }
+
+;;; Exact logical pixel `.fixed` axis size.
+public fixed = fun px: F32 -> AxisSize. .fixed px
+
+;;; Fractional `.percent` axis size (`0.0..=1.0`).
+public percent = fun frac: F32 -> AxisSize. .percent PercentAxis{ .fraction = frac }
+
+;;; Construct a `Sizing` pair from explicit `width` and `height` axis policies.
+public sizing = fun w: AxisSize, h: AxisSize -> Sizing.
+    Sizing{ .width = w, .height = h }
+
+;;; Grow along both axes (`width = grow`, `height = grow`).
+public grow2 = fun () -> Sizing.
+    Sizing{ .width = grow (), .height = grow () }
+
+;;; Grow horizontally while fitting height (`width = grow`, `height = fit`).
+public growW = fun () -> Sizing.
+    Sizing{ .width = grow (), .height = fit () }
+
+;;; Fit width while growing vertically (`width = fit`, `height = grow`).
+public growH = fun () -> Sizing.
+    Sizing{ .width = fit (), .height = grow () }
+
+;;; Exact fixed `(w, h)` sizing in logical pixels.
+public fixed2 = fun w: F32, h: F32 -> Sizing.
+    Sizing{ .width = fixed w, .height = fixed h }
+
+;;; Container child layout algorithm selector.
+public LayoutMode = enum [/attr/backing U8] {
+    ;;; Logical horizontal flex row (left-to-right under LTR, right-to-left under RTL).
+    .row = 0
+    ;;; Direction-invariant physical left-to-right flex row.
+    .row_ltr = 1
+    ;;; Direction-invariant physical right-to-left flex row.
+    .row_rtl = 2
+    ;;; Vertical flex column (top-to-bottom).
+    .col = 3
+    ;;; Rich BiDi inline formatting context mixing styled text spans and `U+FFFC` inline-blocks.
+    .inline_flow = 4
+}
+
+;;; Main-axis distribution of children inside a flex container.
+public Justify = enum [/attr/backing U8] {
+    ;;; Pack children toward the logical start edge.
+    .start = 0
+    ;;; Center children along the main axis.
+    .center = 1
+    ;;; Pack children toward the logical end edge.
+    .end = 2
+    ;;; Distribute free space evenly between children.
+    .space_between = 3
+    ;;; Distribute free space around each child (half-size edge margins).
+    .space_around = 4
+    ;;; Distribute free space equally between edges and children.
+    .space_evenly = 5
+}
+
+;;; Cross-axis alignment of children inside a flex container or flex line.
+public AlignItems = enum [/attr/backing U8] {
+    ;;; Align children to the cross-axis start edge.
+    .start = 0
+    ;;; Center children along the cross axis.
+    .center = 1
+    ;;; Align children to the cross-axis end edge.
+    .end = 2
+    ;;; Stretch `.fit` children to fill the container or flex line cross extent.
+    .stretch = 3
+    ;;; Align children along their shared typographic baseline.
+    .baseline = 4
+}
+
+;;; Horizontal alignment of wrapped lines inside text and `.inline_flow` containers.
+public TextAlign = enum [/attr/backing U8] {
+    ;;; Align to the resolved paragraph start edge (left for LTR, right for RTL).
+    .start = 0
+    ;;; Align to the resolved paragraph end edge (right for LTR, left for RTL).
+    .end = 1
+    ;;; Physical left alignment.
+    .left = 2
+    ;;; Physical right alignment.
+    .right = 3
+    ;;; Centered line alignment.
+    .center = 4
+}
+
+;;; Explicit directional isolation or override applied to an inline text span.
+public InlineBidiMode = enum [/attr/backing U8] {
+    ;;; Participate directly in the enclosing paragraph BiDi stream.
+    .normal = 0
+    ;;; Wrap the span in `FSI`..`PDI` so internal directionality does not leak out.
+    .isolate = 1
+    ;;; Force left-to-right ordering via `LRI`+`LRO`..`PDF`+`PDI`.
+    .ltr_override = 2
+    ;;; Force right-to-left ordering via `RLI`+`RLO`..`PDF`+`PDI`.
+    .rtl_override = 3
+}
+
+;;; Line-breaking fallback policy when a single unbreakable segment exceeds container width.
+public OverflowWrap = enum [/attr/backing U8] {
+    ;;; Allow unbreakable words to overflow the line width cleanly.
+    .normal = 0
+    ;;; Split oversized unbreakable segments at cluster boundaries to stay within width.
+    .break_word = 1
+}
+
+;;; Clipping and scroll configuration for a container box.
+public ClipDesc = struct {
+    ;;; Clip descendant rendering and hit-testing horizontally to this box's inner rect.
+    .clip_x: Bool = false
+    ;;; Clip descendant rendering and hit-testing vertically to this box's inner rect.
+    .clip_y: Bool = false
+    ;;; Enable persistent horizontal scrolling (implies horizontal clipping).
+    .scroll_x: Bool = false
+    ;;; Enable persistent vertical scrolling (implies vertical clipping).
+    .scroll_y: Bool = false
+}
+
+;;; Anchor point on either a floating element or its attachment target.
+public AttachPoint = enum [/attr/backing U8] {
+    ;;; Logical top-start corner (top-left in LTR, top-right in RTL).
+    .top_start = 0
+    ;;; Top edge horizontal midpoint.
+    .top_center = 1
+    ;;; Logical top-end corner (top-right in LTR, top-left in RTL).
+    .top_end = 2
+    ;;; Vertical midpoint on the logical start edge.
+    .center_start = 3
+    ;;; Exact geometric center.
+    .center = 4
+    ;;; Vertical midpoint on the logical end edge.
+    .center_end = 5
+    ;;; Logical bottom-start corner (bottom-left in LTR, bottom-right in RTL).
+    .bottom_start = 6
+    ;;; Bottom edge horizontal midpoint.
+    .bottom_center = 7
+    ;;; Logical bottom-end corner (bottom-right in LTR, bottom-left in RTL).
+    .bottom_end = 8
+    ;;; Physical top-left corner (direction-invariant).
+    .top_left = 9
+    ;;; Physical top-right corner (direction-invariant).
+    .top_right = 10
+    ;;; Physical center-left midpoint (direction-invariant).
+    .center_left = 11
+    ;;; Physical center-right midpoint (direction-invariant).
+    .center_right = 12
+    ;;; Physical bottom-left corner (direction-invariant).
+    .bottom_left = 13
+    ;;; Physical bottom-right corner (direction-invariant).
+    .bottom_right = 14
+}
+
+;;; Reference rectangle that a floating subtree attaches to.
+public AttachTarget = union [/attr/tagged] {
+    ;;; Attach relative to the enclosing parent box.
+    .parent
+    ;;; Attach relative to the root viewport rectangle.
+    .root
+    ;;; Attach relative to the current pointer position.
+    .pointer
+    ;;; Attach relative to another element identified by its `ElementId`.
+    .element: ElementId
+}
+
+;;; Viewport overflow avoidance strategy for floating elements.
+public CollisionMode = enum [/attr/backing U8] {
+    ;;; Place strictly at the requested anchor and offset without collision adjustment.
+    .none = 0
+    ;;; Clamp the floating rect inside the viewport inset by `viewport_margin`.
+    .clamp = 1
+    ;;; Flip horizontal anchors when overflowing left/right if flipping improves visible area.
+    .flip_x = 2
+    ;;; Flip vertical anchors when overflowing top/bottom if flipping improves visible area.
+    .flip_y = 3
+    ;;; Try horizontal and vertical anchor flips first, then clamp into viewport bounds.
+    .flip_and_clamp = 4
+}
+
+;;; Clipping boundary applied to a floating subtree.
+public FloatingClip = enum [/attr/backing U8] {
+    ;;; Do not inherit parent scroll clipping (float freely over the viewport).
+    .none = 0
+    ;;; Clip the floating subtree to its attached parent's active clip rectangle.
+    .attached_parent = 1
+}
+
+;;; Pointer event routing policy for floating roots.
+public PointerMode = enum [/attr/backing U8] {
+    ;;; Block hover and click events from reaching lower z-layers behind this floating root.
+    .capture = 0
+    ;;; Allow pointer events to pass through to lower z-layers (ideal for passive tooltips).
+    .passthrough = 1
+}
+
+;;; Configuration detaching an element into an independent z-ordered floating subtree.
+public FloatingDesc = struct {
+    ;;; Target rectangle this floating root attaches to.
+    .attach_to: AttachTarget = .parent
+    ;;; Point on the floating element aligned to `target_anchor`.
+    .element_anchor: AttachPoint = .top_start
+    ;;; Point on the target rectangle aligned to `element_anchor`.
+    .target_anchor: AttachPoint = .bottom_start
+    ;;; Additional logical pixel offset applied after anchor alignment.
+    .offset: /math/Vec2 = [0.0, 0.0]
+    ;;; Symmetric inflation applied to the target rectangle before anchoring.
+    .expand: /math/Vec2 = [0.0, 0.0]
+    ;;; Painter and hit-test stacking layer (higher values draw and hit-test above lower values).
+    .z_index: I16 = 1
+    ;;; Optional clip inheritance mode.
+    .clip_to: FloatingClip = .none
+    ;;; Pointer capture or passthrough behavior.
+    .pointer_mode: PointerMode = .capture
+    ;;; Viewport collision flip/clamp behavior.
+    .collision: CollisionMode = .flip_and_clamp
+    ;;; Minimum clearance from viewport edges during collision resolution.
+    .viewport_margin: F32 = 8.0
+    ;;; When `true`, traps keyboard focus inside this subtree and captures clicks outside it.
+    .modal: Bool = false
+    ;;; Optional full-viewport backdrop tint emitted beneath a modal floating root.
+    .backdrop_color: opt Color = null
+}
+
+;;; Single-class semantic style identifier (`0` = unstyled structural wrapper).
+public StyleClassId = newtype U32 with
+    ;;; Unstyled structural class (`0`).
+    none = Self 0
+
+    ;;; Return the underlying 32-bit class index.
+    raw = fun self: Self -> U32. U32 self
+
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+
+    instance /ops/Ord Self.
+        lt = fun a, b. U32 a < U32 b
+
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+        eql = fun a, b. U32 a == U32 b
+
+;;; Handle referencing a compiled `StyleSheet` registered on a `UiContext`.
+public StyleSheetId = newtype U32 with
+    ;;; Built-in default dark stylesheet (`0`).
+    default = Self 0
+    ;;; Built-in default light stylesheet (`1`).
+    light = Self 1
+
+    ;;; Return the underlying 32-bit stylesheet handle.
+    raw = fun self: Self -> U32. U32 self
+
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+
+;;; Built-in unstyled structural wrapper class (`0`).
+public class_none : StyleClassId = StyleClassId 0
+;;; Built-in root base class defining theme defaults (`1`).
+public class_root : StyleClassId = StyleClassId 1
+;;; Built-in neutral surface container class (`2`).
+public class_surface : StyleClassId = StyleClassId 2
+;;; Built-in elevated card container class (`3`).
+public class_card : StyleClassId = StyleClassId 3
+;;; Built-in window or sidebar panel class (`4`).
+public class_panel : StyleClassId = StyleClassId 4
+;;; Built-in heading typography class (`5`).
+public class_heading : StyleClassId = StyleClassId 5
+;;; Built-in secondary caption typography class (`6`).
+public class_caption : StyleClassId = StyleClassId 6
+;;; Built-in interactive inline hyperlink class (`7`).
+public class_link : StyleClassId = StyleClassId 7
+;;; Built-in interactive control base class (`8`).
+public class_control : StyleClassId = StyleClassId 8
+;;; Built-in standard push button class (`9`).
+public class_button : StyleClassId = StyleClassId 9
+;;; Built-in primary accent button class (`10`).
+public class_button_primary : StyleClassId = StyleClassId 10
+;;; Built-in destructive danger button class (`11`).
+public class_button_danger : StyleClassId = StyleClassId 11
+;;; Built-in compact square icon button class (`12`).
+public class_icon_button : StyleClassId = StyleClassId 12
+;;; Built-in editable text input class (`13`).
+public class_input : StyleClassId = StyleClassId 13
+;;; Built-in checkbox indicator class (`14`).
+public class_checkbox : StyleClassId = StyleClassId 14
+;;; Built-in toggle switch class (`15`).
+public class_toggle : StyleClassId = StyleClassId 15
+;;; Built-in radio button indicator class (`16`).
+public class_radio : StyleClassId = StyleClassId 16
+;;; Built-in slider root wrapper class (`17`).
+public class_slider : StyleClassId = StyleClassId 17
+;;; Built-in slider background track class (`18`).
+public class_slider_track : StyleClassId = StyleClassId 18
+;;; Built-in slider draggable thumb class (`19`).
+public class_slider_thumb : StyleClassId = StyleClassId 19
+;;; Built-in progress bar background track class (`20`).
+public class_progress : StyleClassId = StyleClassId 20
+;;; Built-in progress bar filled portion class (`21`).
+public class_progress_fill : StyleClassId = StyleClassId 21
+;;; Built-in neutral pill badge class (`22`).
+public class_badge : StyleClassId = StyleClassId 22
+;;; Built-in accent pill badge class (`23`).
+public class_badge_accent : StyleClassId = StyleClassId 23
+;;; Built-in positive status badge class (`24`).
+public class_badge_ok : StyleClassId = StyleClassId 24
+;;; Built-in selectable filter chip class (`25`).
+public class_chip : StyleClassId = StyleClassId 25
+;;; Built-in floating tooltip surface class (`26`).
+public class_tooltip : StyleClassId = StyleClassId 26
+;;; Built-in floating popover surface class (`27`).
+public class_popover : StyleClassId = StyleClassId 27
+;;; Built-in dropdown menu item class (`28`).
+public class_dropdown_item : StyleClassId = StyleClassId 28
+;;; Built-in modal dialog surface class (`29`).
+public class_modal : StyleClassId = StyleClassId 29
+;;; Built-in tab header button class (`30`).
+public class_tab : StyleClassId = StyleClassId 30
+;;; Built-in scrollbar track class (`31`).
+public class_scrollbar : StyleClassId = StyleClassId 31
+;;; Built-in scrollbar draggable thumb class (`32`).
+public class_scrollbar_thumb : StyleClassId = StyleClassId 32
+;;; Built-in horizontal or vertical divider line class (`33`).
+public class_divider : StyleClassId = StyleClassId 33
+;;; First ID reserved for user-defined or mod-defined style classes (`64`).
+public class_user_base : U32 = 64
+
+;;; Concrete inherited typographic properties flowing down the element tree.
+public TextStyle = struct {
+    ;;; Registered font face identifier.
+    .font_id: FontId = FontId.default
+    ;;; Target font size in logical pixels.
+    .font_size: F32 = 14.0
+    ;;; Line-height multiplier (`0.0` uses font metrics default).
+    .line_height: F32 = 0.0
+    ;;; Extra inter-cluster tracking in logical pixels.
+    .letter_spacing: F32 = 0.0
+    ;;; Foreground glyph color.
+    .color: Color = [0.92, 0.93, 0.96, 1.0]
+    ;;; Draw underline decoration beneath glyphs.
+    .underline: Bool = false
+    ;;; Draw strikethrough decoration across glyphs.
+    .strikethrough: Bool = false
+    ;;; Optional 4-byte OpenType language system tag.
+    .language: OtTag = OtTag.none
+}
+
+;;; Sparse typographic override patch used by `withTextStyle` and inline spans.
+public TextStylePatch = struct {
+    ;;; Optional font face override.
+    .font_id: opt FontId = null
+    ;;; Optional font size override in logical pixels.
+    .font_size: opt F32 = null
+    ;;; Optional line-height multiplier override.
+    .line_height: opt F32 = null
+    ;;; Optional letter-spacing override in logical pixels.
+    .letter_spacing: opt F32 = null
+    ;;; Optional foreground glyph color override.
+    .color: opt Color = null
+    ;;; Optional underline toggle.
+    .underline: opt Bool = null
+    ;;; Optional strikethrough toggle.
+    .strikethrough: opt Bool = null
+    ;;; Optional OpenType language system override.
+    .language: opt OtTag = null
+}
+
+;;; Sparse unified visual, spacing, and typographic style patch used by classes, variants, and local overrides.
+public StylePatch = newtype struct {
+    ;;; Optional inner padding override.
+    .padding: opt EdgeInsets = null
+    ;;; Optional main-axis child gap in logical pixels.
+    .gap: opt F32 = null
+    ;;; Optional cross-axis flex-wrap line gap in logical pixels.
+    .cross_gap: opt F32 = null
+    ;;; Optional background fill color.
+    .bg: opt Color = null
+    ;;; Optional border stroke color.
+    .border_color: opt Color = null
+    ;;; Optional per-edge border widths.
+    .border_widths: opt EdgeWidths = null
+    ;;; Optional per-corner rounding radii.
+    .corner_radii: opt CornerRadii = null
+    ;;; Optional drop shadow descriptor.
+    .shadow: opt ShadowDesc = null
+    ;;; Optional keyboard focus outline color.
+    .focus_ring_color: opt Color = null
+    ;;; Optional keyboard focus outline stroke thickness.
+    .focus_ring_width: opt F32 = null
+    ;;; Optional opacity multiplier (`0.0..=1.0`).
+    .opacity: opt F32 = null
+    ;;; Optional font face override (inherited by descendants).
+    .font_id: opt FontId = null
+    ;;; Optional font size override (inherited by descendants).
+    .font_size: opt F32 = null
+    ;;; Optional line-height multiplier override (inherited by descendants).
+    .line_height: opt F32 = null
+    ;;; Optional letter-spacing override (inherited by descendants).
+    .letter_spacing: opt F32 = null
+    ;;; Optional text color override (inherited by descendants).
+    .text_color: opt Color = null
+    ;;; Optional underline override (inherited by descendants).
+    .underline: opt Bool = null
+    ;;; Optional strikethrough override (inherited by descendants).
+    .strikethrough: opt Bool = null
+    ;;; Optional OpenType language system tag (inherited by descendants).
+    .language: opt OtTag = null
+} with
+    ;;; Empty style patch with all fields unset.
+    empty = Self{}
+
+    ;;; Merge `overlay` onto `self` in place via pointers (zero large stack copies on `wasm32`).
+    mergeInPlace = fun dst: ptr $Rd Self, overlay: ptr $Ro Self -> ()
+        with [/mem/ReadWrite Rd, /mem/Read Ro].
+            when overlay.padding is val v. dst.padding <- v
+            when overlay.gap is val v. dst.gap <- v
+            when overlay.cross_gap is val v. dst.cross_gap <- v
+            when overlay.bg is val v. dst.bg <- v
+            when overlay.border_color is val v. dst.border_color <- v
+            when overlay.border_widths is val v. dst.border_widths <- v
+            when overlay.corner_radii is val v. dst.corner_radii <- v
+            when overlay.shadow is val v. dst.shadow <- v
+            when overlay.focus_ring_color is val v. dst.focus_ring_color <- v
+            when overlay.focus_ring_width is val v. dst.focus_ring_width <- v
+            when overlay.opacity is val v. dst.opacity <- v
+            when overlay.font_id is val v. dst.font_id <- v
+            when overlay.font_size is val v. dst.font_size <- v
+            when overlay.line_height is val v. dst.line_height <- v
+            when overlay.letter_spacing is val v. dst.letter_spacing <- v
+            when overlay.text_color is val v. dst.text_color <- v
+            when overlay.underline is val v. dst.underline <- v
+            when overlay.strikethrough is val v. dst.strikethrough <- v
+            when overlay.language is val v. dst.language <- v
+
+    ;;; Merge `overlay` onto `self`, keeping `overlay`'s set fields over `self`'s fields.
+    merge = fun self: Self, overlay: Self -> Self.
+        out = local self
+        ov = local overlay
+        out.mergeInPlace @ov
+        out
+
+;;; Fully resolved concrete style for a single UI element after class, variant, inheritance, and local merge.
+public ResolvedStyle = struct {
+    ;;; Resolved inner padding.
+    .padding: EdgeInsets = EdgeInsets.zero
+    ;;; Resolved main-axis child gap.
+    .gap: F32 = 0.0
+    ;;; Resolved cross-axis flex-wrap gap.
+    .cross_gap: F32 = 0.0
+    ;;; Resolved background fill color (with opacity applied).
+    .bg: Color = color_transparent
+    ;;; Resolved border stroke color (with opacity applied).
+    .border_color: Color = color_transparent
+    ;;; Resolved border thicknesses.
+    .border_widths: EdgeWidths = border_zero
+    ;;; Resolved per-corner rounding radii.
+    .corner_radii: CornerRadii = radii_zero
+    ;;; Resolved drop shadow.
+    .shadow: ShadowDesc = ShadowDesc{}
+    ;;; Resolved keyboard focus ring color.
+    .focus_ring_color: Color = color_transparent
+    ;;; Resolved keyboard focus ring thickness.
+    .focus_ring_width: F32 = 0.0
+    ;;; Resolved opacity multiplier (`0.0..=1.0`).
+    .opacity: F32 = 1.0
+    ;;; Resolved typography passed down to descendant text and spans.
+    .text: TextStyle = TextStyle{}
+}
+
+;;; Interactive state bitflags selecting `StyleSheet` variant overlays (`hovered < focused < pressed < selected < disabled`).
+public StateFlags = newtype U8 with
+    ;;; No active state flags.
+    none = Self 0
+    ;;; Pointer currently hovers this element.
+    bit_hovered : U8 = 1
+    ;;; Element currently holds keyboard focus.
+    bit_focused : U8 = 2
+    ;;; Element is actively pressed/captured by pointer or keyboard activation.
+    bit_pressed : U8 = 4
+    ;;; Element is toggled on or selected.
+    bit_selected : U8 = 8
+    ;;; Element is disabled and non-interactive.
+    bit_disabled : U8 = 16
+    ;;; Focus arrived via keyboard navigation (used for automatic focus-ring rendering).
+    bit_focus_via_keyboard : U8 = 32
+
+    ;;; Return a new `StateFlags` value with `bit` set when `cond` is `true`.
+    withFlag = fun self: Self, bit: U8, cond: Bool -> Self.
+        if cond. Self (U8 self bor bit) else self
+
+    ;;; Return `true` when `bit` is set.
+    has = fun self: Self, bit: U8 -> Bool.
+        U8 self band bit != 0
+
+    ;;; Return the underlying bitmask byte.
+    raw = fun self: Self -> U8. U8 self
+
+    instance /ops/Eq Self.
+        eq = fun a, b. U8 a == U8 b
+
+;;; Platform mouse cursor shape hint emitted in `FrameOutput`.
+public CursorShape = enum [/attr/backing U8] {
+    ;;; Standard arrow pointer.
+    .default = 0
+    ;;; Interactive hand/link pointer.
+    .pointer = 1
+    ;;; Text I-beam selection cursor.
+    .text = 2
+    ;;; Horizontal resize cursor.
+    .resize_ew = 3
+    ;;; Vertical resize cursor.
+    .resize_ns = 4
+    ;;; Open-hand grab cursor.
+    .grab = 5
+    ;;; Closed-hand active drag cursor.
+    .grabbing = 6
+    ;;; Disabled / forbidden cursor.
+    .not_allowed = 7
+}
+
+;;; Previous-frame layout and interaction query result returned for an element.
+public Interaction = struct {
+    ;;; Resolved hierarchical `ElementId` of this element.
+    .id: ElementId = ElementId.none
+    ;;; Resolved screen-space bounding box from the previous frame.
+    .rect: Rect = Rect.zero
+    ;;; Active clip rectangle from the previous frame.
+    .clip_rect: Rect = Rect.zero
+    ;;; `true` when the pointer hovered this element on the current frame.
+    .hovered: Bool = false
+    ;;; `true` while the primary button is held on this element (pointer-captured).
+    .pressed: Bool = false
+    ;;; `true` on the frame a click completed on this element (or keyboard activation occurred).
+    .clicked: Bool = false
+    ;;; `true` on the frame the primary button was released after pressing this element.
+    .released: Bool = false
+    ;;; `true` while this element holds active pointer capture across frames.
+    .dragging: Bool = false
+    ;;; `true` when this element currently owns keyboard focus.
+    .focused: Bool = false
+    ;;; `true` when focus was acquired via keyboard navigation (`Tab`/`Shift+Tab`).
+    .focus_via_keyboard: Bool = false
+    ;;; `true` when a primary mouse press occurred outside this floating root (for dismissal).
+    .outside_clicked: Bool = false
+    ;;; Current persisted scroll offset `(scroll_x, scroll_y)` in logical pixels.
+    .scroll_offset: /math/Vec2 = [0.0, 0.0]
+    ;;; Previous-frame total scrollable content dimensions `(content_w, content_h)`.
+    .content_size: /math/Vec2 = [0.0, 0.0]
+}
+
+;;; Configuration descriptor for opening a UI container or box element (`Ui.openBox`).
+public BoxDesc = struct {
+    ;;; Optional static string label mixed into the parent ID scope.
+    .id: opt ptr 'Constant slice U8 = null
+    ;;; Optional explicit pre-hashed `ElementId` (takes precedence over `.id`).
+    .id_raw: opt ElementId = null
+    ;;; Optional numeric discriminator mixed with `.id` for indexed siblings.
+    .id_index: U64 = 0
+    ;;; Single semantic style class from the active `StyleSheet` (`class_none` = structural wrapper).
+    .class: StyleClassId = class_none
+    ;;; Highest-precedence local visual, spacing, and typography overrides.
+    .style: StylePatch = StylePatch.empty
+    ;;; Width and height axis sizing policies.
+    .sizing: Sizing = Sizing{}
+    ;;; Optional fixed aspect ratio (`width / height`) resolving dependent `.fit` height in Pass 4.
+    .aspect_ratio: opt F32 = null
+    ;;; Child layout mode (`.row`, `.row_ltr`, `.row_rtl`, `.col`, `.inline_flow`).
+    .layout: LayoutMode = .row
+    ;;; Enable multi-line flex wrapping for `.row*` containers.
+    .wrap: Bool = false
+    ;;; Main-axis child distribution.
+    .justify: Justify = .start
+    ;;; Cross-axis child alignment.
+    .align_items: AlignItems = .start
+    ;;; Cross-axis distribution of wrapped `FlexLine`s when `wrap = true`.
+    .align_content: Justify = .start
+    ;;; Horizontal line alignment for `.inline_flow` paragraphs.
+    .text_align: TextAlign = .start
+    ;;; Extra spacing between wrapped `LineBox`es in `.inline_flow` containers.
+    .line_gap: F32 = 0.0
+    ;;; Overflow wrapping fallback policy for `.inline_flow` paragraphs.
+    .overflow_wrap: OverflowWrap = .normal
+    ;;; Optional explicit direction override for this subtree (`null` inherits parent direction).
+    .direction: opt Direction = null
+    ;;; Clipping and scrolling flags.
+    .clip: ClipDesc = ClipDesc{}
+    ;;; Optional floating detachment descriptor.
+    .floating: opt FloatingDesc = null
+    ;;; Mark this box as participating in pointer hit-testing (hover/click/capture).
+    .interactive: Bool = false
+    ;;; Mark this box as eligible for keyboard `Tab` focus cycling.
+    .focusable: Bool = false
+    ;;; Explicit selected visual state flag for `StyleSheet` state variant resolution.
+    .selected: Bool = false
+    ;;; Explicit disabled state flag (blocks interaction, focus, and applies `.disabled` variant).
+    .disabled: Bool = false
+    ;;; Optional cursor shape hint requested while hovered.
+    .cursor: opt CursorShape = null
+}
+
+;;; Descriptor for a standalone text leaf or styled span inside an `.inline_flow` container.
+public SpanDesc = struct {
+    ;;; Optional static string label mixed into the parent ID scope.
+    .id: opt ptr 'Constant slice U8 = null
+    ;;; Optional explicit pre-hashed `ElementId`.
+    .id_raw: opt ElementId = null
+    ;;; Optional semantic style class applied to this text element or span.
+    .class: StyleClassId = class_none
+    ;;; Optional local style overrides (color, font size, underline, background highlight, etc.).
+    .style: StylePatch = StylePatch.empty
+    ;;; Optional explicit `TextStylePatch` convenience override.
+    .text_style: TextStylePatch = TextStylePatch{}
+    ;;; Optional background highlight color painted behind each visual fragment of this span.
+    .bg: opt Color = null
+    ;;; Horizontal alignment when emitted as a standalone text leaf outside `.inline_flow`.
+    .text_align: TextAlign = .start
+    ;;; Enable soft wrapping when emitted as a standalone text leaf outside `.inline_flow`.
+    .wrap: Bool = true
+    ;;; Overflow wrapping fallback policy.
+    .overflow_wrap: OverflowWrap = .normal
+    ;;; Explicit BiDi isolate/override wrapping inside `.inline_flow`.
+    .bidi_mode: InlineBidiMode = .normal
+    ;;; Mark this span as interactive (registers every visual fragment for hit-testing).
+    .interactive: Bool = false
+    ;;; Mark this span as focusable via keyboard `Tab`.
+    .focusable: Bool = false
+    ;;; Optional cursor shape hint requested while hovered.
+    .cursor: opt CursorShape = null
+}
+
+;;; Descriptor for emitting a textured image element (`Ui.emitImage`).
+public ImageDesc = struct {
+    ;;; Optional static string label.
+    .id: opt ptr 'Constant slice U8 = null
+    ;;; Optional explicit pre-hashed `ElementId`.
+    .id_raw: opt ElementId = null
+    ;;; Sizing policy for the image box.
+    .sizing: Sizing = Sizing{}
+    ;;; Optional aspect ratio constraint (`width / height`).
+    .aspect_ratio: opt F32 = null
+    ;;; Normalized UV sub-rectangle `[u0, v0, u1, v1]`.
+    .uv: /math/Vec4 = [0.0, 0.0, 1.0, 1.0]
+    ;;; Multiplicative RGBA tint.
+    .tint: Color = [1.0, 1.0, 1.0, 1.0]
+    ;;; Corner rounding radii.
+    .corner_radii: CornerRadii = radii_zero
+    ;;; Backend-defined texture handle (`0` = default white/atlas).
+    .texture_id: U32 = 0
+}
+
+;;; Descriptor for emitting a backend-defined custom draw command (`Ui.emitCustom`).
+public CustomDesc = struct {
+    ;;; Optional static string label.
+    .id: opt ptr 'Constant slice U8 = null
+    ;;; Optional explicit pre-hashed `ElementId`.
+    .id_raw: opt ElementId = null
+    ;;; Sizing policy for the custom viewport box.
+    .sizing: Sizing = Sizing{}
+    ;;; Application-defined command discriminator tag.
+    .tag: U32 = 0
+    ;;; Opaque application payload word.
+    .user_data: U64 = 0
+}

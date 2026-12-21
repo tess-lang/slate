@@ -1,0 +1,175 @@
+;;; Composite container widgets built strictly on public `/slate/core`:
+;;; `scrollView` (with draggable vertical scrollbar overlay) and `tabBar` / `tabs`.
+
+core = ~/core
+
+;;; Configuration descriptor for `scrollView`.
+public ScrollViewDesc = struct {
+    ;;; Optional static string label ID.
+    .id: opt ptr 'Constant slice U8 = null
+    ;;; Optional explicit pre-hashed ID.
+    .id_raw: opt core/ElementId = null
+    ;;; Semantic style class for the scroll container.
+    .class: core/StyleClassId = core/class_none
+    ;;; Optional local style overrides.
+    .style: core/StylePatch = core/StylePatch.empty
+    ;;; Sizing policy (defaults to growing along both axes).
+    .sizing: core/Sizing = core/grow2 ()
+    ;;; Enable vertical scrolling.
+    .scroll_y: Bool = true
+    ;;; Enable horizontal scrolling.
+    .scroll_x: Bool = false
+    ;;; Show an interactive vertical scrollbar overlay when content overflows vertically.
+    .show_scrollbar: Bool = true
+    ;;; Width of the scrollbar track in logical pixels.
+    .scrollbar_width: F32 = 8.0
+}
+
+private ScrollDragState = struct {
+    .dragging: Bool = false
+    .grab_offset_y: F32 = 0.0
+    .start_scroll_y: F32 = 0.0
+}
+
+;;; Render a scrollable viewport with automatic wheel scrolling and a draggable vertical scrollbar overlay.
+public scrollView = fun
+    desc: ScrollViewDesc
+    body: fun () -> () with [core/Ui, ...$Rest]
+-> core/Interaction with [core/Ui, ...Rest].
+    inter = core/scroll core/BoxDesc{
+        .id = desc.id
+        .id_raw = desc.id_raw
+        .class = desc.class
+        .style = desc.style
+        .sizing = desc.sizing
+        .layout = .col
+    } core/ClipDesc{
+        .clip_x = true
+        .clip_y = true
+        .scroll_x = desc.scroll_x
+        .scroll_y = desc.scroll_y
+    } body
+
+    ;; Render a vertical scrollbar overlay when content exceeds the visible height.
+    when
+        desc.show_scrollbar
+        desc.scroll_y
+        inter.rect.h > 1.0
+        inter.content_size[1] > inter.rect.h + 0.5
+    .
+        vp_h = inter.rect.h
+        content_h = inter.content_size[1]
+        max_scroll = /math/max (F32 1.0) (content_h - vp_h)
+        ratio = /math/clamp (vp_h / content_h) (F32 0.1) (F32 1.0)
+        thumb_h = /math/max (F32 20.0) (vp_h * ratio)
+        track_travel = /math/max (F32 1.0) (vp_h - thumb_h)
+        thumb_y = /math/clamp (inter.scroll_offset[1] / max_scroll) (F32 0.0) (F32 1.0) * track_travel
+
+        sb_id = core/ElementId.mixKey inter.id 0x5343_524F_4C4C_4252
+        st = local core/readState ScrollDragState sb_id ScrollDragState{}
+
+        thumb_inter = core/floatingBox core/BoxDesc{
+            .id_raw = sb_id
+            .class = core/class_scrollbar_thumb
+            .sizing = core/fixed2 desc.scrollbar_width thumb_h
+            .interactive = true
+            .cursor = .grab
+        } core/FloatingDesc{
+            .attach_to = .element inter.id
+            .target_anchor = .top_end
+            .element_anchor = .top_end
+            .offset = [-2.0, thumb_y]
+            .pointer_mode = .capture
+            .collision = .none
+            .z_index = 10
+        }. fun (). ()
+
+        fi = local core/Ui.frameInput ()
+        if thumb_inter.pressed or thumb_inter.dragging.
+            unless st.dragging.
+                st.dragging <- true
+                st.grab_offset_y <- fi.pointer_y
+                st.start_scroll_y <- inter.scroll_offset[1]
+            delta_y = fi.pointer_y - st.grab_offset_y
+            next_scroll = /math/clamp (st.start_scroll_y + (delta_y / track_travel) * max_scroll) (F32 0.0) max_scroll
+            core/Ui.setScrollOffset inter.id inter.scroll_offset[0] next_scroll
+            core/Ui.setCursor .grabbing
+        else
+            st.dragging <- false
+        core/writeState ScrollDragState sb_id st
+
+    inter
+
+;;; Configuration descriptor for `tabBar`.
+public TabBarDesc = struct {
+    ;;; Optional static string label ID.
+    .id: opt ptr 'Constant slice U8 = null
+    ;;; Sizing policy for the tab bar header row.
+    .sizing: core/Sizing = core/growW ()
+    ;;; Optional local style override for the tab strip container.
+    .style: core/StylePatch = core/StylePatch.empty
+}
+
+;;; Render a focusable horizontal tab strip supporting mouse clicks and `Left`/`Right` arrow navigation.
+public tabBar = fun
+    labels: ptr $Rl slice (ptr $Rs slice U8)
+    active_idx: ptr $Ra USize
+    desc: TabBarDesc
+-> Bool with [core/Ui, /mem/Read Rl, /mem/Read Rs, /mem/ReadWrite Ra].
+    changed = local false
+    n = labels.len
+    when n == 0. return false
+    cur = local /math/min active_idx.* (n - 1)
+    is_rtl = core/Ui.currentDirection () == .rtl
+    fi = local core/Ui.frameInput ()
+
+    _ = core/Ui.openBox core/BoxDesc{
+        .id = desc.id
+        .sizing = desc.sizing
+        .style = desc.style
+        .layout = .row
+        .align_items = .center
+    }
+    do
+        defer core/Ui.closeBox ()
+        i = local USize 0
+        while i < n.
+            idx = i
+            is_sel = idx == cur
+            core/Ui.pushIdScope (U64 idx)
+            do
+                defer core/Ui.popIdScope ()
+                tab_id = core/Ui.openBox core/BoxDesc{
+                    .class = core/class_tab
+                    .interactive = true
+                    .focusable = true
+                    .selected = is_sel
+                    .cursor = .pointer
+                }
+                do
+                    defer core/Ui.closeBox ()
+                    _ = core/text labels[idx] core/SpanDesc{ .wrap = false }
+                ti = core/Ui.queryInteraction tab_id
+
+                when ti.clicked and idx != cur.
+                    cur <- idx
+                    changed <- true
+
+                when ti.focused.
+                    next_key = if is_rtl. core/key_left else core/key_right
+                    prev_key = if is_rtl. core/key_right else core/key_left
+                    when fi.keyPressed next_key.
+                        cur <- if cur + 1 < n. cur + 1 else USize 0
+                        changed <- true
+                    when fi.keyPressed prev_key.
+                        cur <- if cur > 0. cur - 1 else n - 1
+                        changed <- true
+                    when fi.keyPressed core/key_enter or fi.keyPressed core/key_space.
+                        when idx != cur.
+                            cur <- idx
+                            changed <- true
+            i <- i + 1
+
+    when changed.
+        active_idx.* <- cur
+    changed

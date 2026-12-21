@@ -1,0 +1,44 @@
+;;; Public `/slate/widgets` facade for the layered starter widget kit built strictly on `/slate/core`.
+
+public controls = ~/widgets/controls
+public containers = ~/widgets/containers
+public text_input = ~/widgets/text_input
+public overlays = ~/widgets/overlays
+
+public LabelDesc = ~/widgets/controls/LabelDesc
+public label = ~/widgets/controls/label
+public richText = ~/widgets/controls/richText
+public LinkDesc = ~/widgets/controls/LinkDesc
+public link = ~/widgets/controls/link
+public ButtonDesc = ~/widgets/controls/ButtonDesc
+public button = ~/widgets/controls/button
+public iconButton = ~/widgets/controls/iconButton
+public ChipDesc = ~/widgets/controls/ChipDesc
+public chip = ~/widgets/controls/chip
+public CheckDesc = ~/widgets/controls/CheckDesc
+public checkbox = ~/widgets/controls/checkbox
+public toggle = ~/widgets/controls/toggle
+public radio = ~/widgets/controls/radio
+public SliderDesc = ~/widgets/controls/SliderDesc
+public slider = ~/widgets/controls/slider
+public ProgressBarDesc = ~/widgets/controls/ProgressBarDesc
+public progressBar = ~/widgets/controls/progressBar
+public divider = ~/widgets/controls/divider
+
+public ScrollViewDesc = ~/widgets/containers/ScrollViewDesc
+public scrollView = ~/widgets/containers/scrollView
+public TabBarDesc = ~/widgets/containers/TabBarDesc
+public tabBar = ~/widgets/containers/tabBar
+
+public TextInputDesc = ~/widgets/text_input/TextInputDesc
+public TextInputResult = ~/widgets/text_input/TextInputResult
+public textInput = ~/widgets/text_input/textInput
+
+public TooltipDesc = ~/widgets/overlays/TooltipDesc
+public tooltip = ~/widgets/overlays/tooltip
+public PopoverDesc = ~/widgets/overlays/PopoverDesc
+public popover = ~/widgets/overlays/popover
+public DropdownDesc = ~/widgets/overlays/DropdownDesc
+public dropdown = ~/widgets/overlays/dropdown
+public ModalDesc = ~/widgets/overlays/ModalDesc
+public modal = ~/widgets/overlays/modal

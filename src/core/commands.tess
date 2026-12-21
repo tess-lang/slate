@@ -1,0 +1,105 @@
+;;; Renderer-agnostic pre-shaped `RenderCommand` protocol emitted in painter's order.
+
+t = ~/core/types
+
+;;; Rounded rectangle, border, and soft drop-shadow draw command.
+public RectCmd = struct {
+    ;;; Screen-space bounding rectangle in logical pixels.
+    .bounds: t/Rect = t/Rect.zero
+    ;;; Background fill RGBA color.
+    .fill: t/Color = t/color_transparent
+    ;;; Border stroke RGBA color.
+    .border_color: t/Color = t/color_transparent
+    ;;; Per-edge border thicknesses `[left, top, right, bottom]`.
+    .border_widths: t/EdgeWidths = t/border_zero
+    ;;; Per-corner rounding radii `[tl, tr, br, bl]`.
+    .corner_radii: t/CornerRadii = t/radii_zero
+    ;;; Drop shadow RGBA color.
+    .shadow_color: t/Color = t/color_transparent
+    ;;; Drop shadow `(dx, dy)` offset in logical pixels.
+    .shadow_offset: /math/Vec2 = [0.0, 0.0]
+    ;;; Drop shadow SDF blur radius in logical pixels.
+    .shadow_blur: F32 = 0.0
+}
+
+;;; Textured quad draw command with optional corner rounding.
+public ImageCmd = struct {
+    ;;; Screen-space bounding rectangle in logical pixels.
+    .bounds: t/Rect = t/Rect.zero
+    ;;; Normalized UV sub-rectangle `[u0, v0, u1, v1]`.
+    .uv: /math/Vec4 = [0.0, 0.0, 1.0, 1.0]
+    ;;; Multiplicative RGBA tint.
+    .tint: t/Color = [1.0, 1.0, 1.0, 1.0]
+    ;;; Per-corner rounding radii `[tl, tr, br, bl]`.
+    .corner_radii: t/CornerRadii = t/radii_zero
+    ;;; Backend-defined texture handle.
+    .texture_id: U32 = 0
+}
+
+;;; Pre-shaped visual left-to-right glyph run referencing `FrameArena.shaped_glyphs`.
+public GlyphRunCmd = struct {
+    ;;; Visual baseline origin `(x, baseline_y)` in logical pixels.
+    .origin: /math/Vec2 = [0.0, 0.0]
+    ;;; Visual bounding box of this glyph run in logical pixels.
+    .clip_bounds: t/Rect = t/Rect.zero
+    ;;; Foreground glyph RGBA color.
+    .color: t/Color = [1.0, 1.0, 1.0, 1.0]
+    ;;; Registered font face identifier.
+    .font_id: t/FontId = t/FontId.default
+    ;;; Target font size in logical pixels.
+    .font_size: F32 = 14.0
+    ;;; Starting index into the frame's `ShapedGlyph` slice.
+    .glyph_offset: U32 = 0
+    ;;; Number of shaped glyphs in this visual run.
+    .glyph_count: U32 = 0
+    ;;; Draw underline decoration beneath this run.
+    .underline: Bool = false
+    ;;; Draw strikethrough decoration across this run.
+    .strikethrough: Bool = false
+}
+
+;;; Application-defined custom backend draw command.
+public CustomCmd = struct {
+    ;;; Screen-space bounding rectangle in logical pixels.
+    .bounds: t/Rect = t/Rect.zero
+    ;;; Application-defined discriminator tag.
+    .tag: U32 = 0
+    ;;; Opaque application payload word.
+    .user_data: U64 = 0
+}
+
+;;; Tagged union of all painter-ordered UI rendering commands emitted by Pass 6.
+public RenderCommand = union [/attr/tagged] {
+    ;;; Draw a solid, rounded, bordered, or shadowed rectangle.
+    .rect: RectCmd
+    ;;; Draw a textured image quad.
+    .image: ImageCmd
+    ;;; Draw a pre-shaped visual left-to-right glyph run.
+    .glyph_run: GlyphRunCmd
+    ;;; Push a hardware scissor clip rectangle onto the renderer clip stack.
+    .scissor_push: t/Rect
+    ;;; Pop the topmost scissor clip rectangle from the renderer clip stack.
+    .scissor_pop
+    ;;; Dispatch a custom backend draw payload.
+    .custom: CustomCmd
+}
+
+;;; Verify that every `scissor_push` is balanced by a `scissor_pop` and all glyph ranges are in bounds.
+public validateCommandStream = fun
+    cmds: ptr $Rc slice RenderCommand
+    glyph_count: USize
+-> Bool with [/mem/Read Rc].
+    depth = local I32 0
+    i = local USize 0
+    while i < cmds.len.
+        match cmds[i].
+            .scissor_push _ => depth <- depth + 1
+            .scissor_pop => do
+                depth <- depth - 1
+                when depth < 0. return false
+            .glyph_run gr => do
+                end_idx = USize gr.glyph_offset + USize gr.glyph_count
+                when end_idx > glyph_count. return false
+            _ => ()
+        i <- i + 1
+    depth == 0

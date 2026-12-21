@@ -1,0 +1,570 @@
+;;; Zero-churn reusable per-frame arenas and flat solver node records for `/slate/core`.
+;;;
+;;; All per-frame pools reset their length to `0` on `beginFrame ()` while retaining
+;;; allocated capacity so steady-state UI frames perform zero heap allocations.
+
+t = ~/core/types
+text_types = ~/text/types
+bidi = ~/text/bidi
+lb = ~/text/linebreak
+inp = ~/core/input
+cmds = ~/core/commands
+
+;;; Sentinel index indicating absence of a node, paragraph, or sibling link.
+public no_idx : U32 = 0xFFFFFFFF
+
+;;; Discriminant identifying the structural role of a `LayoutNode`.
+public NodeKind = enum [/attr/backing U8] {
+    ;;; Standard layout container or visual box.
+    .box_ = 0
+    ;;; Standalone text leaf node (single-span inline paragraph).
+    .text = 1
+    ;;; Textured image leaf node.
+    .image = 2
+    ;;; Custom backend draw leaf node.
+    .custom = 3
+}
+
+;;; Flat index-linked tree node populated during frame build and solved across Passes 1-6.
+public LayoutNode = struct {
+    ;;; Hierarchical element identifier.
+    .id: t/ElementId = t/ElementId.none
+    ;;; Node category.
+    .kind: NodeKind = .box_
+    ;;; Index of parent node (`no_idx` for root node `0`).
+    .parent: U32 = no_idx
+    ;;; Index of first child node (`no_idx` if leaf).
+    .first_child: U32 = no_idx
+    ;;; Index of last child node (`no_idx` if leaf).
+    .last_child: U32 = no_idx
+    ;;; Index of next sibling node (`no_idx` if last child).
+    .next_sibling: U32 = no_idx
+    ;;; Number of direct normal-flow child nodes.
+    .child_count: U32 = 0
+    ;;; `true` when this node is an inline-block child anchored inside an `.inline_flow` paragraph.
+    .is_inline_block: Bool = false
+    ;;; `true` when this node is detached as an independent floating root.
+    .is_floating: Bool = false
+    ;;; Index into `FrameArena.floating_roots` when `is_floating` is `true`.
+    .floating_idx: U32 = no_idx
+    ;;; Index into `FrameArena.inline_paras` when this node is `.inline_flow` or `.text`.
+    .para_idx: U32 = no_idx
+    ;;; Sizing configuration along X and Y axes.
+    .sizing: t/Sizing = t/Sizing{}
+    ;;; Optional fixed aspect ratio (`width / height`).
+    .aspect_ratio: opt F32 = null
+    ;;; Child layout mode.
+    .layout: t/LayoutMode = .row
+    ;;; Multi-line flex wrap flag.
+    .wrap: Bool = false
+    ;;; Main-axis child justification.
+    .justify: t/Justify = .start
+    ;;; Cross-axis child alignment.
+    .align_items: t/AlignItems = .start
+    ;;; Cross-axis alignment of wrapped `FlexLine`s.
+    .align_content: t/Justify = .start
+    ;;; Horizontal text alignment for `.inline_flow` and `.text`.
+    .text_align: t/TextAlign = .start
+    ;;; Extra line spacing between wrapped `LineBox`es.
+    .line_gap: F32 = 0.0
+    ;;; Overflow wrapping fallback policy.
+    .overflow_wrap: t/OverflowWrap = .normal
+    ;;; Enable soft wrapping on standalone `.text` nodes.
+    .text_wrap: Bool = true
+    ;;; Resolved reading direction (`.ltr` or `.rtl`) for this subtree.
+    .direction: t/ResolvedDirection = .ltr
+    ;;; Direction preference passed into BiDi paragraph resolution.
+    .dir_pref: t/Direction = .ltr
+    ;;; Clipping and scrolling flags.
+    .clip: t/ClipDesc = t/ClipDesc{}
+    ;;; Interactive pointer hit-test opt-in.
+    .interactive: Bool = false
+    ;;; Keyboard `Tab` focusability opt-in.
+    .focusable: Bool = false
+    ;;; Disabled flag blocking interaction and focus.
+    .disabled: Bool = false
+    ;;; Optional hover cursor hint.
+    .cursor: opt t/CursorShape = null
+    ;;; Resolved state flags from previous frame interaction and focus.
+    .flags: t/StateFlags = t/StateFlags.none
+    ;;; Fully resolved visual, spacing, and typography style.
+    .style: t/ResolvedStyle = t/ResolvedStyle{}
+    ;;; Image payload when `kind == .image`.
+    .image_desc: t/ImageDesc = t/ImageDesc{}
+    ;;; Custom payload when `kind == .custom`.
+    .custom_desc: t/CustomDesc = t/CustomDesc{}
+
+    ;;; Pass 1 natural unwrapped width.
+    .fit_w: F32 = 0.0
+    ;;; Pass 1 minimum unbreakable width.
+    .min_w: F32 = 0.0
+    ;;; Pass 2 final resolved width.
+    .resolved_w: F32 = 0.0
+    ;;; Pass 4 natural height.
+    .fit_h: F32 = 0.0
+    ;;; Pass 4 minimum height.
+    .min_h: F32 = 0.0
+    ;;; Pass 5 final resolved height.
+    .resolved_h: F32 = 0.0
+    ;;; Typographic baseline distance from node top edge (for `.baseline` and `inline_block`).
+    .baseline: F32 = 0.0
+    ;;; Starting index into `FrameArena.flex_lines` for wrapping flex containers.
+    .flex_line_start: U32 = 0
+    ;;; Number of `FlexLine`s generated in Pass 3.
+    .flex_line_count: U32 = 0
+    ;;; Measured scrollable content width (Pass 5).
+    .content_w: F32 = 0.0
+    ;;; Measured scrollable content height (Pass 5).
+    .content_h: F32 = 0.0
+    ;;; Active clamped horizontal scroll offset (Pass 5/6).
+    .scroll_x: F32 = 0.0
+    ;;; Active clamped vertical scroll offset (Pass 5/6).
+    .scroll_y: F32 = 0.0
+    ;;; Pass 6 final screen-space bounding box.
+    .rect: t/Rect = t/Rect.zero
+    ;;; Pass 6 active intersected clip rectangle.
+    .clip_rect: t/Rect = t/Rect.zero
+}
+
+;;; Kind of inline item accumulated inside an `.inline_flow` or `.text` paragraph.
+public InlineItemKind = enum [/attr/backing U8] {
+    ;;; Styled UTF-8 text span.
+    .text_span = 0
+    ;;; Atomic `U+FFFC` inline-block element referencing a child `LayoutNode`.
+    .inline_block = 1
+    ;;; Explicit mandatory line break (`U+2028`).
+    .line_break = 2
+}
+
+;;; Logical item contributed to an `InlineParagraph` during frame build.
+public InlineItem = struct {
+    ;;; Inline item kind.
+    .kind: InlineItemKind = .text_span
+    ;;; Owning `InlineParagraph` index.
+    .para_idx: U32 = no_idx
+    ;;; Next `InlineItem` belonging to the same paragraph (`no_idx` if last).
+    .next_item: U32 = no_idx
+    ;;; Element identifier of this span or inline-block.
+    .id: t/ElementId = t/ElementId.none
+    ;;; Byte start offset in `FrameArena.text_bytes` (for `.text_span`).
+    .text_start: U32 = 0
+    ;;; Byte length in `FrameArena.text_bytes` (for `.text_span`).
+    .text_len: U32 = 0
+    ;;; Child `LayoutNode` index (for `.inline_block`).
+    .node_idx: U32 = no_idx
+    ;;; Resolved text styling for this span.
+    .text_style: t/TextStyle = t/TextStyle{}
+    ;;; Optional span background highlight color.
+    .bg: opt t/Color = null
+    ;;; Explicit BiDi isolate/override wrapping mode.
+    .bidi_mode: t/InlineBidiMode = .normal
+    ;;; Interactive hit-test flag for this span.
+    .interactive: Bool = false
+    ;;; Keyboard focusable flag for this span.
+    .focusable: Bool = false
+    ;;; Optional hover cursor hint.
+    .cursor: opt t/CursorShape = null
+    ;;; Active interactive state flags for this span.
+    .flags: t/StateFlags = t/StateFlags.none
+    ;;; Keyboard focus ring color when this span is focused.
+    .focus_ring_color: t/Color = t/color_transparent
+    ;;; Keyboard focus ring width when this span is focused.
+    .focus_ring_width: F32 = 0.0
+}
+
+;;; Mapping from an assembled paragraph UTF-8 byte range back to its originating `InlineItem`.
+public InlineSpanRange = struct {
+    ;;; Inclusive start byte offset in the paragraph's assembled byte slice.
+    .byte_start: U32 = 0
+    ;;; Exclusive end byte offset in the paragraph's assembled byte slice.
+    .byte_end: U32 = 0
+    ;;; Index into `FrameArena.inline_items`.
+    .item_idx: U32 = 0
+    ;;; `true` when this range represents an atomic `U+FFFC` inline-block anchor.
+    .is_inline_block: Bool = false
+    ;;; `true` when this range is a synthetic BiDi control or explicit line break (not drawn).
+    .is_control: Bool = false
+}
+
+;;; Homogeneous unwrapped shaping run produced in Pass 1 before UAX #14 line wrapping.
+public UnwrappedRun = struct {
+    ;;; Inclusive start byte offset in the assembled paragraph buffer.
+    .byte_start: U32 = 0
+    ;;; Exclusive end byte offset in the assembled paragraph buffer.
+    .byte_end: U32 = 0
+    ;;; Index into `FrameArena.inline_items`.
+    .item_idx: U32 = 0
+    ;;; Resolved UAX #9 embedding level (even = LTR, odd = RTL).
+    .bidi_level: U8 = 0
+    ;;; Resolved UAX #24 Unicode script.
+    .script: t/Script = t/Script.latin
+    ;;; `true` when this run is an atomic `U+FFFC` inline-block.
+    .is_inline_block: Bool = false
+    ;;; `true` when this run is a mandatory line break.
+    .is_line_break: Bool = false
+    ;;; Child `LayoutNode` index when `is_inline_block` is `true`.
+    .node_idx: U32 = no_idx
+    ;;; Starting index in `FrameArena.unwrapped_glyphs`.
+    .glyph_start: U32 = 0
+    ;;; Number of shaped glyphs in `FrameArena.unwrapped_glyphs`.
+    .glyph_count: U32 = 0
+    ;;; Total horizontal advance width of this run in logical pixels.
+    .width: F32 = 0.0
+}
+
+;;; Single visual left-to-right fragment on a wrapped `LineBox` (either shaped text or an inline-block).
+public VisualRun = struct {
+    ;;; Originating `InlineItem` index (`no_idx` for synthetic single-line queries).
+    .item_idx: U32 = no_idx
+    ;;; Element identifier receiving hit-test hits for this visual fragment.
+    .id: t/ElementId = t/ElementId.none
+    ;;; `true` when this fragment represents an inline-block `LayoutNode`.
+    .is_inline_block: Bool = false
+    ;;; Child `LayoutNode` index when `is_inline_block` is `true`.
+    .node_idx: U32 = no_idx
+    ;;; Resolved UAX #9 L1 embedding level of this visual run.
+    .bidi_level: U8 = 0
+    ;;; Inclusive start byte offset in the logical paragraph buffer.
+    .byte_start: U32 = 0
+    ;;; Exclusive end byte offset in the logical paragraph buffer.
+    .byte_end: U32 = 0
+    ;;; Starting index in `FrameArena.shaped_glyphs` (already in visual L->R order).
+    .glyph_start: U32 = 0
+    ;;; Number of shaped glyphs in this visual run.
+    .glyph_count: U32 = 0
+    ;;; Visual X offset relative to the `LineBox` left edge.
+    .x: F32 = 0.0
+    ;;; Visual width in logical pixels.
+    .width: F32 = 0.0
+    ;;; Ascent above baseline in logical pixels.
+    .ascent: F32 = 0.0
+    ;;; Descent below baseline (positive magnitude downward) in logical pixels.
+    .descent: F32 = 0.0
+    ;;; Resolved typography for painting this run.
+    .text_style: t/TextStyle = t/TextStyle{}
+    ;;; Optional span background highlight color.
+    .bg: opt t/Color = null
+    ;;; Interactive hit-test flag.
+    .interactive: Bool = false
+    ;;; Focusable flag.
+    .focusable: Bool = false
+    ;;; Active interactive state flags.
+    .flags: t/StateFlags = t/StateFlags.none
+    ;;; Focus ring color if this span is focused.
+    .focus_ring_color: t/Color = t/color_transparent
+    ;;; Focus ring stroke width if this span is focused.
+    .focus_ring_width: F32 = 0.0
+}
+
+;;; Wrapped visual line inside an `InlineParagraph` containing visual L->R `VisualRun`s.
+public LineBox = struct {
+    ;;; Starting index into `FrameArena.visual_runs`.
+    .run_start: U32 = 0
+    ;;; Number of visual runs on this line.
+    .run_count: U32 = 0
+    ;;; Horizontal alignment offset relative to paragraph inner left edge.
+    .x_offset: F32 = 0.0
+    ;;; Vertical top offset relative to paragraph inner top edge.
+    .y_offset: F32 = 0.0
+    ;;; Total visual width of this line in logical pixels.
+    .width: F32 = 0.0
+    ;;; Total line height in logical pixels.
+    .height: F32 = 0.0
+    ;;; Maximum ascent above baseline across all runs and inline-blocks on this line.
+    .ascent: F32 = 0.0
+    ;;; Maximum descent below baseline (positive downward) across this line.
+    .descent: F32 = 0.0
+    ;;; Baseline Y offset relative to `y_offset`.
+    .baseline_offset: F32 = 0.0
+}
+
+;;; Complete state of an `.inline_flow` or leaf `.text` paragraph across Passes 1, 3, 4, and 6.
+public InlineParagraph = struct {
+    ;;; Owning `LayoutNode` index.
+    .owner_node: U32 = no_idx
+    ;;; Direction preference (`.ltr`, `.rtl`, `.auto`).
+    .dir_pref: t/Direction = .ltr
+    ;;; Resolved concrete paragraph direction after UAX #9 P2/P3.
+    .resolved_dir: t/ResolvedDirection = .ltr
+    ;;; Resolved UAX #9 paragraph base embedding level (`0` = LTR, `1` = RTL).
+    .para_level: U8 = 0
+    ;;; Horizontal line alignment.
+    .text_align: t/TextAlign = .start
+    ;;; Extra spacing between consecutive lines.
+    .line_gap: F32 = 0.0
+    ;;; Whether soft line wrapping is enabled.
+    .wrap: Bool = true
+    ;;; Overflow wrapping fallback policy.
+    .overflow_wrap: t/OverflowWrap = .normal
+    ;;; First `InlineItem` index in `FrameArena.inline_items` (`no_idx` if empty).
+    .first_item: U32 = no_idx
+    ;;; Last `InlineItem` index in `FrameArena.inline_items` (`no_idx` if empty).
+    .last_item: U32 = no_idx
+    ;;; Number of logical `InlineItem`s in this paragraph.
+    .item_count: U32 = 0
+    ;;; Starting byte offset of the assembled paragraph string in `FrameArena.para_bytes`.
+    .assembled_start: U32 = 0
+    ;;; Byte length of the assembled paragraph string in `FrameArena.para_bytes`.
+    .assembled_len: U32 = 0
+    ;;; Starting index in `FrameArena.span_ranges`.
+    .range_start: U32 = 0
+    ;;; Number of `InlineSpanRange`s in this paragraph.
+    .range_count: U32 = 0
+    ;;; Starting index of per-codepoint BiDi metadata in `FrameArena.para_bidi_*`.
+    .bidi_cp_start: U32 = 0
+    ;;; Number of codepoints in the assembled paragraph.
+    .bidi_cp_count: U32 = 0
+    ;;; Starting index of codepoint byte offsets (`bidi_cp_count + 1` entries) in `FrameArena.para_bidi_byte_offs`.
+    .bidi_off_start: U32 = 0
+    ;;; Starting index of UAX #14 break opportunities in `FrameArena.para_breaks`.
+    .break_start: U32 = 0
+    ;;; Number of UAX #14 break opportunities.
+    .break_count: U32 = 0
+    ;;; Starting index of Pass 1 unwrapped runs in `FrameArena.unwrapped_runs`.
+    .unwrapped_start: U32 = 0
+    ;;; Number of Pass 1 unwrapped runs.
+    .unwrapped_count: U32 = 0
+    ;;; Starting index of Pass 3 `LineBox`es in `FrameArena.line_boxes`.
+    .line_start: U32 = 0
+    ;;; Number of wrapped `LineBox`es.
+    .line_count: U32 = 0
+    ;;; Pass 1 natural unwrapped width.
+    .fit_w: F32 = 0.0
+    ;;; Pass 1 minimum unbreakable segment width.
+    .min_w: F32 = 0.0
+    ;;; Pass 3/4 total wrapped height.
+    .total_h: F32 = 0.0
+    ;;; First line baseline offset from paragraph top.
+    .first_baseline: F32 = 0.0
+}
+
+;;; Single horizontal line produced by a `.wrap = true` flex container in Pass 3.
+public FlexLine = struct {
+    ;;; Starting index in `FrameArena.flex_line_children`.
+    .child_start: U32 = 0
+    ;;; Number of child nodes placed on this flex line.
+    .child_count: U32 = 0
+    ;;; Total main-axis extent occupied by children and gaps on this line.
+    .main_size: F32 = 0.0
+    ;;; Maximum cross-axis extent of children on this line (computed in Pass 4).
+    .cross_size: F32 = 0.0
+}
+
+;;; Detached floating subtree root scheduled for z-sorted placement and emission in Pass 6.
+public FloatingRoot = struct {
+    ;;; Root `LayoutNode` index of the floating subtree.
+    .node_idx: U32 = no_idx
+    ;;; Parent `LayoutNode` index where this floating element was declared.
+    .parent_node: U32 = no_idx
+    ;;; Full floating attachment, collision, and modal configuration.
+    .desc: t/FloatingDesc = t/FloatingDesc{}
+    ;;; Declaration order tie-breaker for equal `z_index`.
+    .decl_order: U32 = 0
+}
+
+;;; Reusable zero-churn per-frame arena holding all layout, inline, and command pools.
+public FrameArena = fun R: Region -> Type. newtype struct {
+    ;;; Flat array of all `LayoutNode`s created during the frame (`0` = root).
+    .nodes: /mem/ArrayList R LayoutNode = (/mem/ArrayList R LayoutNode).empty
+    ;;; Precomputed iterative pre-order node indices for top-down passes.
+    .pre_order: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+    ;;; Precomputed iterative post-order node indices for bottom-up passes.
+    .post_order: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+    ;;; Packed UTF-8 bytes copied from caller text slices during frame build.
+    .text_bytes: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    ;;; Flat pool of logical `InlineItem`s across all paragraphs.
+    .inline_items: /mem/ArrayList R InlineItem = (/mem/ArrayList R InlineItem).empty
+    ;;; Flat pool of `InlineParagraph` descriptors.
+    .inline_paras: /mem/ArrayList R InlineParagraph = (/mem/ArrayList R InlineParagraph).empty
+    ;;; Assembled UTF-8 paragraph byte buffers (with isolates and `U+FFFC` anchors).
+    .para_bytes: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    ;;; Paragraph byte-range to `InlineItem` mapping entries.
+    .span_ranges: /mem/ArrayList R InlineSpanRange = (/mem/ArrayList R InlineSpanRange).empty
+    ;;; Flat per-codepoint resolved UAX #9 embedding levels across all paragraphs.
+    .para_bidi_levels: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    ;;; Flat per-codepoint original UAX #9 `BidiClass` values across all paragraphs (for L1).
+    .para_bidi_orig: /mem/ArrayList R text_types/BidiClass = (/mem/ArrayList R text_types/BidiClass).empty
+    ;;; Flat per-codepoint UTF-8 byte offsets across all paragraphs.
+    .para_bidi_byte_offs: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+    ;;; Flat pool of UAX #14 line-break opportunities across all paragraphs.
+    .para_breaks: /mem/ArrayList R lb/BreakOpportunity = (/mem/ArrayList R lb/BreakOpportunity).empty
+    ;;; Pass 1 unwrapped homogeneous runs across all paragraphs.
+    .unwrapped_runs: /mem/ArrayList R UnwrappedRun = (/mem/ArrayList R UnwrappedRun).empty
+    ;;; Pass 1 unwrapped shaped glyphs across all paragraphs.
+    .unwrapped_glyphs: /mem/ArrayList R t/ShapedGlyph = (/mem/ArrayList R t/ShapedGlyph).empty
+    ;;; Pass 3 final visual left-to-right shaped glyphs referenced by `GlyphRunCmd`.
+    .shaped_glyphs: /mem/ArrayList R t/ShapedGlyph = (/mem/ArrayList R t/ShapedGlyph).empty
+    ;;; Pass 3 visual runs across all `LineBox`es.
+    .visual_runs: /mem/ArrayList R VisualRun = (/mem/ArrayList R VisualRun).empty
+    ;;; Pass 3 wrapped `LineBox`es across all paragraphs.
+    .line_boxes: /mem/ArrayList R LineBox = (/mem/ArrayList R LineBox).empty
+    ;;; Pass 3 `FlexLine`s for wrapping flex containers.
+    .flex_lines: /mem/ArrayList R FlexLine = (/mem/ArrayList R FlexLine).empty
+    ;;; Child node indices referenced by `FlexLine` ranges.
+    .flex_line_children: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+    ;;; Detached floating roots declared during the frame.
+    .floating_roots: /mem/ArrayList R FloatingRoot = (/mem/ArrayList R FloatingRoot).empty
+    ;;; Pass 6 painter-ordered `RenderCommand` stream.
+    .commands: /mem/ArrayList R cmds/RenderCommand = (/mem/ArrayList R cmds/RenderCommand).empty
+    ;;; Pass 6 z-ordered hit-test entries built for the next frame.
+    .hit_entries: /mem/ArrayList R inp/HitEntry = (/mem/ArrayList R inp/HitEntry).empty
+    ;;; Pass 6 modal-scoped keyboard focus ring built for the next frame.
+    .focus_ring: /mem/ArrayList R t/ElementId = (/mem/ArrayList R t/ElementId).empty
+    ;;; Scratch map from `ElementId` to current-frame resolved `Rect` (for `.element` floating targets).
+    .node_rects: /mem/HashMap R t/ElementId t/Rect = (/mem/HashMap R t/ElementId t/Rect).empty
+    ;;; Reusable DFS work stack for iterative traversal ordering.
+    .dfs_stack: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+    ;;; Reusable temporary child-index list for Pass 2/3/5 flex distribution.
+    .scratch_children: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+    ;;; Reusable temporary float buffer for flex grow/shrink distribution.
+    .scratch_sizes: /mem/ArrayList R F32 = (/mem/ArrayList R F32).empty
+    ;;; Reusable temporary lock flags for iterative flex clamping.
+    .scratch_locked: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    ;;; Reusable scratch backing bytes for zero-churn BiDi, LineBreak, and Script temporaries.
+    .text_scratch: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    ;;; Reusable scratch pre-order copy for Pass 3 traversal.
+    .scratch_pre: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+    ;;; Reusable scratch sub-traversal buffers for inline-block Pass 3 sizing.
+    .scratch_ib_pre: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+    ;;; Reusable scratch sub-post-order buffer for inline-block Pass 3 sizing.
+    .scratch_ib_post: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+    ;;; Reusable scratch line embedding levels for UAX #9 L1.
+    .scratch_line_lvls: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    ;;; Reusable scratch visual runs for UAX #9 L2 per-line reordering.
+    .scratch_temp_runs: /mem/ArrayList R VisualRun = (/mem/ArrayList R VisualRun).empty
+    ;;; Reusable scratch visual run spans for UAX #9 L2 per-line reordering.
+    .scratch_temp_spans: /mem/ArrayList R bidi/VisualRunSpan = (/mem/ArrayList R bidi/VisualRunSpan).empty
+} with
+    ;;; Empty initial frame arena.
+    empty = Self{}
+
+    ;;; Append an initialized default `LayoutNode` in place (avoiding large struct copies on `wasm32` stack).
+    allocNode = fun self: ptr $Rs Self -> struct { .idx: U32, .node: ptr R LayoutNode }
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            idx = /instr/castWrap U32 (self.nodes.len ())
+            self.nodes.append (undefined : LayoutNode)
+            nd = @(self.nodes.slice ())[USize idx]
+            nd.id <- t/ElementId.none
+            nd.kind <- .box_
+            nd.parent <- no_idx
+            nd.first_child <- no_idx
+            nd.last_child <- no_idx
+            nd.next_sibling <- no_idx
+            nd.child_count <- 0
+            nd.is_inline_block <- false
+            nd.is_floating <- false
+            nd.floating_idx <- no_idx
+            nd.para_idx <- no_idx
+            nd.sizing <- t/Sizing{}
+            nd.aspect_ratio <- null
+            nd.layout <- .row
+            nd.wrap <- false
+            nd.justify <- .start
+            nd.align_items <- .start
+            nd.align_content <- .start
+            nd.text_align <- .start
+            nd.line_gap <- 0.0
+            nd.overflow_wrap <- .normal
+            nd.text_wrap <- true
+            nd.direction <- .ltr
+            nd.dir_pref <- .ltr
+            nd.clip <- t/ClipDesc{}
+            nd.interactive <- false
+            nd.focusable <- false
+            nd.disabled <- false
+            nd.cursor <- null
+            nd.flags <- t/StateFlags.none
+            nd.style <- t/ResolvedStyle{}
+            nd.image_desc <- t/ImageDesc{}
+            nd.custom_desc <- t/CustomDesc{}
+            nd.fit_w <- 0.0
+            nd.min_w <- 0.0
+            nd.resolved_w <- 0.0
+            nd.fit_h <- 0.0
+            nd.min_h <- 0.0
+            nd.resolved_h <- 0.0
+            nd.baseline <- 0.0
+            nd.flex_line_start <- 0
+            nd.flex_line_count <- 0
+            nd.content_w <- 0.0
+            nd.content_h <- 0.0
+            nd.scroll_x <- 0.0
+            nd.scroll_y <- 0.0
+            nd.rect <- t/Rect.zero
+            nd.clip_rect <- t/Rect.zero
+            { .idx = idx, .node = nd }
+
+    ;;; Clear all per-frame pool lengths to `0` while retaining heap capacity.
+    reset = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R].
+        self.nodes.clear ()
+        self.pre_order.clear ()
+        self.post_order.clear ()
+        self.text_bytes.clear ()
+        self.inline_items.clear ()
+        self.inline_paras.clear ()
+        self.para_bytes.clear ()
+        self.span_ranges.clear ()
+        self.para_bidi_levels.clear ()
+        self.para_bidi_orig.clear ()
+        self.para_bidi_byte_offs.clear ()
+        self.para_breaks.clear ()
+        self.unwrapped_runs.clear ()
+        self.unwrapped_glyphs.clear ()
+        self.shaped_glyphs.clear ()
+        self.visual_runs.clear ()
+        self.line_boxes.clear ()
+        self.flex_lines.clear ()
+        self.flex_line_children.clear ()
+        self.floating_roots.clear ()
+        self.commands.clear ()
+        self.hit_entries.clear ()
+        self.focus_ring.clear ()
+        self.node_rects.clear ()
+        self.dfs_stack.clear ()
+        self.scratch_children.clear ()
+        self.scratch_sizes.clear ()
+        self.scratch_locked.clear ()
+        self.scratch_pre.clear ()
+        self.scratch_ib_pre.clear ()
+        self.scratch_ib_post.clear ()
+        self.scratch_line_lvls.clear ()
+        self.scratch_temp_runs.clear ()
+        self.scratch_temp_spans.clear ()
+
+    ;;; Release all backing pool memory.
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+        self.nodes.deinit ()
+        self.pre_order.deinit ()
+        self.post_order.deinit ()
+        self.text_bytes.deinit ()
+        self.inline_items.deinit ()
+        self.inline_paras.deinit ()
+        self.para_bytes.deinit ()
+        self.span_ranges.deinit ()
+        self.para_bidi_levels.deinit ()
+        self.para_bidi_orig.deinit ()
+        self.para_bidi_byte_offs.deinit ()
+        self.para_breaks.deinit ()
+        self.unwrapped_runs.deinit ()
+        self.unwrapped_glyphs.deinit ()
+        self.shaped_glyphs.deinit ()
+        self.visual_runs.deinit ()
+        self.line_boxes.deinit ()
+        self.flex_lines.deinit ()
+        self.flex_line_children.deinit ()
+        self.floating_roots.deinit ()
+        self.commands.deinit ()
+        self.hit_entries.deinit ()
+        self.focus_ring.deinit ()
+        self.node_rects.deinit ()
+        self.dfs_stack.deinit ()
+        self.scratch_children.deinit ()
+        self.scratch_sizes.deinit ()
+        self.scratch_locked.deinit ()
+        self.text_scratch.deinit ()
+        self.scratch_pre.deinit ()
+        self.scratch_ib_pre.deinit ()
+        self.scratch_ib_post.deinit ()
+        self.scratch_line_lvls.deinit ()
+        self.scratch_temp_runs.deinit ()
+        self.scratch_temp_spans.deinit ()

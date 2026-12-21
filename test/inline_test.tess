@@ -1,0 +1,226 @@
+;;; Freestanding unit tests for rich BiDi `.inline_flow`, `U+FFFC` inline-blocks,
+;;; `unsafe_to_break` boundary re-shaping, multi-line link fragment hit-testing,
+;;; proportional ligature caret splitting, and disjoint BiDi selection rects.
+
+core = ~/core
+test_drv = ~/testing
+
+heap_buf = shared (array 2097152 U8) undefined
+
+private withHeap = fun
+    body: fun () -> () with [/mem/Alloc 'Shared, /mem/ReadWrite 'Shared, /ctrl/Err]
+-> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    alloc = local (/mem/FreeListAllocator 'Shared).empty
+    /testing/expect. alloc.initSlice heap_buf[0 ..< 2097152]
+    alloc.run body
+
+test inline_flow_multi_span_wrapping_and_explicit_line_break = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 120.0 200.0
+        defer h.deinit ()
+
+        flow_id = core/ElementId.global "wrap_flow"
+        h.step. fun ().
+            core/withTextStyle core/TextStylePatch{ .font_size = 16.0 }. fun ().
+                core/flow core/BoxDesc{
+                    .id_raw = flow_id
+                    .sizing = core/sizing (core/fixed 100.0) (core/fit ())
+                    .text_align = .center
+                    .line_gap = 4.0
+                }. fun ().
+                    _ = core/span "Hello " core/SpanDesc{}
+                    _ = core/span "world again" core/SpanDesc{}
+                    core/lineBreak ()
+                    _ = core/span "End" core/SpanDesc{}
+
+        lines = h.ctx.lineBoxes ()
+        ;; "Hello " (48px) + "world" (40px) = 88px <= 100px -> line 1; "again" -> line 2; explicit break -> "End" line 3.
+        /testing/expect. lines.len == 3
+        ;; Center-aligned "End" (24px inside 100px) starts at x_offset = 38.0.
+        test_drv/expectApprox lines[2].x_offset 38.0 0.05
+        test_drv/expectValidCommands (h.ctx.commands ()) (h.ctx.shapedGlyphs ())
+
+test inline_flow_bidi_reordering_and_inline_block_baseline = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 400.0 200.0
+        defer h.deinit ()
+
+        heb_id = core/ElementId.global "inline_heb"
+        lat_id = core/ElementId.global "inline_lat"
+        badge_id = core/ElementId.global "inline_badge"
+        h.step. fun ().
+            core/withTextStyle core/TextStylePatch{ .font_size = 16.0 }. fun ().
+                core/flow core/BoxDesc{
+                    .sizing = core/sizing (core/fixed 360.0) (core/fit ())
+                    .direction = .rtl
+                }. fun ().
+                    _ = core/span "\u{05E9}\u{05DC}\u{05D5}\u{05DD} " core/SpanDesc{ .id_raw = heb_id }
+                    core/inlineBox core/BoxDesc{
+                        .id_raw = badge_id
+                        .sizing = core/fixed2 40.0 20.0
+                        .style = core/StylePatch{ .bg = core/hex 0x3B82F6 }
+                    }. fun (). ()
+                    _ = core/span " world" core/SpanDesc{ .id_raw = lat_id }
+
+        vruns = h.ctx.visualRuns ()
+        /testing/expect. vruns.len >= 3
+        ;; Under RTL paragraph direction, Hebrew appears visually on the right, badge in the middle, Latin on the left.
+        hebrew_x = local F32 -1.0
+        latin_x = local F32 -1.0
+        badge_x = local F32 -1.0
+        i = local USize 0
+        while i < vruns.len.
+            vr = vruns[i]
+            if vr.is_inline_block.
+                badge_x <- vr.x
+            else if vr.id == heb_id and vr.width > 0.0.
+                hebrew_x <- vr.x
+            else if vr.id == lat_id and vr.bidi_level band 1 == 0 and vr.width > 0.0.
+                latin_x <- vr.x
+            else
+                ()
+            i <- i + 1
+        /testing/expect. latin_x >= 0.0 and badge_x > latin_x and hebrew_x > badge_x
+
+        br = h.rectOf badge_id orelse /ctrl/fail 'Missing "badge rect"
+        test_drv/expectApprox br.w 40.0 0.01
+        test_drv/expectApprox br.h 20.0 0.01
+        test_drv/expectValidCommands (h.ctx.commands ()) (h.ctx.shapedGlyphs ())
+
+test inline_flow_unsafe_to_break_boundary_reshaping = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 200.0 200.0
+        defer h.deinit ()
+        h.shaper <- test_drv/MonospaceShaper.withLigatures
+
+        ;; "abxycd" at 16px (8px per char, "xy" is 6px + 6px = 12px joined with unsafe_to_break).
+        ;; Wrapping at max_width = 23px with `.break_word` forces a cut right between 'x' and 'y'!
+        h.step. fun ().
+            core/withTextStyle core/TextStylePatch{ .font_size = 16.0 }. fun ().
+                core/flow core/BoxDesc{
+                    .sizing = core/sizing (core/fixed 23.0) (core/fit ())
+                    .overflow_wrap = .break_word
+                }. fun ().
+                    _ = core/span "abxycd" core/SpanDesc{}
+
+        lines = h.ctx.lineBoxes ()
+        /testing/expect. lines.len >= 2
+        ;; Pass 1 shaped once; Pass 3 detected `unsafe_to_break` at the cut between 'x' and 'y' and re-shaped!
+        /testing/expect. h.shaper.shape_calls >= 3
+        ;; After boundary re-shaping, 'x' and 'y' are separated across lines so neither uses joined glyph 0xF010/0xF011!
+        glyphs = h.ctx.shapedGlyphs ()
+        saw_plain_x = local false
+        saw_plain_y = local false
+        i = local USize 0
+        while i < glyphs.len.
+            when glyphs[i].glyph_id == U32 'x'. saw_plain_x <- true
+            when glyphs[i].glyph_id == U32 'y'. saw_plain_y <- true
+            i <- i + 1
+        /testing/expect. saw_plain_x and saw_plain_y
+
+test inline_flow_multiline_link_fragment_hit_testing = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 120.0 200.0
+        defer h.deinit ()
+
+        link_id = core/ElementId.global "wrapped_link"
+        clicked_link = local false
+
+        build = fun ().
+            core/withTextStyle core/TextStylePatch{ .font_size = 16.0 }. fun ().
+                core/flow core/BoxDesc{
+                    .sizing = core/sizing (core/fixed 100.0) (core/fit ())
+                }. fun ().
+                    _ = core/span "Open " core/SpanDesc{}
+                    inter = core/span "very long clickable link" core/SpanDesc{
+                        .id_raw = link_id
+                        .interactive = true
+                        .cursor = .pointer
+                    }
+                    when inter.clicked. clicked_link <- true
+
+        ;; Frame 1 builds wrapped lines and populates per-fragment HitEntries.
+        h.step build
+        lines = h.ctx.lineBoxes ()
+        /testing/expect. lines.len >= 2
+
+        ;; Locate the second visual fragment belonging to `link_id` and click inside it.
+        vruns = h.ctx.visualRuns ()
+        frag2_y = local F32 -1.0
+        frag2_x = local F32 -1.0
+        seen = local U32 0
+        li = local USize 0
+        while li < lines.len.
+            lb = lines[li]
+            vi = local USize lb.run_start
+            while vi < USize lb.run_start + USize lb.run_count.
+                vr = vruns[vi]
+                when vr.id == link_id.
+                    seen <- seen + 1
+                    when seen == 2.
+                        frag2_x <- lb.x_offset + vr.x + vr.width * 0.5
+                        frag2_y <- lb.y_offset + lb.height * 0.5
+                vi <- vi + 1
+            li <- li + 1
+
+        /testing/expect. seen >= 2 and frag2_x >= 0.0 and frag2_y >= 0.0
+        h.clickAt frag2_x frag2_y build
+        /testing/expect. clicked_link
+
+test bidi_single_line_caret_ligature_split_and_disjoint_selection = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        ;; Test 1: proportional ligature splitting on "fi" (advance = 12.0 px).
+        shaper = local test_drv/MonospaceShaper.withLigatures
+        line = local (core/SingleLineLayout 'Shared).empty
+        defer line.deinit ()
+
+        shaper.run. fun ().
+            core/inline/layoutSingleLine "fi" core/TextStyle{ .font_size = 16.0 } .ltr @line
+
+        /testing/expect. line.glyphs.len () == 1
+        /testing/expect. core/hitTestSingleLineX @line "fi" 1.0 == 0
+        /testing/expect. core/hitTestSingleLineX @line "fi" 6.0 == 1
+        /testing/expect. core/hitTestSingleLineX @line "fi" 11.0 == 2
+        c1 = core/caretXForByte @line "fi" 1
+        test_drv/expectApprox c1.x 6.0 0.05
+
+        ;; Test 2: mixed LTR + RTL selection produces disjoint visual selection rects.
+        ;; String: "ab " (bytes 0..3) + Hebrew "אבג" (bytes 3..9) + " cd" (bytes 9..12).
+        ;; Visual order under LTR base: ["ab "] [גבא (RTL)] [" cd"].
+        ;; Selecting logical bytes [1, 7) selects "b " (in LTR run) and "אב" (visual right half of RTL run),
+        ;; leaving "ג" unselected in the middle -> 2 strictly disjoint selection rects!
+        mixed = "ab \u{05D0}\u{05D1}\u{05D2} cd"
+        plain_shaper = local test_drv/MonospaceShaper.default
+        plain_shaper.run. fun ().
+            core/inline/layoutSingleLine mixed core/TextStyle{ .font_size = 16.0 } .ltr @line
+
+        rects = local (/mem/ArrayList 'Shared core/Rect).empty
+        defer rects.deinit ()
+        core/selectionRectsForRange @line mixed 1 7 0.0 16.0 @rects
+        /testing/expect. rects.len () == 2
+        rsl = rects.slice ()
+        ;; There must be a visible unselected gap between the two selection rects (the width of 'ג' = 8px).
+        /testing/expect. rsl[1].x > rsl[0].right () + 4.0
+
+        ;; Verify visual caret traversal moves monotonically rightward across mixed runs.
+        b0 = core/moveCaretVisual 'Shared @line mixed 0 true
+        b1 = core/moveCaretVisual 'Shared @line mixed b0 true
+        x0 = (core/caretXForByte @line mixed 0).x
+        x1 = (core/caretXForByte @line mixed b0).x
+        x2 = (core/caretXForByte @line mixed b1).x
+        /testing/expect. x1 > x0 and x2 > x1

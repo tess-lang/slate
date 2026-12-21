@@ -1,0 +1,238 @@
+;;; Freestanding headless testing driver, deterministic monospace `TextShaper`, synthetic
+;;; input pump, and layout invariant assertions for Slate (`native` and `wasm32`).
+
+core = ~/core
+t = ~/core/types
+inp = ~/core/input
+cmds = ~/core/commands
+
+;;; Deterministic monospace `TextShaper` with optional synthetic `unsafe_to_break` ligature mode.
+public MonospaceShaper = newtype struct {
+    ;;; Horizontal advance width per codepoint in logical pixels.
+    .char_w: F32 = 8.0
+    ;;; Ascent above baseline in logical pixels.
+    .ascent: F32 = 12.0
+    ;;; Descent below baseline (negative downward) in logical pixels.
+    .descent: F32 = -4.0
+    ;;; Extra recommended line gap in logical pixels.
+    .line_gap: F32 = 0.0
+    ;;; When `true`, collapses ASCII `"fi"` into a single `unsafe_to_break` ligature glyph (`gid = 0xF001`)
+    ;;; and applies a synthetic joining width change across `"ab"` to exercise Pass 3 boundary re-shaping.
+    .synthetic_ligatures: Bool = false
+    ;;; Counter incremented every time `shapeRun` is invoked (useful for verifying boundary re-shapes).
+    .shape_calls: U32 = 0
+} with
+    ;;; Default `8x16` monospace shaper.
+    default = Self{}
+
+    ;;; Monospace shaper with synthetic `"fi"` ligature and `unsafe_to_break` flags enabled.
+    withLigatures = Self{ .synthetic_ligatures = true }
+
+    ;;; Compute metrics scaled proportionally relative to a `16.0 px` baseline size.
+    public metrics = fun self: ptr $Rs Self, font_size: F32 -> t/FontMetrics with [/mem/Read Rs].
+        scale = font_size / 16.0
+        t/FontMetrics{
+            .units_per_em = 1000
+            .ascent = self.ascent * scale
+            .descent = self.descent * scale
+            .line_gap = self.line_gap * scale
+            .x_height = self.ascent * 0.65 * scale
+            .cap_height = self.ascent * 0.85 * scale
+            .underline_pos = -2.0 * scale
+            .underline_thickness = 1.0
+        }
+
+    ;;; Discharge `effect TextShaper` against this deterministic monospace shaper.
+    public run = fun
+        self: ptr $Rs Self
+        body: fun () -> $O with [t/TextShaper, ...$Rest]
+    -> O with [/mem/ReadWrite Rs, ...Rest].
+        do body () where
+            t/TextShaper.fontMetrics _ fsz => self.metrics fsz
+            t/TextShaper.shapeRun req text cluster_base out => do
+                self.shape_calls <- self.shape_calls + 1
+                scale = req.font_size / 16.0
+                adv = self.char_w * scale + req.letter_spacing
+                start_len = out.len ()
+
+                pos = local USize 0
+                while pos < text.len.
+                    ;; Optional synthetic `"fi"` ligature spanning 2 bytes with `unsafe_to_break`.
+                    when self.synthetic_ligatures
+                        and pos + 1 < text.len
+                        and text[pos] == U8 'f'
+                        and text[pos + 1] == U8 'i'
+                    .
+                        out.append t/ShapedGlyph{
+                            .glyph_id = 0xF001
+                            .cluster = cluster_base + /instr/castWrap U32 pos
+                            .x_advance = adv * 1.5
+                            .flags = t/GlyphFlags.none.withFlag t/GlyphFlags.unsafe_to_break
+                        }
+                        pos <- pos + 2
+                        continue
+
+                    ;; Synthetic contextual joining pair `"xy"` marking both glyphs `unsafe_to_break`
+                    ;; and changing width when joined vs. split across a line wrap.
+                    when self.synthetic_ligatures
+                        and pos + 1 < text.len
+                        and text[pos] == U8 'x'
+                        and text[pos + 1] == U8 'y'
+                    .
+                        out.append t/ShapedGlyph{
+                            .glyph_id = 0xF010
+                            .cluster = cluster_base + /instr/castWrap U32 pos
+                            .x_advance = adv * 0.75
+                            .flags = t/GlyphFlags.none.withFlag t/GlyphFlags.unsafe_to_break
+                        }
+                        out.append t/ShapedGlyph{
+                            .glyph_id = 0xF011
+                            .cluster = cluster_base + /instr/castWrap U32 (pos + 1)
+                            .x_advance = adv * 0.75
+                            .flags = t/GlyphFlags.none.withFlag t/GlyphFlags.unsafe_to_break
+                        }
+                        pos <- pos + 2
+                        continue
+
+                    cl = cluster_base + /instr/castWrap U32 pos
+                    cp = match /unicode/decodeUtf8 text pos.
+                        val d => do
+                            pos <- pos + USize d.len
+                            d.cp
+                        null => do
+                            pos <- pos + 1
+                            /unicode/replacement_char
+                    out.append t/ShapedGlyph{
+                        .glyph_id = cp
+                        .cluster = cl
+                        .x_advance = adv
+                    }
+
+                ;; Reverse emitted glyphs for RTL runs to match HarfBuzz visual L->R output order.
+                when req.direction == .rtl.
+                    end_len = out.len ()
+                    when end_len > start_len + 1.
+                        sl = out.slice ()
+                        lo = local start_len
+                        hi = local end_len - 1
+                        while lo < hi.
+                            tmp = sl[lo]
+                            sl[lo] <- sl[hi]
+                            sl[hi] <- tmp
+                            lo <- lo + 1
+                            hi <- hi - 1
+
+;;; Headless multi-frame UI test driver wrapping `UiContext R` and a `MonospaceShaper`.
+public TestHarness = fun R: Region -> Type. newtype struct {
+    ;;; Underlying immediate-mode Slate UI context.
+    .ctx: core/UiContext R
+    ;;; Deterministic monospace shaper used when running headless frames.
+    .shaper: MonospaceShaper = MonospaceShaper.default
+    ;;; Stateful synthetic input snapshot mutated between frames.
+    .input: inp/FrameInput = inp/FrameInput{}
+} with
+    ;;; Construct a headless `TestHarness R` for a `(viewport_w, viewport_h)` logical canvas.
+    public init = fun viewport_w: F32, viewport_h: F32 -> Self
+        with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            Self{
+                .ctx = (core/UiContext R).init ()
+                .shaper = MonospaceShaper.default
+                .input = inp/FrameInput.init viewport_w viewport_h
+            }
+
+    ;;; Release owned `UiContext` memory.
+    public deinit = fun self: ptr $Rs Self -> () with [
+        /mem/ReadWrite Rs
+        /mem/ReadWrite R
+        /mem/Alloc R
+    ].
+        self.ctx.deinit ()
+
+    ;;; Run one complete UI frame with the current `input`, validate scissor/glyph invariants, and reset edge queues.
+    public step = fun
+        self: ptr $Rs Self
+        body: fun () -> () with [core/Ui, ...$Rest]
+    -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...Rest].
+        dt = self.input.dt
+        self.shaper.run (fun (). do
+            _ = self.ctx.runFrame @self.input body
+            ()
+        )
+        self.input.nextFrame dt
+
+    ;;; Move synthetic pointer to `(x, y)` and run one frame.
+    public moveTo = fun
+        self: ptr $Rs Self
+        x: F32
+        y: F32
+        body: fun () -> () with [core/Ui, ...$Rest]
+    -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...Rest].
+        self.input.setPointer x y
+        self.step body
+
+    ;;; Click at `(x, y)` across two frames (press frame + release frame).
+    public clickAt = fun
+        self: ptr $Rs Self
+        x: F32
+        y: F32
+        body: fun () -> () with [core/Ui, ...$Rest]
+    -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...Rest].
+        self.input.setPointer x y
+        self.input.pressMouse inp/mouse_left
+        self.step body
+        self.input.releaseMouse inp/mouse_left
+        self.step body
+
+    ;;; Press a key with `mods` and run one frame.
+    public pressKey = fun
+        self: ptr $Rs Self
+        key: inp/KeyCode
+        mods: inp/Modifiers
+        body: fun () -> () with [core/Ui, ...$Rest]
+    -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...Rest].
+        self.input.pushKey key true false mods
+        self.step body
+
+    ;;; Enqueue UTF-8 typed characters and run one frame.
+    public typeUtf8 = fun
+        self: ptr $Rs Self
+        text: ptr $Rt slice U8
+        body: fun () -> () with [core/Ui, ...$Rest]
+    -> () with [
+        /mem/ReadWrite Rs
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /mem/Read Rt
+        /ctrl/Err
+        ...Rest
+    ].
+        self.input.pushUtf8Chars text
+        self.step body
+
+    ;;; Query the resolved bounding rectangle of `id` from the last completed frame.
+    public rectOf = fun self: ptr $Rs Self, id: t/ElementId -> opt t/Rect
+        with [/mem/Read Rs, /mem/Read R].
+            self.ctx.rectOf id
+
+;;; Assert that two floats are within `eps` of each other.
+public expectApprox = fun actual: F32, expected: F32, eps: F32 -> () with [/ctrl/Err].
+    /testing/expect. /math/abs (actual - expected) <= eps
+
+;;; Assert that all `scissor_push`/`scissor_pop` pairs balance and all `GlyphRunCmd` ranges are valid.
+public expectValidCommands = fun
+    cmd_sl: ptr $Rc slice cmds/RenderCommand
+    glyphs: ptr $Rg slice t/ShapedGlyph
+-> () with [/mem/Read Rc, /mem/Read Rg, /ctrl/Err].
+    /testing/expect. cmds/validateCommandStream cmd_sl glyphs.len
+
+;;; Assert that `inner` lies completely inside `outer` within tolerance `eps`.
+public expectContained = fun outer: t/Rect, inner: t/Rect, eps: F32 -> () with [/ctrl/Err].
+    /testing/expect. inner.x + eps >= outer.x
+    /testing/expect. inner.y + eps >= outer.y
+    /testing/expect. inner.right () <= outer.right () + eps
+    /testing/expect. inner.bottom () <= outer.bottom () + eps
+
+;;; Assert that two rectangles do not overlap (allowing touching edges within `eps`).
+public expectDisjoint = fun a: t/Rect, b: t/Rect, eps: F32 -> () with [/ctrl/Err].
+    inter = a.intersect b
+    /testing/expect. inter.w <= eps or inter.h <= eps

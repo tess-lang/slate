@@ -152,16 +152,17 @@ private breakBetween = fun toks: ptr $R slice LbToken, cur_i: USize -> types/Bre
         ;; LB7: Do not break before spaces or zero width space.
         when cur_raw.cls == .sp or cur_raw.cls == .zw. return .none
 
-        ;; LB8: Break before any character following a zero-width space, even if one or more spaces intervene.
-        when prevNonSp toks (cur_i - 1) is val pns, toks[pns].cls == .zw.
-            return .allowed
-
         ;; LB8a: Do not break after a zero width joiner.
         when prev_raw.raw_cls == .zwj. return .none
 
         ;; LB9: Do not break a combining character sequence (treat X (CM|ZWJ)* as X unless X is BK/CR/LF/NL/SP/ZW).
+        ;; Evaluate before LB8's backward `prevNonSp` scan to avoid O(N^2) work on long combining-mark runs.
         when cur_raw.is_cm_or_zwj and not isSpaceOrBreak prev_raw.cls.
             return .none
+
+        ;; LB8: Break before any character following a zero-width space, even if one or more spaces intervene.
+        when prevNonSp toks (cur_i - 1) is val pns, toks[pns].cls == .zw.
+            return .allowed
 
         ;; Compute effective LB9/LB10 base tokens on both sides of the boundary.
         prev_b = lb9BaseIndex toks (cur_i - 1)

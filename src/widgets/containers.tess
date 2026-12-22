@@ -1,7 +1,8 @@
 ;;; Composite container widgets built strictly on public `/slate/core`:
-;;; `scrollView` (with draggable vertical scrollbar overlay) and `tabBar` / `tabs`.
+;;; `scrollView` (with draggable vertical/horizontal scrollbar overlays) and `tabBar`.
 
 core = ~/core
+controls = ~/widgets/controls
 
 ;;; Configuration descriptor for `scrollView`.
 public ScrollViewDesc = struct {
@@ -15,161 +16,244 @@ public ScrollViewDesc = struct {
     .style: core/StylePatch = core/StylePatch.empty
     ;;; Sizing policy (defaults to growing along both axes).
     .sizing: core/Sizing = core/grow2 ()
+    ;;; Child layout direction inside the scroll viewport (defaults to `.col`).
+    .layout: core/LayoutMode = .col
     ;;; Enable vertical scrolling.
     .scroll_y: Bool = true
     ;;; Enable horizontal scrolling.
     .scroll_x: Bool = false
-    ;;; Show an interactive vertical scrollbar overlay when content overflows vertically.
+    ;;; Show interactive scrollbar overlays when content overflows.
     .show_scrollbar: Bool = true
-    ;;; Width of the scrollbar track in logical pixels.
+    ;;; Width/thickness of the scrollbar thumb in logical pixels.
     .scrollbar_width: F32 = 8.0
 }
 
 private ScrollDragState = struct {
-    .dragging: Bool = false
+    .dragging_y: Bool = false
     .grab_offset_y: F32 = 0.0
     .start_scroll_y: F32 = 0.0
+    .dragging_x: Bool = false
+    .grab_offset_x: F32 = 0.0
+    .start_scroll_x: F32 = 0.0
 }
 
-;;; Render a scrollable viewport with automatic wheel scrolling and a draggable vertical scrollbar overlay.
+;;; Render a scrollable viewport with automatic wheel scrolling and draggable scrollbar overlays.
 public scrollView = fun
     desc: ScrollViewDesc
-    body: fun () -> () with [core/Ui, ...$Rest]
+    body: fun () -> $O with [core/Ui, ...$Rest]
 -> core/Interaction with [core/Ui, ...Rest].
-    inter = core/scroll core/BoxDesc{
+    inter = core/scroll {
         .id = desc.id
         .id_raw = desc.id_raw
         .class = desc.class
         .style = desc.style
         .sizing = desc.sizing
-        .layout = .col
-    } core/ClipDesc{
+        .layout = desc.layout
+    } {
         .clip_x = true
         .clip_y = true
         .scroll_x = desc.scroll_x
         .scroll_y = desc.scroll_y
     } body
 
-    ;; Render a vertical scrollbar overlay when content exceeds the visible height.
-    when
-        desc.show_scrollbar
-        desc.scroll_y
-        inter.rect.h > 1.0
-        inter.content_size[1] > inter.rect.h + 0.5
-    .
-        vp_h = inter.rect.h
+    rstyle = core/Ui.resolveClass desc.class core/StateFlags.none desc.style
+    pad_x = rstyle.padding.horizontal ()
+    pad_y = rstyle.padding.vertical ()
+    is_rtl = core/Ui.currentDirection () == .rtl
+    fi = local core/Ui.frameInput ()
+    sb_id = core/ElementId.mixKey inter.id 0x5343_524F_4C4C_4252
+    st = local core/readState ScrollDragState sb_id ScrollDragState{}
+    cur_sx = local inter.scroll_offset[0]
+    cur_sy = local inter.scroll_offset[1]
+
+    ;; Vertical scrollbar overlay using inner viewport height (accounting for padding) and RTL mirroring.
+    vp_h = /math/max (F32 0.0) (inter.rect.h - pad_y)
+    if desc.show_scrollbar and desc.scroll_y and vp_h > 1.0 and inter.content_size[1] > vp_h + 0.5.
         content_h = inter.content_size[1]
-        max_scroll = /math/max (F32 1.0) (content_h - vp_h)
+        max_scroll_y = /math/max (F32 1.0) (content_h - vp_h)
         ratio = /math/clamp (vp_h / content_h) (F32 0.1) (F32 1.0)
-        thumb_h = /math/max (F32 20.0) (vp_h * ratio)
+        thumb_h = /math/min vp_h (/math/max (F32 20.0) (vp_h * ratio))
         track_travel = /math/max (F32 1.0) (vp_h - thumb_h)
-        thumb_y = /math/clamp (inter.scroll_offset[1] / max_scroll) (F32 0.0) (F32 1.0) * track_travel
 
-        sb_id = core/ElementId.mixKey inter.id 0x5343_524F_4C4C_4252
-        st = local core/readState ScrollDragState sb_id ScrollDragState{}
+        ;; Apply active drag before emitting the thumb so thumb position never lags by a frame.
+        thumb_prev = core/Ui.queryInteraction sb_id
+        if thumb_prev.pressed or thumb_prev.dragging.
+            unless st.dragging_y.
+                st.dragging_y <- true
+                st.grab_offset_y <- fi.pointer_y
+                st.start_scroll_y <- cur_sy
+            delta_y = fi.pointer_y - st.grab_offset_y
+            cur_sy <- /math/clamp (st.start_scroll_y + (delta_y / track_travel) * max_scroll_y) (F32 0.0) max_scroll_y
+            core/Ui.setScrollOffset inter.id cur_sx cur_sy
+            core/Ui.setCursor .grabbing
+        else
+            st.dragging_y <- false
 
-        thumb_inter = core/floatingBox core/BoxDesc{
+        thumb_y = /math/clamp (cur_sy / max_scroll_y) (F32 0.0) (F32 1.0) * track_travel
+        inset_x: F32 = if is_rtl. 2.0 else -2.0
+        _ = core/floatingBox {
             .id_raw = sb_id
             .class = core/class_scrollbar_thumb
             .sizing = core/fixed2 desc.scrollbar_width thumb_h
             .interactive = true
             .cursor = .grab
-        } core/FloatingDesc{
+        } {
             .attach_to = .element inter.id
             .target_anchor = .top_end
             .element_anchor = .top_end
-            .offset = [-2.0, thumb_y]
+            .offset = [inset_x, rstyle.padding.block_start + thumb_y]
             .pointer_mode = .capture
             .collision = .none
+            .clip_to = .attached_parent
             .z_index = 10
         }. fun (). ()
+    else
+        st.dragging_y <- false
 
-        fi = local core/Ui.frameInput ()
-        if thumb_inter.pressed or thumb_inter.dragging.
-            unless st.dragging.
-                st.dragging <- true
-                st.grab_offset_y <- fi.pointer_y
-                st.start_scroll_y <- inter.scroll_offset[1]
-            delta_y = fi.pointer_y - st.grab_offset_y
-            next_scroll = /math/clamp (st.start_scroll_y + (delta_y / track_travel) * max_scroll) (F32 0.0) max_scroll
-            core/Ui.setScrollOffset inter.id inter.scroll_offset[0] next_scroll
+    ;; Horizontal scrollbar overlay when `scroll_x` is enabled and content overflows horizontally.
+    vp_w = /math/max (F32 0.0) (inter.rect.w - pad_x)
+    if desc.show_scrollbar and desc.scroll_x and vp_w > 1.0 and inter.content_size[0] > vp_w + 0.5.
+        content_w = inter.content_size[0]
+        max_scroll_x = /math/max (F32 1.0) (content_w - vp_w)
+        ratio_x = /math/clamp (vp_w / content_w) (F32 0.1) (F32 1.0)
+        thumb_w = /math/min vp_w (/math/max (F32 20.0) (vp_w * ratio_x))
+        track_travel_x = /math/max (F32 1.0) (vp_w - thumb_w)
+
+        sbx_id = core/ElementId.mixKey inter.id 0x5343_524F_4C4C_4258
+        thumb_x_prev = core/Ui.queryInteraction sbx_id
+        if thumb_x_prev.pressed or thumb_x_prev.dragging.
+            unless st.dragging_x.
+                st.dragging_x <- true
+                st.grab_offset_x <- fi.pointer_x
+                st.start_scroll_x <- cur_sx
+            delta_x = if is_rtl. st.grab_offset_x - fi.pointer_x else fi.pointer_x - st.grab_offset_x
+            cur_sx <- /math/clamp (st.start_scroll_x + (delta_x / track_travel_x) * max_scroll_x) (F32 0.0) max_scroll_x
+            core/Ui.setScrollOffset inter.id cur_sx cur_sy
             core/Ui.setCursor .grabbing
         else
-            st.dragging <- false
-        core/writeState ScrollDragState sb_id st
+            st.dragging_x <- false
 
+        thumb_x = /math/clamp (cur_sx / max_scroll_x) (F32 0.0) (F32 1.0) * track_travel_x
+        off_x = if is_rtl. -(rstyle.padding.inline_start + thumb_x) else rstyle.padding.inline_start + thumb_x
+        _ = core/floatingBox {
+            .id_raw = sbx_id
+            .class = core/class_scrollbar_thumb
+            .sizing = core/fixed2 thumb_w desc.scrollbar_width
+            .interactive = true
+            .cursor = .grab
+        } {
+            .attach_to = .element inter.id
+            .target_anchor = .bottom_start
+            .element_anchor = .bottom_start
+            .offset = [off_x, -2.0]
+            .pointer_mode = .capture
+            .collision = .none
+            .clip_to = .attached_parent
+            .z_index = 10
+        }. fun (). ()
+    else
+        st.dragging_x <- false
+
+    core/writeState ScrollDragState sb_id st
     inter
 
 ;;; Configuration descriptor for `tabBar`.
 public TabBarDesc = struct {
     ;;; Optional static string label ID.
     .id: opt ptr 'Constant slice U8 = null
+    ;;; Optional explicit pre-hashed ID.
+    .id_raw: opt core/ElementId = null
     ;;; Sizing policy for the tab bar header row.
     .sizing: core/Sizing = core/growW ()
     ;;; Optional local style override for the tab strip container.
     .style: core/StylePatch = core/StylePatch.empty
+    ;;; Disabled flag blocking tab switching.
+    .disabled: Bool = false
 }
 
-;;; Render a focusable horizontal tab strip supporting mouse clicks and `Left`/`Right` arrow navigation.
+;;; Render a focusable horizontal tab strip supporting mouse clicks and `Left`/`Right`/`Home`/`End` navigation.
 public tabBar = fun
     labels: ptr $Rl slice (ptr $Rs slice U8)
     active_idx: ptr $Ra USize
     desc: TabBarDesc
--> Bool with [core/Ui, /mem/Read Rl, /mem/Read Rs, /mem/ReadWrite Ra].
+-> controls/ChangeResult with [core/Ui, /mem/Read Rl, /mem/Read Rs, /mem/ReadWrite Ra].
     changed = local false
     n = labels.len
-    when n == 0. return false
+    when n == 0. return controls/ChangeResult{}
     cur = local /math/min active_idx.* (n - 1)
     is_rtl = core/Ui.currentDirection () == .rtl
     fi = local core/Ui.frameInput ()
 
-    _ = core/Ui.openBox core/BoxDesc{
+    bar_id = core/Ui.openBox {
         .id = desc.id
+        .id_raw = desc.id_raw
         .sizing = desc.sizing
         .style = desc.style
         .layout = .row
         .align_items = .center
+        .disabled = desc.disabled
     }
+    bar_inter = core/Ui.queryInteraction bar_id
     do
         defer core/Ui.closeBox ()
+
+        ;; Pre-evaluate tab click/keyboard transitions before opening tab boxes so only one tab renders `.selected`
+        ;; and keyboard focus moves immediately with arrow/Home/End navigation.
+        next_cur = local cur
+        move_focus_to = local (opt USize) null
+        unless desc.disabled.
+            next_key = if is_rtl. core/key_left else core/key_right
+            prev_key = if is_rtl. core/key_right else core/key_left
+            i = local USize 0
+            while i < n.
+                tab_id = core/ElementId.mixKey bar_id (U64 i)
+                ti = core/Ui.queryInteraction tab_id
+                when ti.clicked and i != next_cur.
+                    next_cur <- i
+                    changed <- true
+                when ti.focused.
+                    if fi.keyPressed next_key.
+                        next_cur <- if cur + 1 < n. cur + 1 else USize 0
+                        move_focus_to <- next_cur
+                        changed <- true
+                    else if fi.keyPressed prev_key.
+                        next_cur <- if cur > 0. cur - 1 else n - 1
+                        move_focus_to <- next_cur
+                        changed <- true
+                    else if fi.keyPressed core/key_home and cur != 0.
+                        next_cur <- 0
+                        move_focus_to <- USize 0
+                        changed <- true
+                    else if fi.keyPressed core/key_end and cur != n - 1.
+                        next_cur <- n - 1
+                        move_focus_to <- n - 1
+                        changed <- true
+                    else if (fi.keyPressed core/key_enter or fi.keyPressed core/key_space) and i != next_cur.
+                        next_cur <- i
+                        changed <- true
+                    else
+                        ()
+                i <- i + 1
+
+        when move_focus_to is val fi_idx.
+            core/Ui.requestFocus (core/ElementId.mixKey bar_id (U64 fi_idx)) true
+        cur <- next_cur
+
         i = local USize 0
         while i < n.
-            idx = i
-            is_sel = idx == cur
-            core/Ui.pushIdScope (U64 idx)
-            do
-                defer core/Ui.popIdScope ()
-                tab_id = core/Ui.openBox core/BoxDesc{
-                    .class = core/class_tab
-                    .interactive = true
-                    .focusable = true
-                    .selected = is_sel
-                    .cursor = .pointer
-                }
-                do
-                    defer core/Ui.closeBox ()
-                    _ = core/text labels[idx] core/SpanDesc{ .wrap = false }
-                ti = core/Ui.queryInteraction tab_id
-
-                when ti.clicked and idx != cur.
-                    cur <- idx
-                    changed <- true
-
-                when ti.focused.
-                    next_key = if is_rtl. core/key_left else core/key_right
-                    prev_key = if is_rtl. core/key_right else core/key_left
-                    when fi.keyPressed next_key.
-                        cur <- if cur + 1 < n. cur + 1 else USize 0
-                        changed <- true
-                    when fi.keyPressed prev_key.
-                        cur <- if cur > 0. cur - 1 else n - 1
-                        changed <- true
-                    when fi.keyPressed core/key_enter or fi.keyPressed core/key_space.
-                        when idx != cur.
-                            cur <- idx
-                            changed <- true
+            tab_id = core/ElementId.mixKey bar_id (U64 i)
+            core/box {
+                .id_raw = tab_id
+                .class = core/class_tab
+                .interactive = true
+                .focusable = true
+                .selected = i == cur
+                .disabled = desc.disabled
+                .cursor = if desc.disabled. .not_allowed else .pointer
+            }. fun ().
+                core/text labels[i] { .wrap = false }
             i <- i + 1
 
     when changed.
         active_idx.* <- cur
-    changed
+    controls/ChangeResult{ .changed = changed, .interaction = bar_inter }

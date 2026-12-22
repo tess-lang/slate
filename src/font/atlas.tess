@@ -111,6 +111,20 @@ public GlyphAtlas = fun R: Region -> Type. newtype struct {
         self.skyline.deinit ()
         self.entries.deinit ()
 
+    ;;; Reset all cached glyphs and skyline shelves in place while retaining current texture dimensions.
+    clear = fun self: ptr $Rs Self -> ()
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            px = self.pixels.slice ()
+            i = local USize 0
+            while i < px.len.
+                px[i] <- 0
+                i <- i + 1
+            self.entries.clear ()
+            self.skyline.clear ()
+            self.skyline.append SkylineNode{ .x = 1, .y = 1, .w = self.width - 2 }
+            self.generation <- self.generation + 1
+            self.dirty_rect <- RectU32{ .x = 0, .y = 0, .w = self.width, .h = self.height }
+
     ;;; Look up an already-cached glyph entry by `key`.
     get = fun self: ptr $Rs Self, key: GlyphKey -> opt AtlasEntry with [/mem/Read Rs, /mem/Read R].
         self.entries.get key
@@ -262,8 +276,13 @@ public GlyphAtlas = fun R: Region -> Type. newtype struct {
                     col <- col + 1
                 row <- row + 1
 
+            ;; Reserve skyline growth before swapping `pixels` so an OOM unwind cannot double-free `new_px`.
+            when new_w > old_w.
+                self.skyline.ensureCapacity (self.skyline.len () + 1)
+
             self.pixels.deinit ()
             self.pixels <- new_px
+            new_px <- (/mem/ArrayList R U8).empty
             when new_w > old_w.
                 self.skyline.append SkylineNode{ .x = old_w - 1, .y = 1, .w = new_w - old_w }
             self.width <- new_w
@@ -298,6 +317,10 @@ public GlyphAtlas = fun R: Region -> Type. newtype struct {
             }
             self.entries.put key entry
             return entry
+
+        ;; Verify source buffer size and reject glyphs that can never fit inside `max_size`.
+        when src_pixels.len < USize w * USize h. return null
+        when w + 2 > self.max_size or h + 2 > self.max_size. return null
 
         ;; Reserve 1px right/bottom gutter to prevent bilinear texture bleed.
         req_w = w + 1

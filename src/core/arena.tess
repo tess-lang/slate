@@ -122,8 +122,12 @@ public LayoutNode = struct {
     .scroll_y: F32 = 0.0
     ;;; Pass 6 final screen-space bounding box.
     .rect: t/Rect = t/Rect.zero
-    ;;; Pass 6 active intersected clip rectangle.
+    ;;; Pass 6 active clip rectangle inherited from ancestors.
     .clip_rect: t/Rect = t/Rect.zero
+    ;;; Pass 6 inner clip rectangle after applying this node's own `clip`/`scroll` axes.
+    .inner_clip_rect: t/Rect = t/Rect.zero
+    ;;; Guard preventing inline-block subtrees from running Pass 3 twice.
+    .pass3_done: Bool = false
 }
 
 ;;; Kind of inline item accumulated inside an `.inline_flow` or `.text` paragraph.
@@ -356,10 +360,20 @@ public FloatingRoot = struct {
     .node_idx: U32 = no_idx
     ;;; Parent `LayoutNode` index where this floating element was declared.
     .parent_node: U32 = no_idx
+    ;;; Nearest enclosing floating root's original `decl_order` (`no_idx` if rooted in normal flow).
+    .parent_floating_orig: U32 = no_idx
     ;;; Full floating attachment, collision, and modal configuration.
     .desc: t/FloatingDesc = t/FloatingDesc{}
-    ;;; Declaration order tie-breaker for equal `z_index`.
+    ;;; Declaration order tie-breaker for equal `z_index` (equals index in unsorted `floating_roots`).
     .decl_order: U32 = 0
+}
+
+;;; Parent link between a nested floating root and its enclosing floating root (persisted for hit-testing).
+public FloatParentLink = struct {
+    ;;; Child floating root element ID.
+    .id: t/ElementId = t/ElementId.none
+    ;;; Enclosing ancestor floating root element ID (`ElementId.none` if top-level).
+    .parent_id: t/ElementId = t/ElementId.none
 }
 
 ;;; Reusable zero-churn per-frame arena holding all layout, inline, and command pools.
@@ -404,6 +418,12 @@ public FrameArena = fun R: Region -> Type. newtype struct {
     .flex_line_children: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
     ;;; Detached floating roots declared during the frame.
     .floating_roots: /mem/ArrayList R FloatingRoot = (/mem/ArrayList R FloatingRoot).empty
+    ;;; Unsorted copy of `floating_roots` indexed by `decl_order` for stacking-context ancestor lookup.
+    .floating_orig: /mem/ArrayList R FloatingRoot = (/mem/ArrayList R FloatingRoot).empty
+    ;;; Parent-child ID links between nested floating roots built during Pass 6.
+    .float_parents: /mem/ArrayList R FloatParentLink = (/mem/ArrayList R FloatParentLink).empty
+    ;;; Topmost active modal or overlay element IDs for `Escape` routing.
+    .escape_targets: /mem/ArrayList R t/ElementId = (/mem/ArrayList R t/ElementId).empty
     ;;; Pass 6 painter-ordered `RenderCommand` stream.
     .commands: /mem/ArrayList R cmds/RenderCommand = (/mem/ArrayList R cmds/RenderCommand).empty
     ;;; Pass 6 z-ordered hit-test entries built for the next frame.
@@ -492,6 +512,8 @@ public FrameArena = fun R: Region -> Type. newtype struct {
             nd.scroll_y <- 0.0
             nd.rect <- t/Rect.zero
             nd.clip_rect <- t/Rect.zero
+            nd.inner_clip_rect <- t/Rect.zero
+            nd.pass3_done <- false
             { .idx = idx, .node = nd }
 
     ;;; Clear all per-frame pool lengths to `0` while retaining heap capacity.
@@ -516,6 +538,9 @@ public FrameArena = fun R: Region -> Type. newtype struct {
         self.flex_lines.clear ()
         self.flex_line_children.clear ()
         self.floating_roots.clear ()
+        self.floating_orig.clear ()
+        self.float_parents.clear ()
+        self.escape_targets.clear ()
         self.commands.clear ()
         self.hit_entries.clear ()
         self.focus_ring.clear ()
@@ -553,6 +578,9 @@ public FrameArena = fun R: Region -> Type. newtype struct {
         self.flex_lines.deinit ()
         self.flex_line_children.deinit ()
         self.floating_roots.deinit ()
+        self.floating_orig.deinit ()
+        self.float_parents.deinit ()
+        self.escape_targets.deinit ()
         self.commands.deinit ()
         self.hit_entries.deinit ()
         self.focus_ring.deinit ()

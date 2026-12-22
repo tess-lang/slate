@@ -5,6 +5,7 @@ public containers = ~/widgets/containers
 public text_input = ~/widgets/text_input
 public overlays = ~/widgets/overlays
 
+public ChangeResult = ~/widgets/controls/ChangeResult
 public LabelDesc = ~/widgets/controls/LabelDesc
 public label = ~/widgets/controls/label
 public richText = ~/widgets/controls/richText

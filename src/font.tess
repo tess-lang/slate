@@ -1,6 +1,7 @@
 ;;; Public `/slate/font` facade for pure-Tess font parsing, rasterization, and glyph atlases.
 
 public ttf = ~/font/ttf
+public cff = ~/font/cff
 public raster = ~/font/raster
 public atlas = ~/font/atlas
 public baked = ~/font/baked

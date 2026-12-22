@@ -8,6 +8,8 @@ controls = ~/widgets/controls
 public TooltipDesc = struct {
     ;;; Hover delay in seconds before displaying the tooltip (`0.0` shows immediately).
     .delay_sec: F32 = 0.35
+    ;;; Maximum tooltip width before wrapping text.
+    .max_width: F32 = 320.0
     ;;; Anchor point on the target element.
     .target_anchor: core/AttachPoint = .bottom_center
     ;;; Anchor point on the tooltip box.
@@ -24,7 +26,7 @@ private TooltipState = struct {
     .hover_time: F32 = 0.0
 }
 
-;;; Display a non-capturing floating tooltip attached to `target` after hovering for `delay_sec`.
+;;; Display a non-capturing floating tooltip attached to `target` on hover (after `delay_sec`) or keyboard focus.
 public tooltip = fun
     target: core/Interaction
     text: ptr $R slice U8
@@ -33,18 +35,20 @@ public tooltip = fun
     tt_id = core/ElementId.mixKey target.id 0x544F_4F4C_5449_5000
     st = local core/readState TooltipState tt_id TooltipState{}
     fi = local core/Ui.frameInput ()
-    if target.hovered.
+    active_hover = target.hovered and not target.pressed
+    if active_hover.
         st.hover_time <- st.hover_time + fi.dt
     else
         st.hover_time <- 0.0
     core/writeState TooltipState tt_id st
 
-    visible = target.hovered and st.hover_time >= desc.delay_sec
+    visible = (active_hover and st.hover_time >= desc.delay_sec) or target.focus_via_keyboard
     when visible.
-        _ = core/floatingBox core/BoxDesc{
+        core/floatingBox {
             .id_raw = tt_id
             .class = desc.class
-        } core/FloatingDesc{
+            .sizing = { .width = core/fitMax desc.max_width, .height = core/fit () }
+        } {
             .attach_to = .element target.id
             .target_anchor = desc.target_anchor
             .element_anchor = desc.element_anchor
@@ -53,7 +57,7 @@ public tooltip = fun
             .collision = .flip_and_clamp
             .z_index = desc.z_index
         }. fun ().
-            _ = core/text text core/SpanDesc{ .wrap = false }
+            core/text text { .wrap = true }
     visible
 
 ;;; Configuration descriptor for `popover`.
@@ -84,6 +88,8 @@ public PopoverDesc = struct {
 
 private PopoverState = struct {
     .was_open: Bool = false
+    .prev_focus: core/ElementId = core/ElementId.none
+    .closed_by_trigger_press: Bool = false
 }
 
 ;;; Render a floating capturing popover anchored to `anchor_id`, mutating `open` on dismissal.
@@ -91,30 +97,52 @@ public popover = fun
     anchor_id: core/ElementId
     open: ptr $Ro Bool
     desc: PopoverDesc
-    body: fun () -> () with [core/Ui, ...$Rest]
+    body: fun () -> $O with [core/Ui, ...$Rest]
 -> Bool with [core/Ui, /mem/ReadWrite Ro, ...Rest].
-    pop_id = desc.id_raw orelse core/ElementId.mixKey anchor_id 0x504F_504F_5645_5200
+    pop_id = match desc.id_raw.
+        val rid => rid
+        null => match desc.id.
+            val lbl => core/ElementId.mixLabel anchor_id lbl 0x504F_5000
+            null => core/ElementId.mixKey anchor_id 0x504F_504F_5645_5200
     st = local core/readState PopoverState pop_id PopoverState{}
+    anchor_inter = core/Ui.queryInteraction anchor_id
+
+    ;; If clicking the trigger button closed the popover on pointer-down, swallow its subsequent release click
+    ;; so the caller's `open <- not open` doesn't immediately re-open the popover on mouse-up.
+    when st.closed_by_trigger_press.
+        if open.* and anchor_inter.clicked.
+            open.* <- false
+            st.closed_by_trigger_press <- false
+            core/writeState PopoverState pop_id st
+            return false
+        else when not anchor_inter.pressed.
+            st.closed_by_trigger_press <- false
+
     unless open.*.
         when st.was_open.
             st.was_open <- false
+            when st.prev_focus.isValid ().
+                core/Ui.requestFocus st.prev_focus false
+            st.prev_focus <- core/ElementId.none
             core/writeState PopoverState pop_id st
         return false
 
-    fi = local core/Ui.frameInput ()
-    when st.was_open and desc.dismiss_on_escape and fi.keyPressed core/key_escape.
+    just_opened = not st.was_open
+    when st.was_open and desc.dismiss_on_escape and core/Ui.consumeEscape pop_id.
         open.* <- false
         st.was_open <- false
+        restore = if st.prev_focus.isValid (). st.prev_focus else anchor_id
+        st.prev_focus <- core/ElementId.none
         core/writeState PopoverState pop_id st
-        core/Ui.requestFocus anchor_id
+        core/Ui.requestFocus restore true
         return false
 
-    unless st.was_open.
+    when just_opened.
         st.was_open <- true
-        core/Ui.requestFocus pop_id
+        st.prev_focus <- core/Ui.focusedId ()
+        core/Ui.requestFocus pop_id false
 
-    inter = core/floatingBox core/BoxDesc{
-        .id = desc.id
+    inter = core/floatingBox {
         .id_raw = pop_id
         .class = desc.class
         .style = desc.style
@@ -122,7 +150,7 @@ public popover = fun
         .layout = .col
         .interactive = true
         .focusable = true
-    } core/FloatingDesc{
+    } {
         .attach_to = .element anchor_id
         .target_anchor = desc.target_anchor
         .element_anchor = desc.element_anchor
@@ -132,9 +160,12 @@ public popover = fun
         .z_index = desc.z_index
     } body
 
-    when desc.dismiss_on_outside and inter.outside_clicked.
+    when not just_opened and desc.dismiss_on_outside and inter.outside_clicked.
         open.* <- false
         st.was_open <- false
+        st.prev_focus <- core/ElementId.none
+        when anchor_inter.pressed.
+            st.closed_by_trigger_press <- true
     core/writeState PopoverState pop_id st
     open.*
 
@@ -144,8 +175,14 @@ public DropdownDesc = struct {
     .id: opt ptr 'Constant slice U8 = null
     ;;; Optional explicit pre-hashed ID.
     .id_raw: opt core/ElementId = null
+    ;;; Semantic style class for the trigger button.
+    .class: core/StyleClassId = core/class_button
+    ;;; Optional local style overrides for the trigger button.
+    .style: core/StylePatch = core/StylePatch.empty
     ;;; Sizing policy for the trigger button.
-    .sizing: core/Sizing = core/Sizing{ .width = core/fitMin 140.0, .height = core/fit () }
+    .sizing: core/Sizing = { .width = core/fitMin 140.0, .height = core/fit () }
+    ;;; Maximum menu height before scrolling activates.
+    .max_menu_height: F32 = 260.0
     ;;; Floating z-index for the menu popup (defaults to `140`).
     .z_index: I16 = 140
     ;;; Disabled flag.
@@ -163,21 +200,43 @@ public dropdown = fun
     items: ptr $Ri slice (ptr $Rs slice U8)
     selected: ptr $Ra USize
     desc: DropdownDesc
--> Bool with [core/Ui, /mem/Read Ri, /mem/Read Rs, /mem/ReadWrite Ra].
-    when items.len == 0. return false
+-> controls/ChangeResult with [core/Ui, /mem/Read Ri, /mem/Read Rs, /mem/ReadWrite Ra].
+    when items.len == 0. return controls/ChangeResult{}
     cur_sel = /math/min selected.* (items.len - 1)
-    trig = controls/button items[cur_sel] controls/ButtonDesc{
+    trig = core/boxInteract {
         .id = desc.id
         .id_raw = desc.id_raw
+        .class = desc.class
+        .style = desc.style
         .sizing = desc.sizing
+        .layout = .row
+        .justify = .space_between
+        .align_items = .center
+        .interactive = true
+        .focusable = true
         .disabled = desc.disabled
-    }
+        .cursor = if desc.disabled. .not_allowed else .pointer
+    }. fun ().
+        core/text items[cur_sel] { .wrap = false }
+        core/text "v" { .class = core/class_caption, .wrap = false }
 
     st_id = core/ElementId.mixKey trig.id 0x4452_4F50_444F_574E
     menu_id = core/ElementId.mixKey trig.id 0x4D45_4E55_504F_5000
     st = local core/readState DropdownState st_id DropdownState{ .highlighted = /instr/castWrap U32 cur_sel }
+    fi = local core/Ui.frameInput ()
     just_opened = local false
-    when trig.clicked and not desc.disabled.
+
+    ;; Clear stale open/suppress states when disabled or when pointer releases away from trigger.
+    when desc.disabled.
+        st.open <- false
+        st.suppress_click <- false
+    when st.suppress_click and fi.isMouseReleased core/mouse_left and not trig.clicked.
+        st.suppress_click <- false
+
+    trig_activate = trig.clicked
+        or (not desc.disabled and trig.focused and (fi.keyPressed core/key_enter or fi.keyPressed core/key_space or (not st.open and fi.keyPressed core/key_down)))
+
+    when trig_activate and not desc.disabled.
         if st.suppress_click.
             st.suppress_click <- false
         else
@@ -186,33 +245,82 @@ public dropdown = fun
             when st.open.
                 just_opened <- true
                 hl_id = core/ElementId.mixKey menu_id (U64 st.highlighted)
-                core/Ui.requestFocus hl_id
+                core/Ui.requestFocus hl_id true
 
     changed = local false
     when st.open and not desc.disabled.
-        fi = local core/Ui.frameInput ()
+        ;; Stop capturing global keys if Tab moved focus outside the dropdown and its items.
+        cur_foc = core/Ui.focusedId ()
+        focus_in_menu = local cur_foc == trig.id or cur_foc == menu_id or cur_foc == core/ElementId.none
+        unless focus_in_menu.
+            fk = local USize 0
+            while fk < items.len.
+                when cur_foc == core/ElementId.mixKey menu_id (U64 fk).
+                    focus_in_menu <- true
+                    break
+                fk <- fk + 1
+        unless just_opened or focus_in_menu.
+            st.open <- false
+
+    when st.open and not desc.disabled.
+        kb_nav = local false
         unless just_opened.
-            when fi.keyPressed core/key_down.
+            when fi.keyPressedRepeat core/key_down.
                 st.highlighted <- if USize st.highlighted + 1 < items.len. st.highlighted + 1 else U32 0
-                core/Ui.requestFocus (core/ElementId.mixKey menu_id (U64 st.highlighted))
-            when fi.keyPressed core/key_up.
+                core/Ui.requestFocus (core/ElementId.mixKey menu_id (U64 st.highlighted)) true
+                kb_nav <- true
+            when fi.keyPressedRepeat core/key_up.
                 st.highlighted <- if st.highlighted > 0. st.highlighted - 1 else /instr/castWrap U32 (items.len - 1)
-                core/Ui.requestFocus (core/ElementId.mixKey menu_id (U64 st.highlighted))
+                core/Ui.requestFocus (core/ElementId.mixKey menu_id (U64 st.highlighted)) true
+                kb_nav <- true
+            when fi.keyPressed core/key_home.
+                st.highlighted <- 0
+                core/Ui.requestFocus (core/ElementId.mixKey menu_id 0) true
+                kb_nav <- true
+            when fi.keyPressed core/key_end.
+                st.highlighted <- /instr/castWrap U32 (items.len - 1)
+                core/Ui.requestFocus (core/ElementId.mixKey menu_id (U64 st.highlighted)) true
+                kb_nav <- true
             when fi.keyPressed core/key_enter or fi.keyPressed core/key_space.
                 hi_idx = /math/min (USize st.highlighted) (items.len - 1)
                 when hi_idx != cur_sel.
                     selected.* <- hi_idx
                     changed <- true
                 st.open <- false
-                core/Ui.requestFocus trig.id
+                core/Ui.requestFocus trig.id true
 
         when st.open.
+            ;; Reconcile hover vs keyboard focus BEFORE emitting options so highlight and focus never fight or flicker.
+            unless kb_nav or just_opened.
+                ptr_moved = core/Ui.pointerMoved ()
+                hovered_opt = local (opt USize) null
+                when ptr_moved.
+                    hi = local USize 0
+                    while hi < items.len.
+                        when (core/Ui.queryInteraction (core/ElementId.mixKey menu_id (U64 hi))).hovered.
+                            hovered_opt <- hi
+                            break
+                        hi <- hi + 1
+                if hovered_opt is val h_idx.
+                    st.highlighted <- /instr/castWrap U32 h_idx
+                    core/Ui.requestFocus (core/ElementId.mixKey menu_id (U64 h_idx)) false
+                else
+                    ;; Sync highlight if Tab/Shift+Tab moved focus onto another option.
+                    foc_now = core/Ui.focusedId ()
+                    fi_k = local USize 0
+                    while fi_k < items.len.
+                        when foc_now == core/ElementId.mixKey menu_id (U64 fi_k).
+                            st.highlighted <- /instr/castWrap U32 fi_k
+                            break
+                        fi_k <- fi_k + 1
+
             menu_min_w = /math/max trig.rect.w (F32 140.0)
-            m_id = core/Ui.openBox core/BoxDesc{
+            m_id = core/Ui.openBox {
                 .id_raw = menu_id
                 .class = core/class_popover
-                .sizing = core/sizing (core/fitMin menu_min_w) (core/fit ())
+                .sizing = core/sizing (core/fitMin menu_min_w) (core/fitMax desc.max_menu_height)
                 .layout = .col
+                .clip = { .clip_x = true, .clip_y = true, .scroll_y = true }
                 .interactive = true
                 .floating = core/FloatingDesc{
                     .attach_to = .element trig.id
@@ -231,7 +339,7 @@ public dropdown = fun
                     idx = i
                     opt_id = core/ElementId.mixKey menu_id (U64 idx)
                     is_hl = idx == USize st.highlighted
-                    item_id = core/Ui.openBox core/BoxDesc{
+                    item_inter = core/boxInteract {
                         .id_raw = opt_id
                         .class = core/class_dropdown_item
                         .sizing = core/growW ()
@@ -239,32 +347,27 @@ public dropdown = fun
                         .focusable = true
                         .selected = is_hl
                         .cursor = .pointer
-                    }
-                    do
-                        defer core/Ui.closeBox ()
-                        _ = core/text items[idx] core/SpanDesc{ .wrap = false }
-                    item_inter = core/Ui.queryInteraction item_id
-                    when item_inter.hovered or item_inter.focused.
-                        st.highlighted <- /instr/castWrap U32 idx
+                    }. fun ().
+                        core/text items[idx] { .wrap = false }
                     when item_inter.clicked.
                         when idx != cur_sel.
                             selected.* <- idx
                             changed <- true
                         st.open <- false
-                        core/Ui.requestFocus trig.id
+                        core/Ui.requestFocus trig.id false
                     i <- i + 1
             menu_inter = core/Ui.queryInteraction m_id
 
-            if not just_opened and fi.keyPressed core/key_escape.
+            if not just_opened and core/Ui.consumeEscape menu_id.
                 st.open <- false
-                core/Ui.requestFocus trig.id
+                core/Ui.requestFocus trig.id true
             else when not just_opened and menu_inter.outside_clicked.
                 st.open <- false
                 when trig.pressed.
                     st.suppress_click <- true
 
     core/writeState DropdownState st_id st
-    changed
+    controls/ChangeResult{ .changed = changed, .interaction = trig }
 
 ;;; Configuration descriptor for `modal`.
 public ModalDesc = struct {
@@ -277,7 +380,7 @@ public ModalDesc = struct {
     ;;; Optional local style override.
     .style: core/StylePatch = core/StylePatch.empty
     ;;; Sizing policy (defaults to constrained width up to 480px).
-    .sizing: core/Sizing = core/Sizing{ .width = core/fitRange 280.0 480.0, .height = core/fit () }
+    .sizing: core/Sizing = { .width = core/fitRange 280.0 480.0, .height = core/fit () }
     ;;; Full-viewport backdrop dim color.
     .backdrop_color: opt core/Color = core/rgba 0.0 0.0 0.0 0.55
     ;;; Floating z-index (defaults to `300`).
@@ -290,44 +393,58 @@ public ModalDesc = struct {
 
 private ModalState = struct {
     .was_open: Bool = false
+    .prev_focus: core/ElementId = core/ElementId.none
 }
 
-;;; Render a centered modal dialog with backdrop dim, focus trapping, and Escape/backdrop dismissal.
+;;; Render a centered modal dialog with backdrop dim, focus trapping, focus restoration, and Escape/backdrop dismissal.
 public modal = fun
     open: ptr $Ro Bool
     desc: ModalDesc
-    body: fun () -> () with [core/Ui, ...$Rest]
+    body: fun () -> $O with [core/Ui, ...$Rest]
 -> Bool with [core/Ui, /mem/ReadWrite Ro, ...Rest].
-    modal_id = desc.id_raw orelse core/ElementId.global "slate_modal_dialog"
+    modal_id = match desc.id_raw.
+        val rid => rid
+        null => match desc.id.
+            val lbl => core/ElementId.global lbl
+            null => core/ElementId.global "slate_modal_dialog"
     st = local core/readState ModalState modal_id ModalState{}
     unless open.*.
         when st.was_open.
             st.was_open <- false
+            if st.prev_focus.isValid ().
+                core/Ui.requestFocus st.prev_focus false
+            else
+                core/Ui.releaseFocus ()
+            st.prev_focus <- core/ElementId.none
             core/writeState ModalState modal_id st
         return false
 
-    fi = local core/Ui.frameInput ()
-    when st.was_open and desc.dismiss_on_escape and fi.keyPressed core/key_escape.
+    just_opened = not st.was_open
+    when st.was_open and desc.dismiss_on_escape and core/Ui.consumeEscape modal_id.
         open.* <- false
         st.was_open <- false
+        if st.prev_focus.isValid ().
+            core/Ui.requestFocus st.prev_focus true
+        else
+            core/Ui.releaseFocus ()
+        st.prev_focus <- core/ElementId.none
         core/writeState ModalState modal_id st
-        core/Ui.releaseFocus ()
         return false
 
-    unless st.was_open.
+    when just_opened.
         st.was_open <- true
-        core/Ui.requestFocus modal_id
+        st.prev_focus <- core/Ui.focusedId ()
+        core/Ui.releaseFocus ()
 
-    inter = core/floatingBox core/BoxDesc{
-        .id = desc.id
+    inter = core/floatingBox {
         .id_raw = modal_id
         .class = desc.class
         .style = desc.style
         .sizing = desc.sizing
         .layout = .col
         .interactive = true
-        .focusable = true
-    } core/FloatingDesc{
+        .focusable = false
+    } {
         .attach_to = .root
         .target_anchor = .center
         .element_anchor = .center
@@ -338,9 +455,13 @@ public modal = fun
         .backdrop_color = desc.backdrop_color
     } body
 
-    when desc.dismiss_on_backdrop and inter.outside_clicked.
+    when not just_opened and desc.dismiss_on_backdrop and inter.outside_clicked.
         open.* <- false
         st.was_open <- false
-        core/Ui.releaseFocus ()
+        if st.prev_focus.isValid ().
+            core/Ui.requestFocus st.prev_focus false
+        else
+            core/Ui.releaseFocus ()
+        st.prev_focus <- core/ElementId.none
     core/writeState ModalState modal_id st
     open.*

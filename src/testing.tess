@@ -17,7 +17,7 @@ public MonospaceShaper = newtype struct {
     ;;; Extra recommended line gap in logical pixels.
     .line_gap: F32 = 0.0
     ;;; When `true`, collapses ASCII `"fi"` into a single `unsafe_to_break` ligature glyph (`gid = 0xF001`)
-    ;;; and applies a synthetic joining width change across `"ab"` to exercise Pass 3 boundary re-shaping.
+    ;;; and applies a synthetic joining width change across `"xy"` to exercise Pass 3 boundary re-shaping.
     .synthetic_ligatures: Bool = false
     ;;; Counter incremented every time `shapeRun` is invoked (useful for verifying boundary re-shapes).
     .shape_calls: U32 = 0
@@ -157,11 +157,13 @@ public TestHarness = fun R: Region -> Type. newtype struct {
     ;;; Run one complete UI frame with the current `input`, validate scissor/glyph invariants, and reset edge queues.
     public step = fun
         self: ptr $Rs Self
-        body: fun () -> () with [core/Ui, ...$Rest]
+        body: fun () -> $O with [core/Ui, ...$Rest]
     -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...Rest].
         dt = self.input.dt
         self.shaper.run (fun (). do
-            _ = self.ctx.runFrame @self.input body
+            cmd_sl = self.ctx.runFrame @self.input body
+            ok = cmds/validateCommandStream cmd_sl (self.ctx.shapedGlyphs ()).len
+            /ctrl/assert 'InvalidCommandStream ok. "RenderCommand stream failed scissor/glyph invariant validation"
             ()
         )
         self.input.nextFrame dt
@@ -171,7 +173,7 @@ public TestHarness = fun R: Region -> Type. newtype struct {
         self: ptr $Rs Self
         x: F32
         y: F32
-        body: fun () -> () with [core/Ui, ...$Rest]
+        body: fun () -> $O with [core/Ui, ...$Rest]
     -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...Rest].
         self.input.setPointer x y
         self.step body
@@ -181,7 +183,7 @@ public TestHarness = fun R: Region -> Type. newtype struct {
         self: ptr $Rs Self
         x: F32
         y: F32
-        body: fun () -> () with [core/Ui, ...$Rest]
+        body: fun () -> $O with [core/Ui, ...$Rest]
     -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...Rest].
         self.input.setPointer x y
         self.input.pressMouse inp/mouse_left
@@ -194,7 +196,7 @@ public TestHarness = fun R: Region -> Type. newtype struct {
         self: ptr $Rs Self
         key: inp/KeyCode
         mods: inp/Modifiers
-        body: fun () -> () with [core/Ui, ...$Rest]
+        body: fun () -> $O with [core/Ui, ...$Rest]
     -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...Rest].
         self.input.pushKey key true false mods
         self.step body
@@ -203,7 +205,7 @@ public TestHarness = fun R: Region -> Type. newtype struct {
     public typeUtf8 = fun
         self: ptr $Rs Self
         text: ptr $Rt slice U8
-        body: fun () -> () with [core/Ui, ...$Rest]
+        body: fun () -> $O with [core/Ui, ...$Rest]
     -> () with [
         /mem/ReadWrite Rs
         /mem/ReadWrite R

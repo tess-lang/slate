@@ -202,3 +202,91 @@ test floating_modal_backdrop_outside_click_and_focus_trap = fun () -> () with [
         h.clickAt 5.0 5.0 build
         /testing/expect. saw_outside
         test_drv/expectValidCommands (h.ctx.commands ()) (h.ctx.shapedGlyphs ())
+
+test modal_inside_click_and_nested_floating_escape_stacking = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
+        defer h.deinit ()
+
+        m_btn = core/ElementId.global "m_inner_btn"
+        m_id = core/ElementId.global "m_outer"
+        p_id = core/ElementId.global "m_child_pop"
+        p_btn = core/ElementId.global "m_child_pop_btn"
+
+        inner_clicks = local U32 0
+        pop_clicks = local U32 0
+        outside_clicks = local U32 0
+        pop_open = local true
+        modal_open = local true
+
+        build = fun ().
+            when modal_open.
+                mi = core/floatingBox {
+                    .id_raw = m_id
+                    .sizing = core/fixed2 220.0 160.0
+                    .layout = .col
+                    .style = { .padding = core/pad 12.0, .gap = 8.0 }
+                } {
+                    .attach_to = .root
+                    .target_anchor = .center
+                    .element_anchor = .center
+                    .z_index = 100
+                    .modal = true
+                    .backdrop_color = core/rgba 0.0 0.0 0.0 0.5
+                }. fun ().
+                    bi = core/boxInteract {
+                        .id_raw = m_btn
+                        .sizing = core/fixed2 120.0 30.0
+                        .interactive = true
+                        .focusable = true
+                    }. fun (). ()
+                    when bi.clicked. inner_clicks <- inner_clicks + 1
+
+                    ;; Nested non-modal popup inside the modal with a lower raw `z_index` still
+                    ;; stacks above its parent modal and receives clicks/focus/Escape first!
+                    when pop_open.
+                        core/floatingBox {
+                            .id_raw = p_id
+                            .sizing = core/fixed2 100.0 36.0
+                        } {
+                            .attach_to = .parent
+                            .target_anchor = .bottom_start
+                            .element_anchor = .top_start
+                            .z_index = 10
+                        }. fun ().
+                            pbi = core/boxInteract {
+                                .id_raw = p_btn
+                                .sizing = core/fixed2 100.0 36.0
+                                .interactive = true
+                                .focusable = true
+                            }. fun (). ()
+                            when pbi.clicked. pop_clicks <- pop_clicks + 1
+                        when core/Ui.consumeEscape p_id.
+                            pop_open <- false
+                when mi.outside_clicked. outside_clicks <- outside_clicks + 1
+                when core/Ui.consumeEscape m_id.
+                    modal_open <- false
+
+        h.step build
+        ;; Click inside the nested popup: hits `p_btn`, NOT modal `outside_clicked`!
+        rp = h.rectOf p_btn orelse /ctrl/fail 'Missing "p_btn"
+        h.clickAt (rp.centerX ()) (rp.centerY ()) build
+        /testing/expectEqual (U32 1) pop_clicks
+        /testing/expectEqual (U32 0) outside_clicks
+
+        ;; First Escape closes ONLY the topmost nested popup, keeping the modal open!
+        h.pressKey core/key_escape core/Modifiers.none build
+        /testing/expect. not pop_open and modal_open
+
+        ;; Clicking the button inside the modal fires the button and NEVER triggers `outside_clicked`!
+        rm = h.rectOf m_btn orelse /ctrl/fail 'Missing "m_btn"
+        h.clickAt (rm.centerX ()) (rm.centerY ()) build
+        /testing/expectEqual (U32 1) inner_clicks
+        /testing/expectEqual (U32 0) outside_clicks
+
+        ;; Second Escape closes the modal.
+        h.pressKey core/key_escape core/Modifiers.none build
+        /testing/expect. not modal_open

@@ -199,11 +199,18 @@ private applyPairPos = fun
         rec_sz = vsz1 + vsz2
         rec = sub_off + 16 + (c1 * c2_cnt + c2) * rec_sz
         when rec + rec_sz > data.len. return null
+        changed = local false
         when vfmt1 != 0.
-            applyValueRecord @sl[idx] (readValueRecord data rec vfmt1)
+            vr1 = readValueRecord data rec vfmt1
+            when vr1.x_place != 0 or vr1.y_place != 0 or vr1.x_adv != 0 or vr1.y_adv != 0.
+                applyValueRecord @sl[idx] vr1
+                changed <- true
         when vfmt2 != 0.
-            applyValueRecord @sl[idx2] (readValueRecord data (rec + vsz1) vfmt2)
-        when vfmt1 != 0 or vfmt2 != 0.
+            vr2 = readValueRecord data (rec + vsz1) vfmt2
+            when vr2.x_place != 0 or vr2.y_place != 0 or vr2.x_adv != 0 or vr2.y_adv != 0.
+                applyValueRecord @sl[idx2] vr2
+                changed <- true
+        when changed.
             sb.markUnsafe idx (idx2 + 1)
         if vfmt2 != 0. idx2 + 1 else idx2
     else
@@ -253,11 +260,11 @@ private applyCursivePos = fun
         sl[idx2].x_advance <- entry_anc.x + sl[idx2].x_offset
 
     if rtl_attach.
-        sl[idx].y_offset <- entry_anc.y - exit_anc.y
+        sl[idx].y_offset <- sl[idx].y_offset + (entry_anc.y - exit_anc.y)
         sl[idx].attach_chain <- /instr/castWrap I16 (idx2 - idx)
         sl[idx].attach_type <- buf/attach_cursive
     else
-        sl[idx2].y_offset <- exit_anc.y - entry_anc.y
+        sl[idx2].y_offset <- sl[idx2].y_offset + (exit_anc.y - entry_anc.y)
         sl[idx2].attach_chain <- -(/instr/castWrap I16 (idx2 - idx))
         sl[idx2].attach_type <- buf/attach_cursive
 
@@ -296,6 +303,7 @@ private applyMarkToBase = fun
     mcls = USize (ttf/readU16BE data mrec)
     when mcls >= class_cnt. return false
     m_anc_rel = USize (ttf/readU16BE data (mrec + 2))
+    when m_anc_rel == 0. return false
     m_anc = readAnchor data (marr_off + m_anc_rel) orelse return false
 
     b_anc_off = barr_off + 2 + (USize bcov_idx * class_cnt + mcls) * 2
@@ -341,6 +349,7 @@ private applyMarkToLigature = fun
     mcls = USize (ttf/readU16BE data mrec)
     when mcls >= class_cnt. return false
     m_anc_rel = USize (ttf/readU16BE data (mrec + 2))
+    when m_anc_rel == 0. return false
     m_anc = readAnchor data (marr_off + m_anc_rel) orelse return false
 
     latt_rel = USize (ttf/readU16BE data (larr_off + 2 + USize lcov_idx * 2))
@@ -412,6 +421,7 @@ private applyMarkToMark = fun
     mcls = USize (ttf/readU16BE data m1rec)
     when mcls >= class_cnt. return false
     m1_anc_rel = USize (ttf/readU16BE data (m1rec + 2))
+    when m1_anc_rel == 0. return false
     m1_anc = readAnchor data (m1arr_off + m1_anc_rel) orelse return false
 
     m2_anc_off = m2arr_off + 2 + (USize m2cov_idx * class_cnt + mcls) * 2

@@ -151,6 +151,8 @@ private scaleAlpha = fun c: t/Color, opacity: F32 -> t/Color.
     [c[0], c[1], c[2], c[3] * opacity]
 
 ;;; Flatten one class slot `ci` from its already-flattened parent and raw spec in place.
+;;; Typographic defaults from `class_root` are inherited via `text_style_stack` rather than
+;;; baked into descendant classes, so `withTextStyle` overrides survive built-in container classes.
 private flattenOneClass = fun
     specs_sl: ptr $Ra slice StyleClassSpec
     res_sl: ptr $Rb slice ResolvedClass
@@ -167,6 +169,15 @@ private flattenOneClass = fun
         when pidx < res_sl.len and res_sl[pidx].defined.
             pr = @res_sl[pidx]
             copyPatchPtr @dst.base @pr.base
+            when pid == t/class_root.
+                dst.base.font_id <- null
+                dst.base.font_size <- null
+                dst.base.line_height <- null
+                dst.base.letter_spacing <- null
+                dst.base.text_color <- null
+                dst.base.underline <- null
+                dst.base.strikethrough <- null
+                dst.base.language <- null
             copyPatchPtr @dst.hovered @pr.hovered
             copyPatchPtr @dst.focused @pr.focused
             copyPatchPtr @dst.pressed @pr.pressed
@@ -205,6 +216,8 @@ public StyleSheet = fun R: Region -> Type. newtype struct {
     private ensureSlot = fun self: ptr $Rs Self, id: t/StyleClassId -> ()
         with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             idx = USize (id.raw ())
+            when idx >= 4096.
+                /ctrl/fail 'InvalidStyleSheet "StyleClassId exceeds maximum slot limit (4096)"
             when self.specs.len () <= idx.
                 old_n = self.specs.len ()
                 new_n = idx + 1
@@ -331,7 +344,9 @@ public StyleSheet = fun R: Region -> Type. newtype struct {
                         cur <- match specs_sl[ci].parent.
                             val pid => do
                                 pidx = USize (pid.raw ())
-                                if pidx < n and specs_sl[pidx].defined. pidx else null
+                                unless pidx < n and specs_sl[pidx].defined.
+                                    /ctrl/fail 'InvalidStyleSheet "StyleSheet class references undefined parent"
+                                pidx
                             null => null
 
                     ;; Flatten from highest unresolved ancestor downward so each parent is already resolved.
@@ -364,7 +379,8 @@ public StyleSheet = fun R: Region -> Type. newtype struct {
                 steps <- steps + 1
             false
 
-    ;;; Resolve an element's concrete style in strict O(1) precedence order, writing directly into `out`.
+    ;;; Resolve an element's concrete style in strict O(1) precedence order, writing directly into `out`
+    ;;; and writing the un-opacified inherited `TextStyle` into `out_raw_text`.
     resolveInto = fun
         self: ptr $Rs Self
         class_id: t/StyleClassId
@@ -372,8 +388,18 @@ public StyleSheet = fun R: Region -> Type. newtype struct {
         inherited_text: ptr $Rt t/TextStyle
         overrides: ptr $Ro slice ClassOverrideEntry
         local_patch: ptr $Rp t/StylePatch
+        parent_opacity: F32
         out: ptr $Rx t/ResolvedStyle
-    -> () with [/mem/Read Rs, /mem/Read R, /mem/Read Rt, /mem/Read Ro, /mem/Read Rp, /mem/Write Rx].
+        out_raw_text: ptr $Rrt t/TextStyle
+    -> () with [
+        /mem/Read Rs
+        /mem/Read R
+        /mem/Read Rt
+        /mem/Read Ro
+        /mem/Read Rp
+        /mem/Write Rx
+        /mem/Write Rrt
+    ].
         merged = local t/StylePatch.empty
         res_sl = self.resolved.slice ()
         idx = USize (class_id.raw ())
@@ -383,19 +409,7 @@ public StyleSheet = fun R: Region -> Type. newtype struct {
         when has_cls.
             copyPatchPtr @merged @res_sl[idx].base
 
-        ;; Precedence 2: active scoped `overrideClass` patches in stack order.
-        oi = local USize 0
-        while oi < overrides.len.
-            ov = @overrides[oi]
-            matches = if ov.include_descendants.
-                self.isDescendantOf class_id ov.class_id
-            else
-                class_id == ov.class_id
-            when matches.
-                merged.mergeInPlace @ov.patch
-            oi <- oi + 1
-
-        ;; Precedence 3: interactive state variants (`hovered < focused < pressed < selected < disabled`).
+        ;; Precedence 2: interactive state variants (`hovered < focused < pressed < selected < disabled`).
         when has_cls.
             rc = @res_sl[idx]
             when flags.has t/StateFlags.bit_hovered.
@@ -409,11 +423,26 @@ public StyleSheet = fun R: Region -> Type. newtype struct {
             when flags.has t/StateFlags.bit_disabled.
                 merged.mergeInPlace @rc.disabled
 
-        ;; Precedence 5 (applied over class/variants; unset typographic fields fall back to step 4 inherited_text).
+        ;; Precedence 3: active scoped `overrideClass` patches in stack order (survive theme variants).
+        oi = local USize 0
+        while oi < overrides.len.
+            ov = @overrides[oi]
+            matches = if ov.include_descendants.
+                self.isDescendantOf class_id ov.class_id
+            else
+                class_id == ov.class_id
+            when matches.
+                merged.mergeInPlace @ov.patch
+            oi <- oi + 1
+
+        ;; Precedence 5 (applied over class/variants/overrides; unset typographic fields fall back to inherited_text).
         merged.mergeInPlace local_patch
 
-        opacity = /math/clamp (merged.opacity orelse 1.0) (F32 0.0) (F32 1.0)
-        resolved_text = local applyStylePatchToText inherited_text.* @merged
+        local_op = /math/clamp (merged.opacity orelse 1.0) (F32 0.0) (F32 1.0)
+        opacity = /math/clamp (parent_opacity * local_op) (F32 0.0) (F32 1.0)
+        raw_text = applyStylePatchToText inherited_text.* @merged
+        out_raw_text.* <- raw_text
+        resolved_text = local raw_text
         resolved_text.color <- scaleAlpha resolved_text.color opacity
 
         raw_bg = merged.bg orelse t/color_transparent
@@ -447,7 +476,8 @@ public StyleSheet = fun R: Region -> Type. newtype struct {
         it = local inherited_text
         lp = local local_patch
         out = local t/ResolvedStyle{}
-        self.resolveInto class_id flags @it overrides @lp @out
+        raw_ts = local t/TextStyle{}
+        self.resolveInto class_id flags @it overrides @lp 1.0 @out @raw_ts
         out
 
 ;;; Build and compile a `StyleSheet` parameterized by dark or light palette colors.
@@ -489,6 +519,7 @@ private buildDefaultSheet = fun R: Region, is_dark: Bool -> StyleSheet R
         c_root.base.text_color <- fg_text
         c_root.base.focus_ring_color <- focus_ring
         c_root.base.focus_ring_width <- 2.0
+        c_root.disabled.opacity <- 0.45
 
         c_surf = s.beginClass t/class_surface t/class_root
         c_surf.base.bg <- bg_surface
@@ -521,6 +552,7 @@ private buildDefaultSheet = fun R: Region, is_dark: Bool -> StyleSheet R
         c_link.base.text_color <- accent
         c_link.hovered.text_color <- accent_hover
         c_link.hovered.underline <- true
+        c_link.focused.underline <- true
         c_link.pressed.text_color <- accent_press
         c_link.pressed.underline <- true
 
@@ -586,6 +618,7 @@ private buildDefaultSheet = fun R: Region, is_dark: Bool -> StyleSheet R
 
         c_sl = s.beginClass t/class_slider t/class_root
         c_sl.base.padding <- t/padXY 0.0 6.0
+        c_sl.disabled.opacity <- 0.45
 
         c_slt = s.beginClass t/class_slider_track t/class_root
         c_slt.base.bg <- bg_ctrl

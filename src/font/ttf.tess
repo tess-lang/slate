@@ -5,6 +5,7 @@
 ;;; `kern` (Format 0), `post`, and exposes raw table slices for OpenType `GDEF`/`GSUB`/`GPOS`.
 
 types = ~/text/types
+cff = ~/font/cff
 
 ;;; Read an unsigned big-endian 16-bit integer at byte offset `off`, returning `0` if out of bounds.
 public readU16BE = fun data: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
@@ -147,6 +148,10 @@ public FontFace = fun R: Region -> Type. newtype struct {
     .loca: TableSpan = TableSpan{}
     ;;; Cached `glyf` table span.
     .glyf: TableSpan = TableSpan{}
+    ;;; Cached `CFF ` table span (PostScript `.otf` outlines).
+    .cff_span: TableSpan = TableSpan{}
+    ;;; Parsed CFF v1.0 table metadata (populated for PostScript `.otf` fonts).
+    .cff_table: cff/CffTable = cff/CffTable{}
     ;;; Cached `kern` table span.
     .kern: TableSpan = TableSpan{}
     ;;; Cached `GDEF` table span.
@@ -207,6 +212,7 @@ public FontFace = fun R: Region -> Type. newtype struct {
         tag_cmap = (types/otTag "cmap").raw ()
         tag_loca = (types/otTag "loca").raw ()
         tag_glyf = (types/otTag "glyf").raw ()
+        tag_cff = (types/otTag "CFF ").raw ()
         tag_kern = (types/otTag "kern").raw ()
         tag_gdef = (types/otTag "GDEF").raw ()
         tag_gsub = (types/otTag "GSUB").raw ()
@@ -229,6 +235,7 @@ public FontFace = fun R: Region -> Type. newtype struct {
                 else if t == tag_cmap. face.cmap <- sp
                 else if t == tag_loca. face.loca <- sp
                 else if t == tag_glyf. face.glyf <- sp
+                else if t == tag_cff. face.cff_span <- sp
                 else if t == tag_kern. face.kern <- sp
                 else if t == tag_gdef. face.gdef <- sp
                 else if t == tag_gsub. face.gsub <- sp
@@ -257,15 +264,27 @@ public FontFace = fun R: Region -> Type. newtype struct {
         when t_os2.length >= 78.
             os2_ver = readU16BE data t_os2.offset
             fs_sel = readU16BE data (t_os2.offset + 62)
-            when fs_sel band 0x0080 != 0.
+            when (os2_ver >= 4 and fs_sel band 0x0080 != 0) or (face.ascent == 0 and face.descent == 0).
                 face.ascent <- readI16BE data (t_os2.offset + 68)
                 face.descent <- readI16BE data (t_os2.offset + 70)
                 face.line_gap <- readI16BE data (t_os2.offset + 72)
+                face.x_height <- face.ascent / 2
+                face.cap_height <- (face.ascent * 7) / 10
             when os2_ver >= 2 and t_os2.length >= 90.
                 xh = readI16BE data (t_os2.offset + 86)
                 ch = readI16BE data (t_os2.offset + 88)
                 when xh > 0. face.x_height <- xh
                 when ch > 0. face.cap_height <- ch
+
+        ;; Parse `CFF ` v1.0 outlines when present (PostScript `.otf`).
+        when face.cff_span.length > 0.
+            face.cff_table <- cff/parseCffTable data face.cff_span.offset face.cff_span.length face.units_per_em
+            when face.cff_table.valid and face.num_glyphs == 0.
+                face.num_glyphs <- /instr/castWrap U16 face.cff_table.charstrings.count
+
+        ;; Reject fonts that have neither TrueType `glyf` nor valid CFF v1.0 outlines (e.g., unsupported CFF2).
+        when face.glyf.length == 0 and not face.cff_table.valid.
+            return null
 
         when t_post.length >= 12.
             face.underline_pos <- readI16BE data (t_post.offset + 8)
@@ -357,27 +376,28 @@ public FontFace = fun R: Region -> Type. newtype struct {
 
     ;;; Look up the glyph index (`gid`) for Unicode scalar `cp` (`0` = `.notdef`).
     glyphIndex = fun self: ptr $Rs Self, cp: U32 -> U32 with [/mem/Read Rs, /mem/Read R].
-        ;; Prefer Format 12 (full Unicode range) when available.
+        ;; Prefer Format 12 (full Unicode range) when available and valid; fall through to Format 4 if truncated.
         when self.cmap_fmt12_off != 0.
             sub = self.cmap_fmt12_off
             when sub + 16 <= self.data.len.
                 ngroups = USize (readU32BE self.data (sub + 12))
-                lo = local USize 0
-                hi = local ngroups
-                while lo < hi.
-                    mid = lo + ((hi - lo) bshr 1)
-                    g = sub + 16 + mid * 12
-                    when g + 12 > self.data.len. break
-                    start_c = readU32BE self.data g
-                    end_c = readU32BE self.data (g + 4)
-                    if cp < start_c.
-                        hi <- mid
-                    else if cp > end_c.
-                        lo <- mid + 1
-                    else
-                        start_gid = readU32BE self.data (g + 8)
-                        return start_gid + (cp - start_c)
-            return 0
+                max_groups = (self.data.len - (sub + 16)) / 12
+                when ngroups <= max_groups.
+                    lo = local USize 0
+                    hi = local ngroups
+                    while lo < hi.
+                        mid = lo + ((hi - lo) bshr 1)
+                        g = sub + 16 + mid * 12
+                        start_c = readU32BE self.data g
+                        end_c = readU32BE self.data (g + 4)
+                        if cp < start_c.
+                            hi <- mid
+                        else if cp > end_c.
+                            lo <- mid + 1
+                        else
+                            start_gid = readU32BE self.data (g + 8)
+                            return start_gid + (cp - start_c)
+                    return 0
 
         ;; Fallback to Format 4 (BMP only).
         when self.cmap_fmt4_off != 0 and cp <= 0xFFFF.
@@ -471,6 +491,7 @@ public FontFace = fun R: Region -> Type. newtype struct {
                 return HMetric{ .advance = adv, .lsb = lsb }
             HMetric{}
         else
+            when nhm * 4 > self.hmtx.length. return HMetric{}
             last_adv = I32 (readU16BE self.data (base + (nhm - 1) * 4))
             lsb_off = base + nhm * 4 + (g - nhm) * 2
             lsb = if lsb_off + 2 <= base + self.hmtx.length. I32 (readI16BE self.data lsb_off) else 0
@@ -712,8 +733,12 @@ public FontFace = fun R: Region -> Type. newtype struct {
                 arg2 = local I32 0
                 if cflag band 1 != 0.
                     when p + 4 > gend. break
-                    arg1 <- I32 (readI16BE self.data p)
-                    arg2 <- I32 (readI16BE self.data (p + 2))
+                    if cflag band 2 != 0.
+                        arg1 <- I32 (readI16BE self.data p)
+                        arg2 <- I32 (readI16BE self.data (p + 2))
+                    else
+                        arg1 <- I32 (readU16BE self.data p)
+                        arg2 <- I32 (readU16BE self.data (p + 2))
                     p <- p + 4
                 else
                     when p + 2 > gend. break
@@ -745,18 +770,52 @@ public FontFace = fun R: Region -> Type. newtype struct {
                     m.d <- /refl/convert F32 (readI16BE self.data (p + 6)) / 16384.0
                     p <- p + 8
 
-                when cflag band 2 != 0.
-                    m.e <- /refl/convert F32 arg1
-                    m.f <- /refl/convert F32 arg2
-                    when cflag band 2048 != 0.
-                        m.e <- m.a * m.e + m.c * m.f
-                        m.f <- m.b * m.e + m.d * m.f
-
-                composed = composeAffine xform m
-                self.appendGlyphRecursive Ro cgid composed (depth + 1) out all_pts
+                if cflag band 2 != 0.
+                    orig_e = /refl/convert F32 arg1
+                    orig_f = /refl/convert F32 arg2
+                    if cflag band 2048 != 0.
+                        m.e <- m.a * orig_e + m.c * orig_f
+                        m.f <- m.b * orig_e + m.d * orig_f
+                    else
+                        m.e <- orig_e
+                        m.f <- orig_f
+                    composed = composeAffine xform m
+                    self.appendGlyphRecursive Ro cgid composed (depth + 1) out all_pts
+                else
+                    ;; Point-matched component (`ARGS_ARE_XY_VALUES == 0`): translate component so child point `arg2` aligns with parent point `arg1`.
+                    parent_pt_idx = USize (/instr/castWrap U32 arg1)
+                    child_pt_idx = USize (/instr/castWrap U32 arg2)
+                    comp_cmds = local (/mem/ArrayList Ro OutlineCmd).empty
+                    defer comp_cmds.deinit ()
+                    comp_pts = local (/mem/ArrayList Ro RawPoint).empty
+                    defer comp_pts.deinit ()
+                    composed = composeAffine xform m
+                    self.appendGlyphRecursive Ro cgid composed (depth + 1) @comp_cmds @comp_pts
+                    dx = local F32 0.0
+                    dy = local F32 0.0
+                    when parent_pt_idx < all_pts.len () and child_pt_idx < comp_pts.len ().
+                        p_pt = (all_pts.slice ())[parent_pt_idx]
+                        c_pt = (comp_pts.slice ())[child_pt_idx]
+                        dx <- p_pt.x - c_pt.x
+                        dy <- p_pt.y - c_pt.y
+                    csl = comp_cmds.slice ()
+                    ci = local USize 0
+                    while ci < csl.len.
+                        match csl[ci].
+                            .move_to mt => out.append OutlineCmd{ .move_to = { .x = mt.x + dx, .y = mt.y + dy } }
+                            .line_to lt => out.append OutlineCmd{ .line_to = { .x = lt.x + dx, .y = lt.y + dy } }
+                            .quad_to qt => out.append OutlineCmd{ .quad_to = { .cx = qt.cx + dx, .cy = qt.cy + dy, .x = qt.x + dx, .y = qt.y + dy } }
+                            .cubic_to ct => out.append OutlineCmd{ .cubic_to = { .c1x = ct.c1x + dx, .c1y = ct.c1y + dy, .c2x = ct.c2x + dx, .c2y = ct.c2y + dy, .x = ct.x + dx, .y = ct.y + dy } }
+                            .close => out.append OutlineCmd{ .close }
+                        ci <- ci + 1
+                    psl = comp_pts.slice ()
+                    pi = local USize 0
+                    while pi < psl.len.
+                        all_pts.append RawPoint{ .x = psl[pi].x + dx, .y = psl[pi].y + dy, .on_curve = psl[pi].on_curve }
+                        pi <- pi + 1
                 when cflag band 32 == 0. break
 
-    ;;; Extract the full vector `GlyphOutline` (simple or compound) for `gid` in unscaled design units.
+    ;;; Extract the full vector `GlyphOutline` (TrueType `glyf` or PostScript `CFF `) for `gid` in design units.
     glyphOutline = fun
         self: ptr $Rs Self
         Ro: Region
@@ -770,6 +829,28 @@ public FontFace = fun R: Region -> Type. newtype struct {
     ].
         res = local (GlyphOutline Ro).empty
         unwind defer res.deinit ()
+
+        when self.cff_table.valid.
+            cff_cmds = local (/mem/ArrayList Ro cff/CffCmd).empty
+            defer cff_cmds.deinit ()
+            b = cff/extractCffOutline self.data @self.cff_table gid @cff_cmds
+            when b.has_bounds.
+                res.x_min <- b.x_min
+                res.y_min <- b.y_min
+                res.x_max <- b.x_max
+                res.y_max <- b.y_max
+            csl = cff_cmds.slice ()
+            res.cmds.ensureCapacity csl.len
+            ci = local USize 0
+            while ci < csl.len.
+                match csl[ci].
+                    .move_to mt => res.cmds.append OutlineCmd{ .move_to = { .x = mt.x, .y = mt.y } }
+                    .line_to lt => res.cmds.append OutlineCmd{ .line_to = { .x = lt.x, .y = lt.y } }
+                    .cubic_to ct => res.cmds.append OutlineCmd{ .cubic_to = { .c1x = ct.c1x, .c1y = ct.c1y, .c2x = ct.c2x, .c2y = ct.c2y, .x = ct.x, .y = ct.y } }
+                    .close => res.cmds.append OutlineCmd{ .close }
+                ci <- ci + 1
+            return res
+
         sp = self.glyphSpan gid orelse return res
         when sp.length >= 10.
             res.x_min <- /refl/convert F32 (readI16BE self.data (sp.offset + 2))

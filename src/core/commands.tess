@@ -98,8 +98,8 @@ public validateCommandStream = fun
                 depth <- depth - 1
                 when depth < 0. return false
             .glyph_run gr => do
-                end_idx = USize gr.glyph_offset + USize gr.glyph_count
-                when end_idx > glyph_count. return false
+                end_idx = U64 gr.glyph_offset + U64 gr.glyph_count
+                when end_idx > U64 glyph_count. return false
             _ => ()
         i <- i + 1
     depth == 0

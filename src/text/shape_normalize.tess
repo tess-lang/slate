@@ -172,39 +172,39 @@ public normalizeAndMapGlyphs = fun
                 tsl[j] <- cur
                 k <- k + 1
 
-    ;; Optional canonical recomposition (NFC) for adjacent starter + combining mark when font has the composed glyph.
+    ;; Optional canonical recomposition (NFC) for starter + one or more combining marks (e.g. Vietnamese `a + 0323 + 0302 -> ậ`).
     if prefer_composed and n > 1.
         sb.glyphs.clear ()
         sb.glyphs.ensureCapacity n
         idx = local USize 0
         while idx < n.
-            g = tsl[idx]
-            ;; Try composing `(starter, mark)` using `/unicode/normalizeNfc` when `g` is a starter followed by a mark.
-            when g.var2 == 0 and idx + 1 < n and tsl[idx + 1].var2 > 0.
-                ;; Only compose when `g` and `tsl[idx+1]` are in a non-Indic/non-Hebrew-nikud pair that NFCs to 1 cp.
-                pair_buf = local [U8 0] ** 8
-                l1 = /unicode/encodeUtf8 g.cp pair_buf[0 ..< 4] orelse U8 0
-                l2 = /unicode/encodeUtf8 tsl[idx + 1].cp pair_buf[USize l1 ..< USize l1 + 4] orelse U8 0
-                when l1 > 0 and l2 > 0.
-                    nfc = local /unicode/normalizeNfc R pair_buf[0 ..< USize l1 + USize l2]
-                    defer nfc.deinit ()
-                    nsl = nfc.slice ()
-                    when
-                        /unicode/decodeUtf8 nsl 0 is val d
-                        USize d.len == nsl.len
-                        d.cp != g.cp
-                    .
-                        cgid = face.glyphIndex d.cp
-                        when cgid != 0.
-                            ng = local g
-                            ng.cp <- d.cp
-                            ng.glyph_id <- cgid
-                            ng.cluster <- /math/min g.cluster tsl[idx + 1].cluster
-                            sb.glyphs.append ng
-                            idx <- idx + 2
-                            continue
-            sb.glyphs.append g
+            cur = local tsl[idx]
             idx <- idx + 1
+            when cur.var2 == 0.
+                ;; Repeatedly compose adjacent marks onto `cur` while the font has the composed glyph.
+                while idx < n and tsl[idx].var2 > 0.
+                    pair_buf = local [U8 0] ** 8
+                    l1 = /unicode/encodeUtf8 cur.cp pair_buf[0 ..< 4] orelse U8 0
+                    l2 = /unicode/encodeUtf8 tsl[idx].cp pair_buf[USize l1 ..< USize l1 + 4] orelse U8 0
+                    composed = local false
+                    when l1 > 0 and l2 > 0.
+                        nfc = local /unicode/normalizeNfc R pair_buf[0 ..< USize l1 + USize l2]
+                        defer nfc.deinit ()
+                        nsl = nfc.slice ()
+                        when
+                            /unicode/decodeUtf8 nsl 0 is val d
+                            USize d.len == nsl.len
+                            d.cp != cur.cp
+                        .
+                            cgid = face.glyphIndex d.cp
+                            when cgid != 0.
+                                cur.cp <- d.cp
+                                cur.glyph_id <- cgid
+                                cur.cluster <- /math/min cur.cluster tsl[idx].cluster
+                                idx <- idx + 1
+                                composed <- true
+                    unless composed. break
+            sb.glyphs.append cur
     else
         sb.glyphs.clear ()
         sb.glyphs.ensureCapacity n

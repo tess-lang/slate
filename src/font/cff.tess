@@ -1,0 +1,807 @@
+;;; Pure-Tess freestanding CFF v1.0 and Type 2 CharString outline parser (`~/font/cff`).
+;;;
+;;; Parses OpenType `CFF ` tables (Name/Top DICT/String/Global Subr/CharStrings/Private/Local Subr
+;;; INDEXes plus CID-keyed `FDArray`/`FDSelect` Format 0 and 3) and executes Type 2 CharStrings
+;;; directly into `OutlineCmd` vector contours for analytical scanline rasterization.
+
+;;; Reusable vector outline command tag matching `~/font/ttf/OutlineCmd`.
+;;; Because `~/font/ttf` imports `~/font/cff`, `cff.tess` emits into a caller-supplied command buffer
+;;; via a tiny struct-compatible representation or direct callback.
+
+;;; Byte sub-span inside the font binary.
+public CffSpan = struct {
+    .offset: USize = 0
+    .length: USize = 0
+}
+
+;;; Parsed CFF INDEX table header.
+public CffIndex = struct {
+    .count: U32 = 0
+    .off_size: U8 = 0
+    .offsets_start: USize = 0
+    .data_base: USize = 0
+    .next_off: USize = 0
+}
+
+;;; Compact parsed CFF v1.0 table metadata stored inside `FontFace`.
+public CffTable = struct {
+    ;;; `true` when this `FontFace` contains a valid parsed `CFF ` v1.0 table.
+    .valid: Bool = false
+    ;;; Starting byte offset of the `CFF ` table inside `FontFace.data`.
+    .base_off: USize = 0
+    ;;; Byte length of the `CFF ` table.
+    .table_len: USize = 0
+    ;;; Global Subr INDEX.
+    .global_subrs: CffIndex = CffIndex{}
+    ;;; CharStrings INDEX (one entry per glyph ID).
+    .charstrings: CffIndex = CffIndex{}
+    ;;; Default font-level Local Subr INDEX (used for non-CID CFF fonts).
+    .local_subrs: CffIndex = CffIndex{}
+    ;;; `true` when this CFF font is CID-keyed and uses `fd_array` + `fd_select`.
+    .is_cid: Bool = false
+    ;;; CID `FDArray` INDEX (when `is_cid == true`).
+    .fd_array: CffIndex = CffIndex{}
+    ;;; Byte offset of CID `FDSelect` table inside `data` (`0` if absent).
+    .fd_select_off: USize = 0
+    ;;; Scale applied to CFF outline coordinates (`FontMatrix[0] * units_per_em`, `1.0` for standard 1000-UPM fonts).
+    .scale_x: F32 = 1.0
+    ;;; Vertical scale applied to CFF outline coordinates (`FontMatrix[3] * units_per_em`).
+    .scale_y: F32 = 1.0
+}
+
+;;; Outline command emitted by the Type 2 CharString interpreter.
+public CffCmd = union [/attr/tagged] {
+    .move_to: struct { .x: F32, .y: F32 }
+    .line_to: struct { .x: F32, .y: F32 }
+    .cubic_to: struct { .c1x: F32, .c1y: F32, .c2x: F32, .c2y: F32, .x: F32, .y: F32 }
+    .close
+}
+
+private readU16BE = fun data: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
+    when off + 2 > data.len. return 0
+    (U16 data[off] bshl 8) bor U16 data[off + 1]
+
+private readI16BE = fun data: ptr $R slice U8, off: USize -> I16 with [/mem/Read R].
+    /refl/bitCast I16 (readU16BE data off)
+
+private readI32BE = fun data: ptr $R slice U8, off: USize -> I32 with [/mem/Read R].
+    when off + 4 > data.len. return 0
+    u = (U32 data[off] bshl 24)
+        bor (U32 data[off + 1] bshl 16)
+        bor (U32 data[off + 2] bshl 8)
+        bor U32 data[off + 3]
+    /refl/bitCast I32 u
+
+private readOffSize = fun data: ptr $R slice U8, off: USize, off_size: U8 -> USize with [/mem/Read R].
+    os = USize off_size
+    when os == 0 or os > 4 or off + os > data.len. return 0
+    v = local USize 0
+    i = local USize 0
+    while i < os.
+        v <- (v bshl 8) bor USize data[off + i]
+        i <- i + 1
+    v
+
+private parseIndex = fun data: ptr $R slice U8, off: USize, limit: USize -> opt CffIndex
+    with [/mem/Read R].
+        when off + 2 > limit or limit > data.len. return null
+        cnt = U32 (readU16BE data off)
+        when cnt == 0.
+            return CffIndex{
+                .count = 0
+                .off_size = 0
+                .offsets_start = off + 2
+                .data_base = off + 2
+                .next_off = off + 2
+            }
+        when off + 3 > limit. return null
+        os = data[off + 2]
+        when os < 1 or os > 4. return null
+        offs_start = off + 3
+        offs_bytes = (USize cnt + 1) * USize os
+        when offs_start + offs_bytes > limit. return null
+        last_rel = readOffSize data (offs_start + USize cnt * USize os) os
+        when last_rel < 1. return null
+        data_base = offs_start + offs_bytes - 1
+        next_off = data_base + last_rel
+        when next_off > limit. return null
+        CffIndex{
+            .count = cnt
+            .off_size = os
+            .offsets_start = offs_start
+            .data_base = data_base
+            .next_off = next_off
+        }
+
+private indexEntry = fun data: ptr $R slice U8, idx: CffIndex, i: U32 -> opt CffSpan
+    with [/mem/Read R].
+        when i >= idx.count or idx.off_size == 0. return null
+        os = USize idx.off_size
+        o0 = readOffSize data (idx.offsets_start + USize i * os) idx.off_size
+        o1 = readOffSize data (idx.offsets_start + (USize i + 1) * os) idx.off_size
+        when o0 < 1 or o1 < o0. return null
+        start = idx.data_base + o0
+        end = idx.data_base + o1
+        when end > data.len. return null
+        CffSpan{ .offset = start, .length = end - start }
+
+private subrBias = fun count: U32 -> I32.
+    if count < 1240. 107
+    else if count < 33900. 1131
+    else 32768
+
+;;; Decode a CFF DICT nibble-coded real number (`b0 == 30`), advancing `pos`.
+private decodeDictReal = fun data: ptr $R slice U8, pos: ptr $Rp USize, end: USize -> F32
+    with [/mem/Read R, /mem/ReadWrite Rp].
+        neg = local false
+        frac_div = local F32 1.0
+        in_frac = local false
+        in_exp = local false
+        exp_neg = local false
+        mant = local F32 0.0
+        exp_val = local I32 0
+        done = local false
+
+        while not done and pos.* < end.
+            byte = data[pos.*]
+            pos.* <- pos.* + 1
+            ni = local U8 0
+            while ni < 2 and not done.
+                nib = if ni == 0. byte bshr 4 else byte band 0x0F
+                if nib <= 9.
+                    d = /refl/convert F32 nib
+                    if in_exp.
+                        exp_val <- exp_val * 10 + I32 nib
+                    else if in_frac.
+                        frac_div <- frac_div * 10.0
+                        mant <- mant + d / frac_div
+                    else
+                        mant <- mant * 10.0 + d
+                else if nib == 10.
+                    in_frac <- true
+                else if nib == 11.
+                    in_exp <- true
+                    exp_neg <- false
+                else if nib == 12.
+                    in_exp <- true
+                    exp_neg <- true
+                else if nib == 14.
+                    neg <- true
+                else when nib == 15.
+                    done <- true
+                ni <- ni + 1
+
+        val_f = local (if neg. -mant else mant)
+        when in_exp and exp_val != 0.
+            e = if exp_neg. -exp_val else exp_val
+            p10 = /math/pow (F32 10.0) (/refl/convert F32 e)
+            val_f <- val_f * p10
+        val_f
+
+private DictValues = struct {
+    .charstrings_off: USize = 0
+    .private_size: USize = 0
+    .private_off: USize = 0
+    .subrs_rel: USize = 0
+    .fd_array_off: USize = 0
+    .fd_select_off: USize = 0
+    .has_ros: Bool = false
+    .has_font_matrix: Bool = false
+    .fm_xx: F32 = 0.001
+    .fm_yy: F32 = 0.001
+}
+
+private parseDict = fun data: ptr $R slice U8, sp: CffSpan -> DictValues with [/mem/Read R].
+    res = local DictValues{}
+    pos = local sp.offset
+    end = sp.offset + sp.length
+    when end > data.len. return res
+
+    fstack = local [F32 0.0] ** 48
+    istack = local [I32 0] ** 48
+    sp_len = local USize 0
+
+    while pos < end.
+        b0 = data[pos]
+        pos <- pos + 1
+        if b0 <= 21.
+            op = local U16 b0
+            when b0 == 12.
+                when pos >= end. break
+                op <- (U16 12 bshl 8) bor U16 data[pos]
+                pos <- pos + 1
+
+            if op == 17 and sp_len >= 1 and istack[0] >= 0.
+                res.charstrings_off <- /refl/convert USize istack[0]
+            else if op == 18 and sp_len >= 2 and istack[0] >= 0 and istack[1] >= 0.
+                res.private_size <- /refl/convert USize istack[0]
+                res.private_off <- /refl/convert USize istack[1]
+            else if op == 19 and sp_len >= 1 and istack[0] >= 0.
+                res.subrs_rel <- /refl/convert USize istack[0]
+            else if op == (U16 12 bshl 8) bor 30.
+                res.has_ros <- true
+            else if op == (U16 12 bshl 8) bor 36 and sp_len >= 1 and istack[0] >= 0.
+                res.fd_array_off <- /refl/convert USize istack[0]
+            else if op == (U16 12 bshl 8) bor 37 and sp_len >= 1 and istack[0] >= 0.
+                res.fd_select_off <- /refl/convert USize istack[0]
+            else when op == (U16 12 bshl 8) bor 7 and sp_len >= 4.
+                res.has_font_matrix <- true
+                res.fm_xx <- fstack[0]
+                res.fm_yy <- fstack[3]
+            sp_len <- 0
+        else
+            iv = local I32 0
+            fv = local F32 0.0
+            if b0 >= 32 and b0 <= 246.
+                iv <- I32 b0 - 139
+                fv <- /refl/convert F32 iv
+            else if b0 >= 247 and b0 <= 250.
+                when pos >= end. break
+                b1 = data[pos]
+                pos <- pos + 1
+                iv <- (I32 b0 - 247) * 256 + I32 b1 + 108
+                fv <- /refl/convert F32 iv
+            else if b0 >= 251 and b0 <= 254.
+                when pos >= end. break
+                b1 = data[pos]
+                pos <- pos + 1
+                iv <- -(I32 b0 - 251) * 256 - I32 b1 - 108
+                fv <- /refl/convert F32 iv
+            else if b0 == 28.
+                when pos + 2 > end. break
+                iv <- I32 (readI16BE data pos)
+                pos <- pos + 2
+                fv <- /refl/convert F32 iv
+            else if b0 == 29.
+                when pos + 4 > end. break
+                iv <- readI32BE data pos
+                pos <- pos + 4
+                fv <- /refl/convert F32 iv
+            else if b0 == 30.
+                fv <- decodeDictReal data @pos end
+                iv <- /instr/floatToIntSat I32 fv
+            else
+                break
+
+            when sp_len < 48.
+                istack[sp_len] <- iv
+                fstack[sp_len] <- fv
+                sp_len <- sp_len + 1
+
+    res
+
+;;; Parse a CFF v1.0 table located at `[cff_off, cff_off + cff_len)` inside `data`.
+public parseCffTable = fun
+    data: ptr $R slice U8
+    cff_off: USize
+    cff_len: USize
+    units_per_em: U16
+-> CffTable with [/mem/Read R].
+    tbl = local CffTable{}
+    limit = cff_off + cff_len
+    when cff_len < 4 or limit > data.len. return tbl
+
+    major = data[cff_off]
+    hdr_size = USize data[cff_off + 2]
+    when major != 1 or hdr_size < 4 or cff_off + hdr_size > limit. return tbl
+
+    name_idx = parseIndex data (cff_off + hdr_size) limit orelse return tbl
+    when name_idx.count == 0. return tbl
+    top_dict_idx = parseIndex data name_idx.next_off limit orelse return tbl
+    when top_dict_idx.count == 0. return tbl
+    str_idx = parseIndex data top_dict_idx.next_off limit orelse return tbl
+    gsubr_idx = parseIndex data str_idx.next_off limit orelse return tbl
+
+    top_span = indexEntry data top_dict_idx 0 orelse return tbl
+    td = parseDict data top_span
+    when td.charstrings_off == 0 or cff_off + td.charstrings_off >= limit. return tbl
+    cs_idx = parseIndex data (cff_off + td.charstrings_off) limit orelse return tbl
+
+    tbl.valid <- true
+    tbl.base_off <- cff_off
+    tbl.table_len <- cff_len
+    tbl.global_subrs <- gsubr_idx
+    tbl.charstrings <- cs_idx
+
+    when td.has_font_matrix and units_per_em > 0.
+        upm = /refl/convert F32 units_per_em
+        sx = td.fm_xx * upm
+        sy = td.fm_yy * upm
+        when /math/abs sx > 0.0001 and /math/abs sy > 0.0001.
+            tbl.scale_x <- sx
+            tbl.scale_y <- sy
+
+    if td.has_ros and td.fd_array_off > 0 and td.fd_select_off > 0.
+        when cff_off + td.fd_array_off < limit and cff_off + td.fd_select_off < limit.
+            when parseIndex data (cff_off + td.fd_array_off) limit is val fda.
+                tbl.is_cid <- true
+                tbl.fd_array <- fda
+                tbl.fd_select_off <- cff_off + td.fd_select_off
+    else when td.private_size > 0 and td.private_off > 0 and cff_off + td.private_off + td.private_size <= limit.
+        pdict = parseDict data CffSpan{ .offset = cff_off + td.private_off, .length = td.private_size }
+        when pdict.subrs_rel > 0 and cff_off + td.private_off + pdict.subrs_rel < limit.
+            when parseIndex data (cff_off + td.private_off + pdict.subrs_rel) limit is val lsub.
+                tbl.local_subrs <- lsub
+
+    tbl
+
+;;; Resolve the local subroutine INDEX for `gid` (handles both standard and CID-keyed `FDSelect` Format 0 & 3).
+private localSubrsForGlyph = fun
+    data: ptr $R slice U8
+    tbl: ptr $Rt CffTable
+    gid: U32
+-> CffIndex with [/mem/Read R, /mem/Read Rt].
+    unless tbl.is_cid. return tbl.local_subrs
+    limit = tbl.base_off + tbl.table_len
+    fds = tbl.fd_select_off
+    when fds == 0 or fds >= limit. return CffIndex{}
+    fmt = data[fds]
+    fd_idx = local (opt U32) null
+    if fmt == 0.
+        pos = fds + 1 + USize gid
+        when pos < limit. fd_idx <- U32 data[pos]
+    else when fmt == 3 and fds + 5 <= limit.
+        nranges = USize (readU16BE data (fds + 1))
+        when fds + 3 + nranges * 3 + 2 <= limit.
+            sentinel = U32 (readU16BE data (fds + 3 + nranges * 3))
+            when gid < sentinel.
+                lo = local USize 0
+                hi = local nranges
+                while lo < hi.
+                    mid = lo + ((hi - lo) bshr 1)
+                    r_off = fds + 3 + mid * 3
+                    first = U32 (readU16BE data r_off)
+                    next_first = U32 (readU16BE data (r_off + 3))
+                    if gid < first.
+                        hi <- mid
+                    else if gid >= next_first.
+                        lo <- mid + 1
+                    else
+                        fd_idx <- U32 data[r_off + 2]
+                        break
+    fi = fd_idx orelse return CffIndex{}
+    fd_span = indexEntry data tbl.fd_array fi orelse return CffIndex{}
+    fd_dict = parseDict data fd_span
+    when fd_dict.private_size == 0 or fd_dict.private_off == 0. return CffIndex{}
+    priv_start = tbl.base_off + fd_dict.private_off
+    when priv_start + fd_dict.private_size > limit. return CffIndex{}
+    pdict = parseDict data CffSpan{ .offset = priv_start, .length = fd_dict.private_size }
+    when pdict.subrs_rel == 0 or priv_start + pdict.subrs_rel >= limit. return CffIndex{}
+    parseIndex data (priv_start + pdict.subrs_rel) limit orelse CffIndex{}
+
+private T2State = struct {
+    .stack: array 48 F32 = [F32 0.0] ** 48
+    .sp: USize = 0
+    .transient: array 32 F32 = [F32 0.0] ** 32
+    .x: F32 = 0.0
+    .y: F32 = 0.0
+    .has_contour: Bool = false
+    .have_width: Bool = false
+    .n_stems: U32 = 0
+    .done: Bool = false
+    .scale_x: F32 = 1.0
+    .scale_y: F32 = 1.0
+    .x_min: F32 = 1.0e30
+    .y_min: F32 = 1.0e30
+    .x_max: F32 = -1.0e30
+    .y_max: F32 = -1.0e30
+    .has_bounds: Bool = false
+}
+
+private expandBounds = fun st: ptr $Rs T2State, x: F32, y: F32 -> () with [/mem/ReadWrite Rs].
+    sx = x * st.scale_x
+    sy = y * st.scale_y
+    st.has_bounds <- true
+    when sx < st.x_min. st.x_min <- sx
+    when sy < st.y_min. st.y_min <- sy
+    when sx > st.x_max. st.x_max <- sx
+    when sy > st.y_max. st.y_max <- sy
+
+private emitMove = fun
+    st: ptr $Rs T2State
+    out: ptr $Ro (/mem/ArrayList $R CffCmd)
+    dx: F32
+    dy: F32
+-> () with [/mem/ReadWrite Rs, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    when st.has_contour.
+        out.append CffCmd{ .close }
+    st.x <- st.x + dx
+    st.y <- st.y + dy
+    st.has_contour <- true
+    expandBounds st st.x st.y
+    out.append CffCmd{ .move_to = { .x = st.x * st.scale_x, .y = st.y * st.scale_y } }
+
+private emitLine = fun
+    st: ptr $Rs T2State
+    out: ptr $Ro (/mem/ArrayList $R CffCmd)
+    dx: F32
+    dy: F32
+-> () with [/mem/ReadWrite Rs, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    st.x <- st.x + dx
+    st.y <- st.y + dy
+    expandBounds st st.x st.y
+    out.append CffCmd{ .line_to = { .x = st.x * st.scale_x, .y = st.y * st.scale_y } }
+
+private emitCubic = fun
+    st: ptr $Rs T2State
+    out: ptr $Ro (/mem/ArrayList $R CffCmd)
+    dx1: F32
+    dy1: F32
+    dx2: F32
+    dy2: F32
+    dx3: F32
+    dy3: F32
+-> () with [/mem/ReadWrite Rs, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    c1x = st.x + dx1
+    c1y = st.y + dy1
+    c2x = c1x + dx2
+    c2y = c1y + dy2
+    ex = c2x + dx3
+    ey = c2y + dy3
+    st.x <- ex
+    st.y <- ey
+    expandBounds st c1x c1y
+    expandBounds st c2x c2y
+    expandBounds st ex ey
+    out.append CffCmd{
+        .cubic_to = {
+            .c1x = c1x * st.scale_x
+            .c1y = c1y * st.scale_y
+            .c2x = c2x * st.scale_x
+            .c2y = c2y * st.scale_y
+            .x = ex * st.scale_x
+            .y = ey * st.scale_y
+        }
+    }
+
+;;; Execute a Type 2 CharString byte span recursively (supporting `callsubr` and `callgsubr`).
+private execCharString = fun
+    data: ptr $Rd slice U8
+    tbl: ptr $Rt CffTable
+    local_subrs: CffIndex
+    sp: CffSpan
+    depth: U8
+    st: ptr $Rs T2State
+    out: ptr $Ro (/mem/ArrayList $R CffCmd)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rt
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when depth > 10 or st.done. return
+    pos = local sp.offset
+    end = sp.offset + sp.length
+    when end > data.len. return
+
+    while pos < end and not st.done.
+        b0 = data[pos]
+        pos <- pos + 1
+
+        ;; Operands: 28 (I16), 32..254 (compact ints), 255 (16.16 fixed-point).
+        if b0 >= 32 and b0 <= 246.
+            when st.sp < 48.
+                st.stack[st.sp] <- /refl/convert F32 (I32 b0 - 139)
+                st.sp <- st.sp + 1
+            continue
+        else if b0 >= 247 and b0 <= 250.
+            when pos >= end. return
+            b1 = data[pos]
+            pos <- pos + 1
+            when st.sp < 48.
+                st.stack[st.sp] <- /refl/convert F32 ((I32 b0 - 247) * 256 + I32 b1 + 108)
+                st.sp <- st.sp + 1
+            continue
+        else if b0 >= 251 and b0 <= 254.
+            when pos >= end. return
+            b1 = data[pos]
+            pos <- pos + 1
+            when st.sp < 48.
+                st.stack[st.sp] <- /refl/convert F32 (-(I32 b0 - 251) * 256 - I32 b1 - 108)
+                st.sp <- st.sp + 1
+            continue
+        else if b0 == 28.
+            when pos + 2 > end. return
+            v = readI16BE data pos
+            pos <- pos + 2
+            when st.sp < 48.
+                st.stack[st.sp] <- /refl/convert F32 v
+                st.sp <- st.sp + 1
+            continue
+        else when b0 == 255.
+            when pos + 4 > end. return
+            v = readI32BE data pos
+            pos <- pos + 4
+            when st.sp < 48.
+                st.stack[st.sp] <- /refl/convert F32 v / 65536.0
+                st.sp <- st.sp + 1
+            continue
+
+        ;; Stem hints: hstem (1), vstem (3), hstemhm (18), vstemhm (23).
+        if b0 == 1 or b0 == 3 or b0 == 18 or b0 == 23.
+            cnt = st.sp
+            base = if not st.have_width and cnt band 1 == 1. USize 1 else USize 0
+            st.have_width <- true
+            st.n_stems <- st.n_stems + /instr/castWrap U32 ((cnt - base) / 2)
+            st.sp <- 0
+        else if b0 == 19 or b0 == 20.
+            ;; hintmask (19) / cntrmask (20): remaining stack holds implicit vstem pairs before mask bytes.
+            cnt = st.sp
+            when cnt > 0.
+                base = if not st.have_width and cnt band 1 == 1. USize 1 else USize 0
+                st.have_width <- true
+                st.n_stems <- st.n_stems + /instr/castWrap U32 ((cnt - base) / 2)
+            st.have_width <- true
+            st.sp <- 0
+            mask_bytes = USize ((st.n_stems + 7) / 8)
+            when pos + mask_bytes > end. return
+            pos <- pos + mask_bytes
+        else if b0 == 21.
+            ;; rmoveto
+            base = if not st.have_width and st.sp > 2. USize 1 else USize 0
+            st.have_width <- true
+            when st.sp >= base + 2.
+                emitMove st out st.stack[base] st.stack[base + 1]
+            st.sp <- 0
+        else if b0 == 22.
+            ;; hmoveto
+            base = if not st.have_width and st.sp > 1. USize 1 else USize 0
+            st.have_width <- true
+            when st.sp >= base + 1.
+                emitMove st out st.stack[base] 0.0
+            st.sp <- 0
+        else if b0 == 4.
+            ;; vmoveto
+            base = if not st.have_width and st.sp > 1. USize 1 else USize 0
+            st.have_width <- true
+            when st.sp >= base + 1.
+                emitMove st out 0.0 st.stack[base]
+            st.sp <- 0
+        else if b0 == 5.
+            ;; rlineto
+            i = local USize 0
+            while i + 1 < st.sp.
+                emitLine st out st.stack[i] st.stack[i + 1]
+                i <- i + 2
+            st.sp <- 0
+        else if b0 == 6 or b0 == 7.
+            ;; hlineto (6) / vlineto (7)
+            horiz = local b0 == 6
+            i = local USize 0
+            while i < st.sp.
+                if horiz. emitLine st out st.stack[i] 0.0
+                else emitLine st out 0.0 st.stack[i]
+                horiz <- not horiz
+                i <- i + 1
+            st.sp <- 0
+        else if b0 == 8.
+            ;; rrcurveto
+            i = local USize 0
+            while i + 5 < st.sp.
+                emitCubic st out st.stack[i] st.stack[i + 1] st.stack[i + 2] st.stack[i + 3] st.stack[i + 4] st.stack[i + 5]
+                i <- i + 6
+            st.sp <- 0
+        else if b0 == 24.
+            ;; rcurveline
+            i = local USize 0
+            while i + 7 < st.sp.
+                emitCubic st out st.stack[i] st.stack[i + 1] st.stack[i + 2] st.stack[i + 3] st.stack[i + 4] st.stack[i + 5]
+                i <- i + 6
+            when i + 1 < st.sp.
+                emitLine st out st.stack[i] st.stack[i + 1]
+            st.sp <- 0
+        else if b0 == 25.
+            ;; rlinecurve
+            i = local USize 0
+            while i + 7 < st.sp.
+                emitLine st out st.stack[i] st.stack[i + 1]
+                i <- i + 2
+            when i + 5 < st.sp.
+                emitCubic st out st.stack[i] st.stack[i + 1] st.stack[i + 2] st.stack[i + 3] st.stack[i + 4] st.stack[i + 5]
+            st.sp <- 0
+        else if b0 == 26.
+            ;; vvcurveto
+            i = local USize 0
+            dx1 = local F32 0.0
+            when st.sp band 1 == 1.
+                dx1 <- st.stack[0]
+                i <- 1
+            while i + 3 < st.sp.
+                emitCubic st out dx1 st.stack[i] st.stack[i + 1] st.stack[i + 2] 0.0 st.stack[i + 3]
+                dx1 <- 0.0
+                i <- i + 4
+            st.sp <- 0
+        else if b0 == 27.
+            ;; hhcurveto
+            i = local USize 0
+            dy1 = local F32 0.0
+            when st.sp band 1 == 1.
+                dy1 <- st.stack[0]
+                i <- 1
+            while i + 3 < st.sp.
+                emitCubic st out st.stack[i] dy1 st.stack[i + 1] st.stack[i + 2] st.stack[i + 3] 0.0
+                dy1 <- 0.0
+                i <- i + 4
+            st.sp <- 0
+        else if b0 == 30 or b0 == 31.
+            ;; vhcurveto (30) / hvcurveto (31): optional 5th operand on final curve sets the perpendicular end delta.
+            horiz = local b0 == 31
+            i = local USize 0
+            while i + 3 < st.sp.
+                rem = st.sp - i
+                if horiz.
+                    extra_x = if rem == 5. st.stack[i + 4] else F32 0.0
+                    emitCubic st out st.stack[i] 0.0 st.stack[i + 1] st.stack[i + 2] extra_x st.stack[i + 3]
+                    i <- i + (if rem == 5. USize 5 else USize 4)
+                else
+                    extra_y = if rem == 5. st.stack[i + 4] else F32 0.0
+                    emitCubic st out 0.0 st.stack[i] st.stack[i + 1] st.stack[i + 2] st.stack[i + 3] extra_y
+                    i <- i + (if rem == 5. USize 5 else USize 4)
+                horiz <- not horiz
+            st.sp <- 0
+        else if b0 == 10.
+            ;; callsubr (local)
+            when st.sp == 0. return
+            st.sp <- st.sp - 1
+            idx_i = /instr/floatToIntSat I32 st.stack[st.sp] + subrBias local_subrs.count
+            when idx_i >= 0.
+                when indexEntry data local_subrs (/refl/convert U32 idx_i) is val sub_sp.
+                    execCharString data tbl local_subrs sub_sp (depth + 1) st out
+        else if b0 == 29.
+            ;; callgsubr (global)
+            when st.sp == 0. return
+            st.sp <- st.sp - 1
+            idx_i = /instr/floatToIntSat I32 st.stack[st.sp] + subrBias tbl.global_subrs.count
+            when idx_i >= 0.
+                when indexEntry data tbl.global_subrs (/refl/convert U32 idx_i) is val sub_sp.
+                    execCharString data tbl local_subrs sub_sp (depth + 1) st out
+        else if b0 == 11.
+            ;; return
+            return
+        else if b0 == 14.
+            ;; endchar
+            when st.has_contour.
+                out.append CffCmd{ .close }
+                st.has_contour <- false
+            st.have_width <- true
+            st.sp <- 0
+            st.done <- true
+            return
+        else if b0 == 12.
+            when pos >= end. return
+            b1 = data[pos]
+            pos <- pos + 1
+            if b1 == 34 and st.sp >= 7.
+                ;; hflex
+                emitCubic st out st.stack[0] 0.0 st.stack[1] st.stack[2] st.stack[3] 0.0
+                emitCubic st out st.stack[4] 0.0 st.stack[5] (-st.stack[2]) st.stack[6] 0.0
+                st.sp <- 0
+            else if b1 == 35 and st.sp >= 13.
+                ;; flex
+                emitCubic st out st.stack[0] st.stack[1] st.stack[2] st.stack[3] st.stack[4] st.stack[5]
+                emitCubic st out st.stack[6] st.stack[7] st.stack[8] st.stack[9] st.stack[10] st.stack[11]
+                st.sp <- 0
+            else if b1 == 36 and st.sp >= 9.
+                ;; hflex1
+                dy6 = -(st.stack[1] + st.stack[3] + st.stack[7])
+                emitCubic st out st.stack[0] st.stack[1] st.stack[2] st.stack[3] st.stack[4] 0.0
+                emitCubic st out st.stack[5] 0.0 st.stack[6] st.stack[7] st.stack[8] dy6
+                st.sp <- 0
+            else if b1 == 37 and st.sp >= 11.
+                ;; flex1
+                sum_dx = st.stack[0] + st.stack[2] + st.stack[4] + st.stack[6] + st.stack[8]
+                sum_dy = st.stack[1] + st.stack[3] + st.stack[5] + st.stack[7] + st.stack[9]
+                dx6 = if /math/abs sum_dx > /math/abs sum_dy. st.stack[10] else -sum_dx
+                dy6 = if /math/abs sum_dx > /math/abs sum_dy. -sum_dy else st.stack[10]
+                emitCubic st out st.stack[0] st.stack[1] st.stack[2] st.stack[3] st.stack[4] st.stack[5]
+                emitCubic st out st.stack[6] st.stack[7] st.stack[8] st.stack[9] dx6 dy6
+                st.sp <- 0
+            else if b1 == 9 and st.sp >= 1.
+                ;; abs
+                st.stack[st.sp - 1] <- /math/abs st.stack[st.sp - 1]
+            else if b1 == 10 and st.sp >= 2.
+                ;; add
+                st.stack[st.sp - 2] <- st.stack[st.sp - 2] + st.stack[st.sp - 1]
+                st.sp <- st.sp - 1
+            else if b1 == 11 and st.sp >= 2.
+                ;; sub
+                st.stack[st.sp - 2] <- st.stack[st.sp - 2] - st.stack[st.sp - 1]
+                st.sp <- st.sp - 1
+            else if b1 == 12 and st.sp >= 2.
+                ;; div
+                d = st.stack[st.sp - 1]
+                st.stack[st.sp - 2] <- if /math/abs d > 0.000001. st.stack[st.sp - 2] / d else 0.0
+                st.sp <- st.sp - 1
+            else if b1 == 14 and st.sp >= 1.
+                ;; neg
+                st.stack[st.sp - 1] <- -st.stack[st.sp - 1]
+            else if b1 == 18 and st.sp >= 1.
+                ;; drop
+                st.sp <- st.sp - 1
+            else if b1 == 20 and st.sp >= 2.
+                ;; put (val, idx)
+                ti = /instr/floatToIntSat I32 st.stack[st.sp - 1]
+                when ti >= 0 and ti < 32.
+                    st.transient[/refl/convert USize ti] <- st.stack[st.sp - 2]
+                st.sp <- st.sp - 2
+            else if b1 == 21 and st.sp >= 1.
+                ;; get (idx)
+                ti = /instr/floatToIntSat I32 st.stack[st.sp - 1]
+                st.stack[st.sp - 1] <- if
+                    ti >= 0
+                    ti < 32
+                .
+                    st.transient[/refl/convert USize ti] else 0.0
+            else if b1 == 24 and st.sp >= 2.
+                ;; mul
+                st.stack[st.sp - 2] <- st.stack[st.sp - 2] * st.stack[st.sp - 1]
+                st.sp <- st.sp - 1
+            else if b1 == 26 and st.sp >= 1.
+                ;; sqrt
+                v = st.stack[st.sp - 1]
+                st.stack[st.sp - 1] <- if v > 0.0. /math/sqrt v else 0.0
+            else if b1 == 27 and st.sp >= 1 and st.sp < 48.
+                ;; dup
+                st.stack[st.sp] <- st.stack[st.sp - 1]
+                st.sp <- st.sp + 1
+            else if b1 == 28 and st.sp >= 2.
+                ;; exch
+                tmp = st.stack[st.sp - 1]
+                st.stack[st.sp - 1] <- st.stack[st.sp - 2]
+                st.stack[st.sp - 2] <- tmp
+            else if b1 == 22 and st.sp >= 4.
+                ;; ifelse (s1, s2, v1, v2)
+                s1 = st.stack[st.sp - 4]
+                s2 = st.stack[st.sp - 3]
+                v1 = st.stack[st.sp - 2]
+                v2 = st.stack[st.sp - 1]
+                st.stack[st.sp - 4] <- if v1 <= v2. s1 else s2
+                st.sp <- st.sp - 3
+            else
+                st.sp <- 0
+        else
+            return
+
+;;; Extracted CFF glyph outline bounds.
+public CffBounds = struct {
+    .x_min: F32 = 0.0
+    .y_min: F32 = 0.0
+    .x_max: F32 = 0.0
+    .y_max: F32 = 0.0
+    .has_bounds: Bool = false
+}
+
+;;; Extract Type 2 CharString vector outline commands for `gid` into `out`, returning bounding box.
+public extractCffOutline = fun
+    data: ptr $Rd slice U8
+    tbl: ptr $Rt CffTable
+    gid: U32
+    out: ptr $Ro (/mem/ArrayList $R CffCmd)
+-> CffBounds with [
+    /mem/Read Rd
+    /mem/Read Rt
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when not tbl.valid or gid >= tbl.charstrings.count. return CffBounds{}
+    cs_span = indexEntry data tbl.charstrings gid orelse return CffBounds{}
+    lsub = localSubrsForGlyph data tbl gid
+    st = local T2State{ .scale_x = tbl.scale_x, .scale_y = tbl.scale_y }
+    execCharString data tbl lsub cs_span 0 @st out
+    when st.has_contour.
+        out.append CffCmd{ .close }
+    if st.has_bounds.
+        CffBounds{
+            .x_min = st.x_min
+            .y_min = st.y_min
+            .x_max = st.x_max
+            .y_max = st.y_max
+            .has_bounds = true
+        }
+    else
+        CffBounds{}

@@ -190,3 +190,78 @@ test zero_heap_allocations_after_warmup = fun () -> () with [/mem/ReadWrite 'Sha
             alloc.allocRaw n al
         (/mem/Alloc 'Shared).resizeRaw b al n => alloc.resizeRaw b al n
         (/mem/Alloc 'Shared).freeRaw b al => alloc.freeRaw b al
+
+test labeled_sibling_preserves_unlabeled_ordinals_and_same_frame_click = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 300.0 200.0
+        defer h.deinit ()
+
+        show_labeled = local false
+        tail_id_1 = local core/ElementId.none
+        tail_id_2 = local core/ElementId.none
+        btn_id = core/ElementId.global "sf_click_btn"
+        clicks = local U32 0
+
+        build = fun ().
+            when show_labeled.
+                core/box { .id = "optional_header", .sizing = core/fixed2 40.0 20.0 }. fun (). ()
+            tid = core/Ui.openBox { .sizing = core/fixed2 40.0 20.0 }
+            core/Ui.closeBox ()
+            if not show_labeled. tail_id_1 <- tid else tail_id_2 <- tid
+            bi = core/boxInteract { .id_raw = btn_id, .sizing = core/fixed2 80.0 30.0, .interactive = true }. fun (). ()
+            when bi.clicked. clicks <- clicks + 1
+
+        h.step build
+        show_labeled <- true
+        h.step build
+        /testing/expectEqual tail_id_1 tail_id_2
+
+        ;; Same-frame mouse press + release (e.g. touchpad tap) fires `.clicked` in a single frame!
+        rb = h.rectOf btn_id orelse /ctrl/fail 'Missing "sf_click_btn"
+        h.input.setPointer (rb.centerX ()) (rb.centerY ())
+        h.input.pressMouse core/mouse_left
+        h.input.releaseMouse core/mouse_left
+        h.step build
+        /testing/expectEqual (U32 1) clicks
+
+test nested_scroll_axis_routing_and_rtl_horizontal_scroll = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 300.0 200.0
+        defer h.deinit ()
+
+        outer_y = local F32 0.0
+        inner_x = local F32 0.0
+
+        build = fun ().
+            ;; Vertical outer scroll container wrapping a horizontal-only RTL inner scroll container.
+            sv_out = core/scroll {
+                .id = "outer_v"
+                .sizing = core/fixed2 200.0 100.0
+                .layout = .col
+            } { .clip_x = true, .clip_y = true, .scroll_y = true }. fun ().
+                core/withDirection .rtl. fun ().
+                    sv_in = core/scroll {
+                        .id = "inner_h"
+                        .sizing = core/fixed2 180.0 60.0
+                        .layout = .row
+                    } { .clip_x = true, .clip_y = true, .scroll_x = true }. fun ().
+                        core/box { .sizing = core/fixed2 320.0 40.0 }. fun (). ()
+                    inner_x <- sv_in.scroll_offset[0]
+                core/box { .sizing = core/fixed2 180.0 200.0 }. fun (). ()
+            outer_y <- sv_out.scroll_offset[1]
+
+        h.step build
+        ;; Vertical wheel over the horizontal-only inner box routes to the vertical outer container!
+        h.input.setPointer 50.0 30.0
+        h.input.scroll_dy <- 40.0
+        h.input.scroll_dx <- 25.0
+        h.step build
+        h.step build
+        test_drv/expectApprox outer_y 40.0 0.05
+        test_drv/expectApprox inner_x 25.0 0.05

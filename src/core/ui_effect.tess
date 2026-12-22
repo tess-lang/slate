@@ -47,20 +47,26 @@ public Ui = effect.
     currentDirection : fun () -> t/Direction
     ;;; Query the active inherited `TextStyle`.
     currentTextStyle : fun () -> t/TextStyle
-    ;;; Resolve a style class with state flags against the active `StyleSheet` and override stack.
-    resolveClass : fun class_id: t/StyleClassId, flags: t/StateFlags -> t/ResolvedStyle
+    ;;; Resolve a style class with state flags and local overrides against the active `StyleSheet` and override stack.
+    resolveClass : fun class_id: t/StyleClassId, flags: t/StateFlags, local_patch: t/StylePatch -> t/ResolvedStyle
     ;;; Query previous-frame bounds and current-frame pointer/focus interaction for `id`.
     queryInteraction : fun id: t/ElementId -> t/Interaction
     ;;; Return a copy of the current frame's `FrameInput` snapshot.
     frameInput : fun () -> inp/FrameInput
+    ;;; Return `true` if the pointer moved since the previous frame.
+    pointerMoved : fun () -> Bool
+    ;;; Consume an `Escape` press exclusively for the topmost dismissible overlay `owner_id`.
+    consumeEscape : fun owner_id: t/ElementId -> Bool
     ;;; Request a platform cursor shape hint for this frame.
     setCursor : fun shape: t/CursorShape -> ()
     ;;; Request copying UTF-8 `text` to the host clipboard in `FrameOutput`.
     copyToClipboard : fun text: ptr $R slice U8 -> () with [/mem/Read R]
     ;;; Request host clipboard paste text on the next frame in `FrameOutput`.
     requestPaste : fun () -> ()
-    ;;; Programmatically move keyboard focus to `id`.
-    requestFocus : fun id: t/ElementId -> ()
+    ;;; Return the currently focused `ElementId` (`ElementId.none` when unfocused).
+    focusedId : fun () -> t/ElementId
+    ;;; Programmatically move focus to `id` (`via_keyboard` controls keyboard focus-ring visibility).
+    requestFocus : fun id: t/ElementId, via_keyboard: Bool -> ()
     ;;; Programmatically clear keyboard focus.
     releaseFocus : fun () -> ()
     ;;; Programmatically update persisted scroll offset `(sx, sy)` on scrollable container `id`.
@@ -90,6 +96,7 @@ private OpenBoxFrame = struct {
     .pushed_dir: Bool = false
     .pushed_text: Bool = false
     .pushed_id: Bool = false
+    .pushed_opacity: Bool = false
 }
 
 ;;; Standalone region-polymorphic immediate-mode UI runtime context.
@@ -102,6 +109,18 @@ public UiContext = fun R: Region -> Type. newtype struct {
     .stylesheets: /mem/ArrayList R (style_mod/StyleSheet R) = (/mem/ArrayList R (style_mod/StyleSheet R)).empty
     ;;; Previous frame's z-ordered `HitEntry` list queried during `beginFrame`.
     .prev_hits: /mem/ArrayList R inp/HitEntry = (/mem/ArrayList R inp/HitEntry).empty
+    ;;; Previous frame's nested floating root parent links for descendant `outside_clicked` checks.
+    .prev_float_parents: /mem/ArrayList R arena_mod/FloatParentLink = (/mem/ArrayList R arena_mod/FloatParentLink).empty
+    ;;; Previous frame's topmost dismissible overlay ID eligible to consume `Escape`.
+    .top_escape_id: t/ElementId = t/ElementId.none
+    ;;; `true` once an overlay has consumed `Escape` on the current frame.
+    .escape_consumed: Bool = false
+    ;;; Previous frame's pointer X coordinate for detecting actual pointer motion.
+    .prev_pointer_x: F32 = -1.0
+    ;;; Previous frame's pointer Y coordinate for detecting actual pointer motion.
+    .prev_pointer_y: F32 = -1.0
+    ;;; `true` when the pointer coordinates changed compared to the previous frame.
+    .pointer_moved: Bool = false
     ;;; Current frame's input snapshot.
     .input: inp/FrameInput = inp/FrameInput{}
     ;;; Current frame's host output hints.
@@ -128,6 +147,8 @@ public UiContext = fun R: Region -> Type. newtype struct {
     .override_stack: /mem/ArrayList R style_mod/ClassOverrideEntry = (/mem/ArrayList R style_mod/ClassOverrideEntry).empty
     ;;; Inherited `TextStyle` stack.
     .text_style_stack: /mem/ArrayList R t/TextStyle = (/mem/ArrayList R t/TextStyle).empty
+    ;;; Hierarchical opacity multiplier stack (`1.0` at root).
+    .opacity_stack: /mem/ArrayList R F32 = (/mem/ArrayList R F32).empty
 } with
     ;;; Initialize a `UiContext R` with built-in dark (`sheet_default`) and light (`sheet_light`) themes.
     init = fun () -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
@@ -149,12 +170,14 @@ public UiContext = fun R: Region -> Type. newtype struct {
             i <- i + 1
         self.stylesheets.deinit ()
         self.prev_hits.deinit ()
+        self.prev_float_parents.deinit ()
         self.box_stack.deinit ()
         self.id_stack.deinit ()
         self.dir_stack.deinit ()
         self.sheet_stack.deinit ()
         self.override_stack.deinit ()
         self.text_style_stack.deinit ()
+        self.opacity_stack.deinit ()
 
     ;;; Register a custom `StyleSheet` (compiling if needed) and return its `StyleSheetId`.
     registerStyleSheet = fun self: ptr $Rs Self, sheet_in: style_mod/StyleSheet R -> t/StyleSheetId
@@ -198,7 +221,37 @@ public UiContext = fun R: Region -> Type. newtype struct {
         n = self.text_style_stack.len ()
         if n > 0. (self.text_style_stack.slice ())[n - 1] else t/TextStyle{}
 
+    ;;; Return the active inherited opacity multiplier.
+    private topOpacity = fun self: ptr $Rs Self -> F32 with [/mem/Read Rs, /mem/Read R].
+        n = self.opacity_stack.len ()
+        if n > 0. (self.opacity_stack.slice ())[n - 1] else 1.0
+
+    ;;; Return `true` when `child_id` is equal to or nested under floating root `ancestor_id`.
+    private isFloatingDescendantOf = fun
+        self: ptr $Rs Self
+        child_id: t/ElementId
+        ancestor_id: t/ElementId
+    -> Bool with [/mem/Read Rs, /mem/Read R].
+        when child_id == t/ElementId.none or ancestor_id == t/ElementId.none. return false
+        when child_id == ancestor_id. return true
+        links = self.prev_float_parents.slice ()
+        cur = local child_id
+        steps = local U32 0
+        while cur != t/ElementId.none and steps < 16.
+            next_p = local t/ElementId.none
+            i = local USize 0
+            while i < links.len.
+                when links[i].id == cur.
+                    next_p <- links[i].parent_id
+                    break
+                i <- i + 1
+            when next_p == ancestor_id. return true
+            cur <- next_p
+            steps <- steps + 1
+        false
+
     ;;; Derive a hierarchical `ElementId` from the current `id_stack` and optional explicit ID fields.
+    ;;; Labelled elements do not increment `next_ordinal` so conditional labelled siblings never shift unlabelled IDs.
     private nextElementId = fun
         self: ptr $Rs Self
         id_label: opt ptr 'Constant slice U8
@@ -210,11 +263,12 @@ public UiContext = fun R: Region -> Type. newtype struct {
         n = self.id_stack.len ()
         when n == 0. return t/ElementId.fromRaw 1
         top = @(self.id_stack.slice ())[n - 1]
-        ord = top.next_ordinal
-        top.next_ordinal <- ord + 1
         match id_label.
             val lbl => t/ElementId.mixLabel top.base_id lbl id_index
-            null => t/ElementId.mixOrdinal top.base_id ord
+            null => do
+                ord = top.next_ordinal
+                top.next_ordinal <- ord + 1
+                t/ElementId.mixOrdinal top.base_id ord
 
     ;;; Compute previous-frame bounds and current-frame interaction state for `id`.
     public queryInteractionFor = fun self: ptr $Rs Self, id: t/ElementId -> t/Interaction
@@ -244,11 +298,12 @@ public UiContext = fun R: Region -> Type. newtype struct {
             focus_kb = focused and self.store.focus.focus_via_keyboard
 
             primary_pressed = self.input.isMousePressed inp/mouse_left
+            hit_inside_floating = self.isFloatingDescendantOf self.hit.hit_floating_root_id id
             outside_clicked = id != t/ElementId.none
                 and primary_pressed
                 and (
                     self.hit.clicked_modal_backdrop_root == id
-                        or (st != null and not rect.isEmpty () and self.hit.hit_floating_root_id != id and not rect.contains self.input.pointer_x self.input.pointer_y)
+                        or (st != null and not rect.isEmpty () and not hit_inside_floating and not rect.contains self.input.pointer_x self.input.pointer_y)
                 )
 
             t/Interaction{
@@ -267,18 +322,20 @@ public UiContext = fun R: Region -> Type. newtype struct {
                 .content_size = content_sz
             }
 
-    ;;; Resolve a style class with `flags` directly into `out` without copying `StylePatch` or `ResolvedStyle`.
+    ;;; Resolve a style class with `flags` directly into `out` and write un-opacified typography into `out_raw_text`.
     private resolveStyleInto = fun
         self: ptr $Rs Self
         class_id: t/StyleClassId
         flags: t/StateFlags
         local_patch: ptr $Rp t/StylePatch
         out: ptr $Ro t/ResolvedStyle
-    -> () with [/mem/Read Rs, /mem/Read R, /mem/Read Rp, /mem/Write Ro].
+        out_raw_text: ptr $Rrt t/TextStyle
+    -> () with [/mem/Read Rs, /mem/Read R, /mem/Read Rp, /mem/Write Ro, /mem/Write Rrt].
         sidx = self.activeSheetIndex ()
         sh = @(self.stylesheets.slice ())[sidx]
         top_ts = local self.topTextStyle ()
-        sh.resolveInto class_id flags @top_ts (self.override_stack.slice ()) local_patch out
+        top_op = self.topOpacity ()
+        sh.resolveInto class_id flags @top_ts (self.override_stack.slice ()) local_patch top_op out out_raw_text
 
     ;;; Resolve a style class with `flags` against the active `StyleSheet`, overrides, and local `patch`.
     private resolveStyleFor = fun
@@ -289,7 +346,8 @@ public UiContext = fun R: Region -> Type. newtype struct {
     -> t/ResolvedStyle with [/mem/Read Rs, /mem/Read R].
         lp = local local_patch
         out = local t/ResolvedStyle{}
-        self.resolveStyleInto class_id flags @lp @out
+        raw_ts = local t/TextStyle{}
+        self.resolveStyleInto class_id flags @lp @out @raw_ts
         out
 
     ;;; Attach child node index `child_idx` to parent node index `parent_idx`.
@@ -331,12 +389,21 @@ public UiContext = fun R: Region -> Type. newtype struct {
     public beginFrame = fun self: ptr $Rs Self, input: ptr $Ri inp/FrameInput -> ()
         with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /mem/Read Ri, /ctrl/Err].
             self.frame_index <- self.frame_index + 1
+            self.pointer_moved <- self.frame_index > 1
+                and (/math/abs (input.pointer_x - self.prev_pointer_x) > 0.01 or /math/abs (input.pointer_y - self.prev_pointer_y) > 0.01)
+            self.prev_pointer_x <- input.pointer_x
+            self.prev_pointer_y <- input.pointer_y
             self.input <- input.*
             self.output <- inp/FrameOutput.empty
+            self.escape_consumed <- false
 
-            ;; Swap last frame's hit entries into `prev_hits` without reallocating after warmup.
+            ;; Swap last frame's hit entries, floating parent links, and topmost escape target.
             self.prev_hits.clear ()
             self.prev_hits.appendSlice (self.arena.hit_entries.slice ())
+            self.prev_float_parents.clear ()
+            self.prev_float_parents.appendSlice (self.arena.float_parents.slice ())
+            esc_sl = self.arena.escape_targets.slice ()
+            self.top_escape_id <- if esc_sl.len > 0. esc_sl[esc_sl.len - 1] else t/ElementId.none
 
             primary_pressed = self.input.isMousePressed inp/mouse_left
             primary_released = self.input.isMouseReleased inp/mouse_left
@@ -344,27 +411,34 @@ public UiContext = fun R: Region -> Type. newtype struct {
 
             self.hit <- inp/resolveHitTest (self.prev_hits.slice ()) self.input.pointer_x self.input.pointer_y self.input.pointer_in_window primary_pressed
 
-            ;; Route wheel scrolling to the topmost scrollable container under the pointer.
-            when self.hit.scroll_target_id != t/ElementId.none
-                and (/math/abs self.input.scroll_dx > 0.0001 or /math/abs self.input.scroll_dy > 0.0001)
+            ;; Route wheel scrolling independently along X and Y axes to matching scrollable containers.
+            when
+                /math/abs self.input.scroll_dx > 0.0001
+                self.hit.scroll_x_target_id != t/ElementId.none
             .
-                self.store.scrollBy self.hit.scroll_target_id self.input.scroll_dx self.input.scroll_dy
+                self.store.scrollBy self.hit.scroll_x_target_id self.input.scroll_dx 0.0
+            when
+                /math/abs self.input.scroll_dy > 0.0001
+                self.hit.scroll_y_target_id != t/ElementId.none
+            .
+                self.store.scrollBy self.hit.scroll_y_target_id 0.0 self.input.scroll_dy
 
-            ;; Update pointer capture (`active_id`), mouse-driven keyboard focus, and click/release edges.
+            ;; Update pointer capture (`active_id`), mouse-driven focus (`via_keyboard = false`),
+            ;; and click/release edges (handling same-frame press + release cleanly).
             self.clicked_id <- t/ElementId.none
             self.released_id <- t/ElementId.none
-            if primary_pressed.
+            when primary_pressed.
                 self.active_id <- self.hit.hovered_id
                 if self.hit.hovered_id != t/ElementId.none and self.hit.hovered_focusable.
-                    self.store.focus.requestFocus self.hit.hovered_id true
+                    self.store.focus.requestFocus self.hit.hovered_id false
                 else
                     self.store.focus.releaseFocus ()
-            else if primary_released.
+            when primary_released.
                 self.released_id <- self.active_id
                 when self.active_id != t/ElementId.none and self.active_id == self.hit.hovered_id.
                     self.clicked_id <- self.active_id
                 self.active_id <- t/ElementId.none
-            else unless primary_down.
+            when not primary_pressed and not primary_released and not primary_down.
                 self.active_id <- t/ElementId.none
 
             ;; Process keyboard Tab/Shift+Tab navigation against last frame's modal-scoped focus ring.
@@ -378,10 +452,12 @@ public UiContext = fun R: Region -> Type. newtype struct {
             self.sheet_stack.clear ()
             self.override_stack.clear ()
             self.text_style_stack.clear ()
+            self.opacity_stack.clear ()
 
             self.id_stack.append IdScopeFrame{ .base_id = t/ElementId.fromRaw 0x9E37_79B9_7F4A_7C15, .next_ordinal = 0 }
             self.dir_stack.append .ltr
             self.sheet_stack.append t/StyleSheetId.default
+            self.opacity_stack.append 1.0
 
             ;; Seed default inherited typography from `class_root` of `sheet_default`.
             root_style = self.resolveStyleFor t/class_root t/StateFlags.none t/StylePatch.empty
@@ -409,7 +485,9 @@ public UiContext = fun R: Region -> Type. newtype struct {
             flags <- flags.withFlag t/StateFlags.bit_disabled desc.disabled
             flags <- flags.withFlag t/StateFlags.bit_focus_via_keyboard (inter.focus_via_keyboard and not desc.disabled)
 
-            when inter.hovered and not desc.disabled.
+            hover_or_drag = (inter.hovered or inter.pressed) and not desc.disabled
+            hover_disabled = desc.disabled and id != t/ElementId.none and self.hit.hovered_disabled_id == id
+            when hover_or_drag or hover_disabled.
                 when desc.cursor is val cur.
                     self.output.cursor_shape <- cur
 
@@ -475,8 +553,10 @@ public UiContext = fun R: Region -> Type. newtype struct {
             nd.disabled <- desc.disabled
             nd.cursor <- desc.cursor
             nd.flags <- flags
-            self.resolveStyleInto desc.class flags @desc.style @nd.style
+            raw_child_ts = local t/TextStyle{}
+            self.resolveStyleInto desc.class flags @desc.style @nd.style @raw_child_ts
             child_ts = nd.style.text
+            child_op = nd.style.opacity
 
             self.attachChildNode parent_idx node_idx
 
@@ -493,13 +573,15 @@ public UiContext = fun R: Region -> Type. newtype struct {
             pushed_dir = desc.direction != null
             when desc.direction is val d.
                 self.dir_stack.append d
-            self.text_style_stack.append child_ts
+            self.text_style_stack.append raw_child_ts
+            self.opacity_stack.append child_op
             self.id_stack.append IdScopeFrame{ .base_id = id, .next_ordinal = 0 }
             self.box_stack.append OpenBoxFrame{
                 .node_idx = node_idx
                 .pushed_dir = pushed_dir
                 .pushed_text = true
                 .pushed_id = true
+                .pushed_opacity = true
             }
             id
 
@@ -511,6 +593,8 @@ public UiContext = fun R: Region -> Type. newtype struct {
                 _ = self.dir_stack.pop ()
             when fr.pushed_text and self.text_style_stack.len () > 1.
                 _ = self.text_style_stack.pop ()
+            when fr.pushed_opacity and self.opacity_stack.len () > 1.
+                _ = self.opacity_stack.pop ()
             when fr.pushed_id and self.id_stack.len () > 1.
                 _ = self.id_stack.pop ()
 
@@ -540,9 +624,23 @@ public UiContext = fun R: Region -> Type. newtype struct {
                 self.output.cursor_shape <- cur
 
         resolved = local t/ResolvedStyle{}
-        self.resolveStyleInto desc.class flags @desc.style @resolved
-        final_ts = style_mod/applyTextPatch resolved.text desc.text_style
-        span_bg = if desc.bg is val c. val c else if resolved.bg[3] > 0.0001. val resolved.bg else null
+        raw_ts = local t/TextStyle{}
+        self.resolveStyleInto desc.class flags @desc.style @resolved @raw_ts
+        final_ts = local style_mod/applyTextPatch resolved.text desc.text_style
+        ;; Apply inherited opacity if `desc.text_style.color` overrode `resolved.text.color`.
+        when desc.text_style.color != null.
+            final_ts.color <- [
+                final_ts.color[0]
+                final_ts.color[1]
+                final_ts.color[2]
+                final_ts.color[3] * resolved.opacity
+            ]
+        span_bg = if desc.bg is val c.
+            val [c[0], c[1], c[2], c[3] * resolved.opacity]
+        else if resolved.bg[3] > 0.0001.
+            val resolved.bg
+        else
+            null
 
         text_start = /instr/castWrap U32 (self.arena.text_bytes.len ())
         self.arena.text_bytes.appendSlice text
@@ -641,6 +739,7 @@ public UiContext = fun R: Region -> Type. newtype struct {
             nd.sizing <- desc.sizing
             nd.aspect_ratio <- desc.aspect_ratio
             nd.image_desc <- desc
+            nd.style.opacity <- self.topOpacity ()
             nd.is_inline_block <- is_ib
             self.attachChildNode parent_idx node_idx
             when is_ib.
@@ -726,10 +825,19 @@ public UiContext = fun R: Region -> Type. newtype struct {
             Ui.popDirection () => do
                 when self.dir_stack.len () > 1.
                     _ = self.dir_stack.pop ()
-            Ui.pushStyleSheet sid => self.sheet_stack.append sid
+            Ui.pushStyleSheet sid => do
+                self.sheet_stack.append sid
+                ;; Seed active stylesheet's un-opacified `class_root` typography while preserving explicit `font_id`/`font_size`.
+                lp = local t/StylePatch.empty
+                sh_res = local t/ResolvedStyle{}
+                sh_raw_ts = local t/TextStyle{}
+                self.resolveStyleInto t/class_root t/StateFlags.none @lp @sh_res @sh_raw_ts
+                self.text_style_stack.append sh_raw_ts
             Ui.popStyleSheet () => do
                 when self.sheet_stack.len () > 1.
                     _ = self.sheet_stack.pop ()
+                when self.text_style_stack.len () > 1.
+                    _ = self.text_style_stack.pop ()
             Ui.pushClassOverride cid patch inc =>
                 self.override_stack.append style_mod/ClassOverrideEntry{
                     .class_id = cid
@@ -747,15 +855,24 @@ public UiContext = fun R: Region -> Type. newtype struct {
                     _ = self.text_style_stack.pop ()
             Ui.currentDirection () => self.topDirection ()
             Ui.currentTextStyle () => self.topTextStyle ()
-            Ui.resolveClass cid flags => self.resolveStyleFor cid flags t/StylePatch.empty
+            Ui.resolveClass cid flags local_patch => self.resolveStyleFor cid flags local_patch
             Ui.queryInteraction id => self.queryInteractionFor id
             Ui.frameInput () => self.input
+            Ui.pointerMoved () => self.pointer_moved
+            Ui.consumeEscape owner_id => do
+                can_consume = not self.escape_consumed
+                    and self.input.keyPressed inp/key_escape
+                    and (self.top_escape_id == t/ElementId.none or self.top_escape_id == owner_id)
+                when can_consume.
+                    self.escape_consumed <- true
+                can_consume
             Ui.setCursor shape => do
                 self.output.cursor_shape <- shape
             Ui.copyToClipboard txt => self.output.setClipboardCopy txt
             Ui.requestPaste () => do
                 self.output.request_clipboard_paste <- true
-            Ui.requestFocus id => self.store.focus.requestFocus id true
+            Ui.focusedId () => self.store.focus.focused_id
+            Ui.requestFocus id via_kb => self.store.focus.requestFocus id via_kb
             Ui.releaseFocus () => self.store.focus.releaseFocus ()
             Ui.setScrollOffset id sx sy => self.store.setScroll id sx sy self.frame_index
             Ui.readStateRaw id th dst => self.store.readSlotRaw id th dst self.frame_index
@@ -771,7 +888,7 @@ public UiContext = fun R: Region -> Type. newtype struct {
             layout_mod/solveFrame R @self.arena @self.store @self.input self.frame_index
             self.store.sweepDead self.frame_index
             self.output.want_capture_pointer <- self.hit.pointer_captured_by_ui or self.active_id != t/ElementId.none
-            self.output.want_capture_keyboard <- self.store.focus.focused_id != t/ElementId.none
+            self.output.want_capture_keyboard <- self.store.focus.focused_id != t/ElementId.none or self.escape_consumed
             self.output.focused_id <- self.store.focus.focused_id
             self.output.hovered_id <- self.hit.hovered_id
             self.arena.commands.slice ()
@@ -780,7 +897,7 @@ public UiContext = fun R: Region -> Type. newtype struct {
     public runFrame = fun
         self: ptr $Rs Self
         input: ptr $Ri inp/FrameInput
-        body: fun () -> () with [Ui, ...$Rest]
+        body: fun () -> $O with [Ui, ...$Rest]
     -> ptr R slice cmds/RenderCommand with [
         /mem/ReadWrite Rs
         /mem/ReadWrite R
@@ -791,7 +908,7 @@ public UiContext = fun R: Region -> Type. newtype struct {
         ...Rest
     ].
         self.beginFrame input
-        self.runUi body
+        _ = self.runUi body
         self.endFrame ()
 
     ;;; Return the slice of visual left-to-right `ShapedGlyph`s referenced by this frame's `GlyphRunCmd`s.
@@ -839,12 +956,12 @@ public box = fun
 ;;; Open a box, run `body`, close it, and return its `Interaction` state.
 public boxInteract = fun
     desc: t/BoxDesc
-    body: fun () -> () with [Ui, ...$Rest]
+    body: fun () -> $O with [Ui, ...$Rest]
 -> t/Interaction with [Ui, ...Rest].
     id = Ui.openBox desc
     do
         defer Ui.closeBox ()
-        body ()
+        _ = body ()
     Ui.queryInteraction id
 
 ;;; Open a logical horizontal flex row container (`.layout = .row`).
@@ -892,7 +1009,7 @@ public floating = fun
 public floatingBox = fun
     desc_in: t/BoxDesc
     fdesc: t/FloatingDesc
-    body: fun () -> () with [Ui, ...$Rest]
+    body: fun () -> $O with [Ui, ...$Rest]
 -> t/Interaction with [Ui, ...Rest].
     desc = local desc_in
     desc.floating <- fdesc
@@ -902,15 +1019,20 @@ public floatingBox = fun
 public scroll = fun
     desc_in: t/BoxDesc
     clip: t/ClipDesc
-    body: fun () -> () with [Ui, ...$Rest]
+    body: fun () -> $O with [Ui, ...$Rest]
 -> t/Interaction with [Ui, ...Rest].
     desc = local desc_in
     desc.clip <- clip
     boxInteract desc body
 
-;;; Emit a flexible empty spacer growing along the main axis.
+;;; Emit a flexible empty spacer growing along both axes.
 public spacer = fun () -> () with [Ui].
     _ = Ui.openBox t/BoxDesc{ .sizing = t/grow2 () }
+    Ui.closeBox ()
+
+;;; Emit a fixed-size empty spacer box (`px x px`).
+public spacerFixed = fun px: F32 -> () with [Ui].
+    _ = Ui.openBox t/BoxDesc{ .sizing = t/fixed2 px px }
     Ui.closeBox ()
 
 ;;; Emit a text leaf or inline span and return its `ElementId`.
@@ -1005,28 +1127,50 @@ public withTextStyle = fun
     defer Ui.popTextStyle ()
     body ()
 
-;;; Read a persisted fixed-size widget state struct `T` for `id`, returning `default_val` if absent.
+;;; Compile-time check ensuring persistent widget state slots only accept region-free POD value types.
+private isPodStateType = fun T: Type -> Bool.
+    match /refl/typeInfo T.
+        .unit _ => true
+        .bool _ => true
+        .int _ => true
+        .float _ => true
+        .enum _ => true
+        .vec _ => true
+        .array ai => isPodStateType ai.elem
+        .opt oi => isPodStateType oi.elem
+        .newtype ni => isPodStateType ni.underlying
+        .struct _ =>
+            /refl/packFold (/refl/fields T) true (fun acc, _, f. acc and isPodStateType f.ty)
+        .union _ =>
+            /refl/packFold (/refl/variants T) true (fun acc, _, v. acc and isPodStateType v.ty)
+        _ => false
+
+;;; Combine structural layout hash and nominal type name to isolate distinct nominal types on the same `ElementId`.
+private stateTypeKey = fun T: Type -> U64.
+    /hash/mixU64 (/refl/layoutHash T) (/hash/fnv1aBytes (/refl/typeName T))
+
+;;; Read a persisted fixed-size POD widget state struct `T` for `id`, returning `default_val` if absent.
 public readState = fun
     T: Type
     id: t/ElementId
     default_val: T
--> T with [Ui].
+-> T with [Ui, isPodStateType T].
     :'H do
         val_loc = local default_val
         dst: ptr 'H slice U8 = /unsafe/eraseAction (/mem/asBytes @val_loc)
-        found = Ui.readStateRaw id (/refl/layoutHash T) dst
+        found = Ui.readStateRaw id (stateTypeKey T) dst
         if found. val_loc else default_val
 
-;;; Persist a fixed-size widget state struct `T` for `id` across frames.
+;;; Persist a fixed-size POD widget state struct `T` for `id` across frames.
 public writeState = fun
     T: Type
     id: t/ElementId
     value: T
--> () with [Ui].
+-> () with [Ui, isPodStateType T].
     :'H do
         val_loc = local value
         src: ptr 'H slice U8 = /unsafe/eraseAction (/mem/asBytes @val_loc)
-        Ui.writeStateRaw id (/refl/layoutHash T) src
+        Ui.writeStateRaw id (stateTypeKey T) src
 
 ;;; Shape and UAX #9 L1/L2-reorder a single-line UTF-8 string into `out` using the active `Ui` shaper
 ;;; and the caller's concrete `Alloc Ra`.

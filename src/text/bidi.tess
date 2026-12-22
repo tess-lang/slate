@@ -651,7 +651,8 @@ public resolveLineLevels = fun
     orig = para.orig_classes.slice ()
     base_lvls = para.levels.slice ()
     para_lvl = para.para_level
-    count = line_end - line_start
+    when line_start >= line_end or line_end > orig.len. return
+    count = /math/min (line_end - line_start) out_levels.len
 
     i = local USize 0
     while i < count.
@@ -728,6 +729,7 @@ public collectLogicalRuns = fun
 ].
     runs = local (/mem/ArrayList R BidiRun).empty
     unwind defer runs.deinit ()
+    when line_start >= line_end or line_end > para.len (). return runs
     count = line_end - line_start
     when count == 0. return runs
 
@@ -736,14 +738,14 @@ public collectLogicalRuns = fun
     resolveLineLevels para line_start line_end line_lvls
     offs = para.byte_offsets.slice ()
 
+    ;; Preserve leading X9-removed characters by absorbing them into the first non-removed run (or para_level if all removed).
     i = local USize 0
     while i < count.
-        lvl = line_lvls[i]
-        when lvl == level_removed.
-            i <- i + 1
-            continue
         r_start: USize = i
-        i <- i + 1
+        while i < count and line_lvls[i] == level_removed.
+            i <- i + 1
+        lvl = if i < count. line_lvls[i] else para.para_level
+        when i < count. i <- i + 1
         while i < count and (line_lvls[i] == lvl or line_lvls[i] == level_removed).
             i <- i + 1
         cp_s = line_start + r_start

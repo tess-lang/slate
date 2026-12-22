@@ -94,6 +94,15 @@ public KeyEvent = struct {
     .mods: Modifiers = Modifiers.none
 }
 
+;;; Return the largest valid UTF-8 codepoint boundary `<= max_bytes` inside `s`.
+public floorUtf8Boundary = fun s: ptr $R slice U8, max_bytes: USize -> USize with [/mem/Read R].
+    when max_bytes >= s.len. return s.len
+    n = local max_bytes
+    ;; Back up past any UTF-8 continuation bytes (`10xxxxxx`) to the start of the split scalar.
+    while n > 0 and s[n] band 0xC0 == 0x80.
+        n <- n - 1
+    n
+
 ;;; Per-frame input snapshot supplied to `UiContext.beginFrame` (zero-allocation, fixed capacity).
 public FrameInput = newtype struct {
     ;;; Viewport width in logical pixels.
@@ -123,15 +132,15 @@ public FrameInput = newtype struct {
     ;;; Active keyboard modifiers for the frame.
     .modifiers: Modifiers = Modifiers.none
     ;;; Queued discrete keyboard events for this frame.
-    .key_events: array 16 KeyEvent = [KeyEvent{}] ** 16
+    .key_events: array 32 KeyEvent = [KeyEvent{}] ** 32
     ;;; Number of populated entries in `key_events`.
     .key_event_count: U8 = 0
     ;;; Queued typed UTF-32 Unicode scalar values for this frame.
-    .chars: array 16 U32 = [U32 0] ** 16
+    .chars: array 32 U32 = [U32 0] ** 32
     ;;; Number of populated entries in `chars`.
     .char_count: U8 = 0
     ;;; Optional incoming UTF-8 clipboard text supplied in response to paste.
-    .paste_text: array 256 U8 = [U8 0] ** 256
+    .paste_text: array 1024 U8 = [U8 0] ** 1024
     ;;; Byte length of `paste_text`.
     .paste_len: U16 = 0
 } with
@@ -185,7 +194,7 @@ public FrameInput = newtype struct {
     ;;; Append a keyboard press or release event.
     pushKey = fun self: ptr $R Self, key: KeyCode, pressed: Bool, repeat: Bool, mods: Modifiers -> ()
         with [/mem/ReadWrite R].
-            when self.key_event_count < 16.
+            when self.key_event_count < 32.
                 self.key_events[USize self.key_event_count] <- KeyEvent{
                     .key = key
                     .pressed = pressed
@@ -196,7 +205,7 @@ public FrameInput = newtype struct {
 
     ;;; Append a typed UTF-32 Unicode scalar value.
     pushChar = fun self: ptr $R Self, cp: U32 -> () with [/mem/ReadWrite R].
-        when self.char_count < 16.
+        when self.char_count < 32.
             self.chars[USize self.char_count] <- cp
             self.char_count <- self.char_count + 1
 
@@ -207,35 +216,63 @@ public FrameInput = newtype struct {
             while it.next () is val cp.
                 self.pushChar cp
 
-    ;;; Populate incoming clipboard paste bytes for this frame.
+    ;;; Populate incoming clipboard paste bytes for this frame (preserving valid UTF-8 boundaries).
     setPasteText = fun self: ptr $R Self, s: ptr $Rs slice U8 -> ()
         with [/mem/ReadWrite R, /mem/Read Rs].
-            n = /math/min s.len (USize 256)
+            n = floorUtf8Boundary s 1024
             i = local USize 0
             while i < n.
                 self.paste_text[i] <- s[i]
                 i <- i + 1
             self.paste_len <- /instr/castWrap U16 n
 
-    ;;; Return `true` if `key` had a press or repeat event on this frame.
+    ;;; Return `true` if `key` had a non-repeat press event without `Ctrl`/`Alt` modifiers.
     keyPressed = fun self: ptr $R Self, key: KeyCode -> Bool with [/mem/Read R].
         i = local USize 0
         n = USize self.key_event_count
         while i < n.
             ev = self.key_events[i]
-            when ev.pressed and ev.key == key. return true
+            when
+                ev.pressed
+                not ev.repeat
+                ev.key == key
+                not ev.mods.ctrl ()
+                not ev.mods.alt ()
+            .
+                return true
             i <- i + 1
         false
 
-    ;;; Return `true` if `key` was pressed with Shift held (or unheld when `want_shift` is `false`).
-    keyPressedShift = fun self: ptr $R Self, key: KeyCode, want_shift: Bool -> Bool with [/mem/Read R].
+    ;;; Return `true` if `key` had a press or OS key-repeat event without `Ctrl`/`Alt` modifiers.
+    keyPressedRepeat = fun self: ptr $R Self, key: KeyCode -> Bool with [/mem/Read R].
         i = local USize 0
         n = USize self.key_event_count
         while i < n.
             ev = self.key_events[i]
-            when ev.pressed and ev.key == key and ev.mods.shift () == want_shift. return true
+            when ev.pressed and ev.key == key and not ev.mods.ctrl () and not ev.mods.alt ().
+                return true
             i <- i + 1
         false
+
+    ;;; Return `true` if `key` had a press or repeat event with exact `want_ctrl` and `want_shift` modifiers.
+    keyChord = fun self: ptr $R Self, key: KeyCode, want_ctrl: Bool, want_shift: Bool -> Bool with [/mem/Read R].
+        i = local USize 0
+        n = USize self.key_event_count
+        while i < n.
+            ev = self.key_events[i]
+            when ev.pressed
+                and ev.key == key
+                and ev.mods.ctrl () == want_ctrl
+                and ev.mods.shift () == want_shift
+                and not ev.mods.alt ()
+            .
+                return true
+            i <- i + 1
+        false
+
+    ;;; Return `true` if `key` was pressed with Shift held (or unheld when `want_shift` is `false`), excluding `Ctrl`/`Alt`.
+    keyPressedShift = fun self: ptr $R Self, key: KeyCode, want_shift: Bool -> Bool with [/mem/Read R].
+        self.keyChord key false want_shift
 
 ;;; Per-frame host output hints produced by Slate (`cursor_shape`, capture flags, clipboard).
 public FrameOutput = newtype struct {
@@ -246,7 +283,7 @@ public FrameOutput = newtype struct {
     ;;; `true` when a UI element currently holds keyboard focus.
     .want_capture_keyboard: Bool = false
     ;;; Outgoing UTF-8 text requested for copying to the system clipboard.
-    .clipboard_copy: array 256 U8 = [U8 0] ** 256
+    .clipboard_copy: array 1024 U8 = [U8 0] ** 1024
     ;;; Byte length of `clipboard_copy` (`0` when no copy was requested this frame).
     .clipboard_copy_len: U16 = 0
     ;;; `true` when the focused widget requested clipboard paste text.
@@ -259,10 +296,10 @@ public FrameOutput = newtype struct {
     ;;; Reset per-frame output hints at the start of a new frame.
     empty = Self{}
 
-    ;;; Record UTF-8 text to be copied to the host clipboard.
+    ;;; Record UTF-8 text to be copied to the host clipboard (preserving valid UTF-8 boundaries).
     setClipboardCopy = fun self: ptr $R Self, s: ptr $Rs slice U8 -> ()
         with [/mem/ReadWrite R, /mem/Read Rs].
-            n = /math/min s.len (USize 256)
+            n = floorUtf8Boundary s 1024
             i = local USize 0
             while i < n.
                 self.clipboard_copy[i] <- s[i]
@@ -291,6 +328,8 @@ public HitEntry = struct {
     .is_modal_backdrop: Bool = false
     ;;; `true` when this entry is interactive (receives hover/click).
     .interactive: Bool = false
+    ;;; `true` when this entry is disabled (blocks lower hover and emits cursor hints without activating).
+    .disabled: Bool = false
     ;;; `true` when clicking this entry should transfer keyboard focus to `id`.
     .focusable: Bool = false
     ;;; `true` when this entry represents a scrollable container.
@@ -305,15 +344,21 @@ public HitEntry = struct {
 public HitTestResult = struct {
     ;;; Topmost hovered interactive element identifier (`ElementId.none` if none).
     .hovered_id: t/ElementId = t/ElementId.none
+    ;;; Topmost hovered disabled interactive element identifier (for `.not_allowed` cursor hints).
+    .hovered_disabled_id: t/ElementId = t/ElementId.none
     ;;; `true` when `hovered_id` is focusable and should receive keyboard focus on click.
     .hovered_focusable: Bool = false
     ;;; Topmost floating root whose bounds (or modal backdrop) contained the pointer.
     .hit_floating_root_id: t/ElementId = t/ElementId.none
     ;;; Topmost scrollable container beneath the pointer eligible for wheel scrolling.
     .scroll_target_id: t/ElementId = t/ElementId.none
+    ;;; Topmost horizontally scrollable container beneath the pointer.
+    .scroll_x_target_id: t/ElementId = t/ElementId.none
+    ;;; Topmost vertically scrollable container beneath the pointer.
+    .scroll_y_target_id: t/ElementId = t/ElementId.none
     ;;; `true` when the pointer struck a `.capture` layer or interactive element.
     .pointer_captured_by_ui: Bool = false
-    ;;; `true` when a primary mouse press landed directly on a modal backdrop.
+    ;;; Modal floating root whose backdrop received a direct primary mouse press outside modal content.
     .clicked_modal_backdrop_root: t/ElementId = t/ElementId.none
 }
 
@@ -330,6 +375,7 @@ public resolveHitTest = fun
 
     ;; Walk in reverse painter order (highest z-layer and topmost child first).
     blocked_layer = local (opt U32) null
+    hover_resolved = local false
     i = local entries.len
     while i > 0.
         i <- i - 1
@@ -342,10 +388,11 @@ public resolveHitTest = fun
         when hit_rect.contains px py.
             when e.is_modal_backdrop.
                 res.pointer_captured_by_ui <- true
+                ;; Only treat as a backdrop click if no higher content inside this modal matched first.
                 when res.hit_floating_root_id == t/ElementId.none.
                     res.hit_floating_root_id <- e.floating_root_id
-                when primary_pressed and res.clicked_modal_backdrop_root == t/ElementId.none.
-                    res.clicked_modal_backdrop_root <- e.floating_root_id
+                    when primary_pressed and res.clicked_modal_backdrop_root == t/ElementId.none.
+                        res.clicked_modal_backdrop_root <- e.floating_root_id
                 when blocked_layer == null.
                     blocked_layer <- e.layer
                 continue
@@ -357,12 +404,23 @@ public resolveHitTest = fun
                 when blocked_layer == null.
                     blocked_layer <- e.layer
 
-            when e.is_scroll and res.scroll_target_id == t/ElementId.none.
-                res.scroll_target_id <- e.id
+            when e.is_scroll.
+                when res.scroll_target_id == t/ElementId.none.
+                    res.scroll_target_id <- e.id
+                when e.scroll_x and res.scroll_x_target_id == t/ElementId.none.
+                    res.scroll_x_target_id <- e.id
+                when e.scroll_y and res.scroll_y_target_id == t/ElementId.none.
+                    res.scroll_y_target_id <- e.id
 
-            when e.interactive and res.hovered_id == t/ElementId.none.
-                res.hovered_id <- e.id
-                res.hovered_focusable <- e.focusable
-                res.pointer_captured_by_ui <- true
+            when not hover_resolved.
+                if e.disabled.
+                    res.hovered_disabled_id <- e.id
+                    res.pointer_captured_by_ui <- true
+                    hover_resolved <- true
+                else when e.interactive.
+                    res.hovered_id <- e.id
+                    res.hovered_focusable <- e.focusable
+                    res.pointer_captured_by_ui <- true
+                    hover_resolved <- true
 
     res

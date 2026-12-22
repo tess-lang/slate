@@ -26,15 +26,15 @@ test flex_row_ltr_and_rtl_mirroring = fun () -> () with [/mem/ReadWrite 'Shared,
 
         ;; LTR logical row with logical padding (inline_start = 10, inline_end = 30).
         h.step. fun ().
-            core/row core/BoxDesc{
+            core/row {
                 .sizing = core/fixed2 400.0 100.0
-                .style = core/StylePatch{
+                .style = {
                     .padding = core/padLogical 10.0 0.0 30.0 0.0
                     .gap = 20.0
                 }
             }. fun ().
-                core/box core/BoxDesc{ .id_raw = id_a, .sizing = core/fixed2 50.0 40.0 }. fun (). ()
-                core/box core/BoxDesc{ .id_raw = id_b, .sizing = core/fixed2 80.0 40.0 }. fun (). ()
+                core/box { .id_raw = id_a, .sizing = core/fixed2 50.0 40.0 }. fun (). ()
+                core/box { .id_raw = id_b, .sizing = core/fixed2 80.0 40.0 }. fun (). ()
 
         ra = h.rectOf id_a orelse /ctrl/fail 'Missing "missing id_a"
         rb = h.rectOf id_b orelse /ctrl/fail 'Missing "missing id_b"
@@ -44,24 +44,24 @@ test flex_row_ltr_and_rtl_mirroring = fun () -> () with [/mem/ReadWrite 'Shared,
         ;; RTL logical row mirrors inline_start (10) to right edge and places A to the right of B.
         h.step. fun ().
             core/withDirection .rtl. fun ().
-                core/row core/BoxDesc{
+                core/row {
                     .sizing = core/fixed2 400.0 100.0
-                    .style = core/StylePatch{
+                    .style = {
                         .padding = core/padLogical 10.0 0.0 30.0 0.0
                         .gap = 20.0
                     }
                 }. fun ().
-                    core/box core/BoxDesc{ .id_raw = id_a, .sizing = core/fixed2 50.0 40.0 }. fun (). ()
-                    core/box core/BoxDesc{ .id_raw = id_b, .sizing = core/fixed2 80.0 40.0 }. fun (). ()
+                    core/box { .id_raw = id_a, .sizing = core/fixed2 50.0 40.0 }. fun (). ()
+                    core/box { .id_raw = id_b, .sizing = core/fixed2 80.0 40.0 }. fun (). ()
                 ;; Physical `.row_ltr` stays left-to-right even inside `.rtl`.
-                core/box core/BoxDesc{
+                core/box {
                     .id_raw = id_ltr
                     .layout = .row_ltr
                     .sizing = core/fixed2 400.0 50.0
-                    .style = core/StylePatch{ .padding = core/padLTRB 12.0 0.0 4.0 0.0, .gap = 10.0 }
+                    .style = { .padding = core/padLTRB 12.0 0.0 4.0 0.0, .gap = 10.0 }
                 }. fun ().
-                    core/box core/BoxDesc{ .id_raw = id_pa, .sizing = core/fixed2 50.0 30.0 }. fun (). ()
-                    core/box core/BoxDesc{ .id_raw = id_pb, .sizing = core/fixed2 60.0 30.0 }. fun (). ()
+                    core/box { .id_raw = id_pa, .sizing = core/fixed2 50.0 30.0 }. fun (). ()
+                    core/box { .id_raw = id_pb, .sizing = core/fixed2 60.0 30.0 }. fun (). ()
 
         ra_rtl = h.rectOf id_a orelse /ctrl/fail 'Missing "missing rtl id_a"
         rb_rtl = h.rectOf id_b orelse /ctrl/fail 'Missing "missing rtl id_b"
@@ -223,12 +223,68 @@ test stylesheet_single_inheritance_cycles_variants_and_overrides = fun () -> () 
         defer h.deinit ()
         seen_gap = local F32 0.0
         seen_text_r = local F32 0.0
+        seen_light_r = local F32 0.0
         h.step. fun ().
-            core/overrideClassTree core/class_button core/StylePatch{ .gap = 22.0 }. fun ().
-                rs = core/Ui.resolveClass core/class_button_primary core/StateFlags.none
+            core/overrideClassTree core/class_button { .gap = 22.0 }. fun ().
+                rs = core/Ui.resolveClass core/class_button_primary core/StateFlags.none {}
                 seen_gap <- rs.gap
-            core/box core/BoxDesc{ .class = core/class_button_primary }. fun ().
+            core/box { .class = core/class_button_primary }. fun ().
                 ts = core/Ui.currentTextStyle ()
                 seen_text_r <- ts.color[0]
+            core/withStyleSheet core/StyleSheetId.light. fun ().
+                ts_l = core/Ui.currentTextStyle ()
+                seen_light_r <- ts_l.color[0]
         test_drv/expectApprox seen_gap 22.0 0.01
         test_drv/expectApprox seen_text_r 1.0 0.01
+        ;; Light theme root text color is dark slate (#0F172A, R ~= 0.059), not dark theme light text!
+        /testing/expect. seen_light_r < 0.2
+
+test stylesheet_undefined_parent_error_and_hierarchical_opacity = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        ;; Undefined parent must fail `compile ()` instead of silently ignoring inheritance.
+        bad = local (core/StyleSheet 'Shared).empty
+        defer bad.deinit ()
+        bad.setClass core/StyleClassSpec{ .id = core/StyleClassId 120, .parent = core/StyleClassId 999 }
+        caught_missing = local false
+        (bad.compile ()) catch do
+            caught_missing <- true
+        /testing/expect. caught_missing
+
+        ;; Hierarchical opacity multiplies ancestor and descendant alpha on rects, text, and images.
+        h = local (test_drv/TestHarness 'Shared).init 300.0 200.0
+        defer h.deinit ()
+        h.step. fun ().
+            core/col {
+                .sizing = core/fixed2 200.0 120.0
+                .style = { .opacity = 0.5 }
+            }. fun ().
+                core/box {
+                    .sizing = core/fixed2 100.0 40.0
+                    .style = { .bg = core/rgba 1.0 0.0 0.0 1.0, .opacity = 0.5 }
+                }. fun ().
+                    core/text "Half" {}
+                core/image {
+                    .texture_id = 7
+                    .sizing = core/fixed2 20.0 20.0
+                    .tint = core/rgba 1.0 1.0 1.0 1.0
+                }
+
+        cmds = h.ctx.commands ()
+        saw_rect_025 = local false
+        saw_text_025 = local false
+        saw_img_050 = local false
+        ci = local USize 0
+        while ci < cmds.len.
+            match cmds[ci].
+                .rect rc => when rc.fill[0] > 0.9 and /math/abs (rc.fill[3] - 0.25) < 0.02.
+                    saw_rect_025 <- true
+                .glyph_run gr => when /math/abs (gr.color[3] - 0.25) < 0.02.
+                    saw_text_025 <- true
+                .image im => when im.texture_id == 7 and /math/abs (im.tint[3] - 0.5) < 0.02.
+                    saw_img_050 <- true
+                _ => ()
+            ci <- ci + 1
+        /testing/expect. saw_rect_025 and saw_text_025 and saw_img_050

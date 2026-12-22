@@ -140,3 +140,284 @@ test element_id_source_location_uid = fun () -> () with [/ctrl/Err].
     /testing/expect. id_a.isValid ()
     /testing/expect. id_b.isValid ()
     /testing/expect. id_a != id_b
+
+private appendU16BE = fun out: ptr $Ro (/mem/ArrayList 'Shared U8), v: U16 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
+        out.append (/instr/castWrap U8 (v bshr 8))
+        out.append (/instr/castWrap U8 (v band 0xFF))
+
+private appendU32BE = fun out: ptr $Ro (/mem/ArrayList 'Shared U8), v: U32 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
+        out.append (/instr/castWrap U8 (v bshr 24))
+        out.append (/instr/castWrap U8 ((v bshr 16) band 0xFF))
+        out.append (/instr/castWrap U8 ((v bshr 8) band 0xFF))
+        out.append (/instr/castWrap U8 (v band 0xFF))
+
+private appendTag = fun out: ptr $Ro (/mem/ArrayList 'Shared U8), s: ptr 'Constant slice U8 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
+        out.appendSlice s[0 ..< 4]
+
+private writeU16BEAt = fun sl: ptr $Rs slice U8, off: USize, v: U16 -> () with [/mem/Write Rs].
+    sl[off] <- /instr/castWrap U8 (v bshr 8)
+    sl[off + 1] <- /instr/castWrap U8 (v band 0xFF)
+
+private buildSyntheticCffOtf = fun out: ptr $Ro (/mem/ArrayList 'Shared U8) -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
+        ;; Build a minimal valid CFF v1.0 table exercising Top/Private DICT, Global/Local Subrs,
+        ;; hstem + hintmask, hmoveto/rmoveto/hlineto/vlineto/rrcurveto, and endchar.
+        cff = local (/mem/ArrayList 'Shared U8).empty
+        defer cff.deinit ()
+        ;; Header: major=1, minor=0, hdrSize=4, offSize=1.
+        cff.append 1
+        cff.append 0
+        cff.append 4
+        cff.append 1
+        ;; Name INDEX: 1 entry "TestCFF".
+        appendU16BE @cff 1
+        cff.append 1
+        cff.append 1
+        cff.append 8
+        cff.appendSlice "TestCFF"
+        ;; Top DICT INDEX: 1 entry (11 bytes, fixed 3-byte int placeholders for CharStrings & Private).
+        appendU16BE @cff 1
+        cff.append 1
+        cff.append 1
+        cff.append 12
+        td_start = cff.len ()
+        ;; Placeholder: CharStrings off (op 17) = [28, hi, lo, 17].
+        cff.append 28
+        cff.append 0
+        cff.append 0
+        cff.append 17
+        ;; Placeholder: Private (size, off) (op 18) = [28, sz_hi, sz_lo, 28, off_hi, off_lo, 18].
+        cff.append 28
+        cff.append 0
+        cff.append 4
+        cff.append 28
+        cff.append 0
+        cff.append 0
+        cff.append 18
+        ;; String INDEX: empty.
+        appendU16BE @cff 0
+        ;; Global Subr INDEX: 1 subr (`100 vlineto return` = [239, 7, 11]).
+        appendU16BE @cff 1
+        cff.append 1
+        cff.append 1
+        cff.append 4
+        cff.append 239
+        cff.append 7
+        cff.append 11
+        ;; CharStrings INDEX: GID 0 (endchar), GID 1 (100x100 square w/ callgsubr), GID 2 (cubic w/ hintmask + callsubr).
+        cs_off = cff.len ()
+        appendU16BE @cff 3
+        cff.append 1
+        cff.append 1
+        cff.append 2
+        cff.append 11
+        cff.append 26
+        ;; GID 0: endchar (1 byte).
+        cff.append 14
+        ;; GID 1 ('A'): 0 hmoveto, 100 hlineto, -107 callgsubr, -100 hlineto, endchar (9 bytes).
+        g1 = local [U8 139, 22, 239, 6, 32, 29, 39, 6, 14]
+        cff.appendSlice (@g1)[0 ..< 9]
+        ;; GID 2 ('B'): 0 100 hstem, hintmask 0x80, 0 0 rmoveto, 100 hlineto, -107 callsubr, endchar (15 bytes).
+        g2 = local [U8 139, 239, 1, 19, 0x80, 139, 139, 21, 239, 6, 32, 10, 14, 139, 14]
+        ;; Exact 13-byte CharString (plus 2 harmless trailing bytes? No, keep exact 13 bytes -> off[3]=24).
+        cff.truncate (cff.len () - 1)
+        g2_exact = local [U8 139, 239, 1, 19, 0x80, 139, 139, 21, 239, 6, 32, 10, 14]
+        cff.truncate (cs_off + 2 + 1 + 4 + 1 + 9)
+        (cff.slice ())[cs_off + 6] <- 24
+        cff.appendSlice (@g2_exact)[0 ..< 13]
+        ;; Private DICT (4 bytes): Subrs offset = 4 (op 19) -> [28, 0, 4, 19].
+        priv_off = cff.len ()
+        cff.append 28
+        cff.append 0
+        cff.append 4
+        cff.append 19
+        ;; Local Subr INDEX: 1 subr (`rrcurveto 0 50 -50 50 -100 0; return` = 8 bytes).
+        appendU16BE @cff 1
+        cff.append 1
+        cff.append 1
+        cff.append 9
+        lsub = local [U8 139, 189, 89, 189, 39, 139, 8, 11]
+        cff.appendSlice (@lsub)[0 ..< 8]
+        ;; Patch CharStrings and Private offsets into Top DICT.
+        csl = cff.slice ()
+        writeU16BEAt csl (td_start + 1) (/instr/castWrap U16 cs_off)
+        writeU16BEAt csl (td_start + 8) (/instr/castWrap U16 priv_off)
+
+        ;; Minimal `cmap` Format 4 mapping 'A'(0x41)->1, 'B'(0x42)->2.
+        cmap = local (/mem/ArrayList 'Shared U8).empty
+        defer cmap.deinit ()
+        appendU16BE @cmap 0
+        appendU16BE @cmap 1
+        appendU16BE @cmap 3
+        appendU16BE @cmap 1
+        appendU32BE @cmap 12
+        ;; Format 4 subtable (segCount=2, len=32).
+        appendU16BE @cmap 4
+        appendU16BE @cmap 32
+        appendU16BE @cmap 0
+        appendU16BE @cmap 4
+        appendU16BE @cmap 4
+        appendU16BE @cmap 1
+        appendU16BE @cmap 0
+        ;; endCode: [0x42, 0xFFFF], reservedPad: 0.
+        appendU16BE @cmap 0x0042
+        appendU16BE @cmap 0xFFFF
+        appendU16BE @cmap 0
+        ;; startCode: [0x41, 0xFFFF].
+        appendU16BE @cmap 0x0041
+        appendU16BE @cmap 0xFFFF
+        ;; idDelta: [-0x40 (0xFFC0), 1].
+        appendU16BE @cmap 0xFFC0
+        appendU16BE @cmap 1
+        ;; idRangeOffset: [0, 0].
+        appendU16BE @cmap 0
+        appendU16BE @cmap 0
+
+        ;; `head` (54 bytes, unitsPerEm=1000).
+        head = local [U8 0] ** 54
+        head[18] <- 0x03
+        head[19] <- 0xE8
+
+        ;; `hhea` (36 bytes, ascent=800, descent=-200, numberOfHMetrics=3).
+        hhea = local [U8 0] ** 36
+        hhea[4] <- 0x03
+        hhea[5] <- 0x20
+        hhea[6] <- 0xFF
+        hhea[7] <- 0x38
+        hhea[35] <- 3
+
+        ;; `hmtx` (3 * 4 = 12 bytes, advance=600).
+        hmtx = local [U8 0] ** 12
+        hmtx[0] <- 0x02
+        hmtx[1] <- 0x58
+        hmtx[4] <- 0x02
+        hmtx[5] <- 0x58
+        hmtx[8] <- 0x02
+        hmtx[9] <- 0x58
+
+        ;; `maxp` v0.5 (6 bytes, numGlyphs=3).
+        maxp = local [U8 0, 0, 0x50, 0, 0, 3]
+
+        ;; Assemble SFNT `'OTTO'` with 6 table directory entries (header 12 + 6*16 = 108 bytes).
+        appendTag out "OTTO"
+        appendU16BE out 6
+        appendU16BE out 64
+        appendU16BE out 2
+        appendU16BE out 32
+
+        off_cff = U32 108
+        len_cff = /instr/castWrap U32 (cff.len ())
+        off_cmap = off_cff + len_cff
+        len_cmap = /instr/castWrap U32 (cmap.len ())
+        off_head = off_cmap + len_cmap
+        off_hhea = off_head + 54
+        off_hmtx = off_hhea + 36
+        off_maxp = off_hmtx + 12
+
+        appendTag out "CFF "
+        appendU32BE out 0
+        appendU32BE out off_cff
+        appendU32BE out len_cff
+
+        appendTag out "cmap"
+        appendU32BE out 0
+        appendU32BE out off_cmap
+        appendU32BE out len_cmap
+
+        appendTag out "head"
+        appendU32BE out 0
+        appendU32BE out off_head
+        appendU32BE out 54
+
+        appendTag out "hhea"
+        appendU32BE out 0
+        appendU32BE out off_hhea
+        appendU32BE out 36
+
+        appendTag out "hmtx"
+        appendU32BE out 0
+        appendU32BE out off_hmtx
+        appendU32BE out 12
+
+        appendTag out "maxp"
+        appendU32BE out 0
+        appendU32BE out off_maxp
+        appendU32BE out 6
+
+        out.appendSlice (cff.slice ())
+        out.appendSlice (cmap.slice ())
+        out.appendSlice (@head)[0 ..< 54]
+        out.appendSlice (@hhea)[0 ..< 36]
+        out.appendSlice (@hmtx)[0 ..< 12]
+        out.appendSlice (@maxp)[0 ..< 6]
+
+test cff_synthetic_otf_parse_charstrings_and_rasterize = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        otf = local (/mem/ArrayList 'Shared U8).empty
+        defer otf.deinit ()
+        buildSyntheticCffOtf @otf
+
+        face_val = (ttf/FontFace 'Shared).parse (otf.slice ()) 0 orelse /ctrl/fail 'InvalidFont "synthetic CFF OTF failed to parse"
+        face = local face_val
+        /testing/expect. face.cff_table.valid
+        /testing/expectEqual (U16 3) face.num_glyphs
+        /testing/expectEqual (U32 1) (face.glyphIndex (U32 'A'))
+        /testing/expectEqual (U32 2) (face.glyphIndex (U32 'B'))
+
+        ;; GID 1 ('A'): 100x100 square at 100px (scale 0.1) -> 10x10 solid coverage!
+        rg_a = local raster/rasterizeGlyph 'Shared @face 1 100.0 0.0
+        defer rg_a.deinit ()
+        /testing/expectEqual (U32 10) rg_a.width
+        /testing/expectEqual (U32 10) rg_a.height
+        /testing/expectEqual (U8 255) (rg_a.pixels.slice ())[55]
+
+        ;; GID 2 ('B'): uses hstem + hintmask + local subr rrcurveto -> emits cubic_to and non-empty raster coverage!
+        ol_b = local face.glyphOutline 'Shared 2
+        defer ol_b.deinit ()
+        saw_cubic = local false
+        ci = local USize 0
+        csl = ol_b.cmds.slice ()
+        while ci < csl.len.
+            when csl[ci] is .cubic_to _. saw_cubic <- true
+            ci <- ci + 1
+        /testing/expect. saw_cubic
+
+        rg_b = local raster/rasterizeGlyph 'Shared @face 2 100.0 0.0
+        defer rg_b.deinit ()
+        /testing/expect. rg_b.width >= 8 and rg_b.height >= 4
+
+test glyph_atlas_clear_and_unclosed_contour_rasterize = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        ;; Unclosed contour (no explicit `.close`) must auto-close cleanly during scanline rasterization.
+        ol = local (ttf/GlyphOutline 'Shared).empty
+        defer ol.deinit ()
+        ol.cmds.append ttf/OutlineCmd{ .move_to = { .x = 0.0, .y = 0.0 } }
+        ol.cmds.append ttf/OutlineCmd{ .line_to = { .x = 8.0, .y = 0.0 } }
+        ol.cmds.append ttf/OutlineCmd{ .line_to = { .x = 8.0, .y = 8.0 } }
+        ol.cmds.append ttf/OutlineCmd{ .line_to = { .x = 0.0, .y = 8.0 } }
+        rg = local raster/rasterizeOutline 'Shared @ol 1.0 0.0
+        defer rg.deinit ()
+        /testing/expectEqual (U32 8) rg.width
+        /testing/expectEqual (U32 8) rg.height
+        /testing/expectEqual (U8 255) (rg.pixels.slice ())[27]
+
+        ;; `GlyphAtlas.clear ()` evicts cached entries, resets skyline, and bumps generation.
+        at = local (atlas/GlyphAtlas 'Shared).init 64 64
+        defer at.deinit ()
+        tile = local [U8 255] ** 400
+        k1 = atlas/GlyphKey{ .font_id = 1, .glyph_id = 1, .px_size_q4 = 64, .subpixel_bin = 0 }
+        /testing/expect. at.insertBitmap k1 20 20 0 18 false tile[0 ..< 400] != null
+        gen_before = at.generation
+        at.clear ()
+        /testing/expect. at.generation > gen_before
+        /testing/expect. at.get k1 == null
+        /testing/expect. at.insertBitmap k1 20 20 0 18 false tile[0 ..< 400] != null

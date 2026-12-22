@@ -27,6 +27,13 @@ private HbGlyphPos = struct {
     .var_: U32
 }
 
+private HbGlyphExtents = struct {
+    .x_bearing: I32 = 0
+    .y_bearing: I32 = 0
+    .width: I32 = 0
+    .height: I32 = 0
+}
+
 private HbBlobCreateFn = ptr 'C (fun ptr 'C Opaque, U32, U32, opt ptr 'C Opaque, opt ptr 'C Opaque -> opt ptr 'C Opaque with [/host/Interop])
 private HbBlobDestroyFn = ptr 'C (fun ptr 'C Opaque -> () with [/host/Interop])
 private HbFaceCreateFn = ptr 'C (fun ptr 'C Opaque, U32 -> opt ptr 'C Opaque with [/host/Interop])
@@ -42,6 +49,7 @@ private HbBufAddUtf8Fn = ptr 'C (fun ptr 'C Opaque, ptr 'C Opaque, I32, U32, I32
 private HbShapeFn = ptr 'C (fun ptr 'C Opaque, ptr 'C Opaque, opt ptr 'C Opaque, U32 -> () with [/host/Interop])
 private HbBufGetInfosFn = ptr 'C (fun ptr 'C Opaque, ptr 'C U32 -> opt ptr 'C (buffer HbGlyphInfo) with [/host/Interop])
 private HbBufGetPosFn = ptr 'C (fun ptr 'C Opaque, ptr 'C U32 -> opt ptr 'C (buffer HbGlyphPos) with [/host/Interop])
+private HbFontGetExtentsFn = ptr 'C (fun ptr 'C Opaque, U32, ptr 'C HbGlyphExtents -> U32 with [/host/Interop])
 
 private HbApi = struct {
     .handle: /host/DynLibHandle
@@ -60,6 +68,7 @@ private HbApi = struct {
     .shape: HbShapeFn
     .buf_get_infos: HbBufGetInfosFn
     .buf_get_pos: HbBufGetPosFn
+    .font_get_extents: HbFontGetExtentsFn
 }
 
 private loadSym = fun T: Type, h: /host/DynLibHandle, name: ptr 'Constant slice U8 -> T
@@ -88,6 +97,7 @@ private loadHarfBuzz = fun () -> HbApi with [/host/Interop, /ctrl/Err].
         .shape = loadSym HbShapeFn h "hb_shape"
         .buf_get_infos = loadSym HbBufGetInfosFn h "hb_buffer_get_glyph_infos"
         .buf_get_pos = loadSym HbBufGetPosFn h "hb_buffer_get_glyph_positions"
+        .font_get_extents = loadSym HbFontGetExtentsFn h "hb_font_get_glyph_extents"
     }
 
 private appendI64 = fun out: ptr $Ro (/mem/ArrayList 'C U8), v_in: I64 -> ()
@@ -278,6 +288,164 @@ private runFontSuite = fun
             /io/stderr.println (msg.slice ())
         ci <- ci + 1
 
+private includePoint = fun
+    x: F32
+    y: F32
+    has_pt: ptr $Rh Bool
+    min_x: ptr $R1 F32
+    max_x: ptr $R2 F32
+    min_y: ptr $R3 F32
+    max_y: ptr $R4 F32
+-> () with [
+    /mem/ReadWrite Rh
+    /mem/ReadWrite R1
+    /mem/ReadWrite R2
+    /mem/ReadWrite R3
+    /mem/ReadWrite R4
+].
+    if not has_pt.*.
+        has_pt.* <- true
+        min_x.* <- x
+        max_x.* <- x
+        min_y.* <- y
+        max_y.* <- y
+    else
+        when x < min_x.*. min_x.* <- x
+        when x > max_x.*. max_x.* <- x
+        when y < min_y.*. min_y.* <- y
+        when y > max_y.*. max_y.* <- y
+
+private verifyCffOutlinesWithHb = fun
+    hb: ptr $Rh HbApi
+    font_path: ptr 'Constant slice U8
+    total_cases: ptr $Rt USize
+    total_fails: ptr $Tf USize
+-> () with [
+    /mem/Read Rh
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Tf
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /fs/FsRead 'C
+    /host/Interop
+    /ctrl/Err
+].
+    unless /fs/exists 'C font_path. return
+    bytes = /fs/readFile 'C font_path
+    defer when bytes.len > 0. /mem/free bytes
+    face_val = (ttf/FontFace 'C).parse bytes 0 orelse /ctrl/fail 'FontParse "failed to parse CFF OTF font"
+    face = local face_val
+    unless face.cff_table.valid.
+        /ctrl/fail 'CffExpected "expected OTF font to parse CFF outlines"
+
+    raw_ptr = /unsafe/eraseAction. /refl/bitCast (ptr 'C Opaque) bytes.ptr
+    blob = hb.blob_create raw_ptr (/instr/castWrap U32 bytes.len) 1 null null orelse /ctrl/fail 'HbErr "hb_blob_create failed"
+    defer hb.blob_destroy blob
+    hface = hb.face_create blob 0 orelse /ctrl/fail 'HbErr "hb_face_create failed"
+    defer hb.face_destroy hface
+    hfont = hb.font_create hface orelse /ctrl/fail 'HbErr "hb_font_create failed"
+    defer hb.font_destroy hfont
+    hb.font_set_scale hfont (I32 face.units_per_em) (I32 face.units_per_em)
+
+    ext_box = /mem/allocZeroed 'C HbGlyphExtents 1
+    defer /mem/free ext_box
+    ext_ptr = /unsafe/eraseAction. /refl/bitCast (ptr 'C HbGlyphExtents) ext_box.ptr
+
+    sample_gids = local (/mem/ArrayList 'C U32).empty
+    defer sample_gids.deinit ()
+    cp = local U32 0x21
+    while cp <= 0x7E.
+        gid = face.glyphIndex cp
+        when gid != 0. sample_gids.append gid
+        cp <- cp + 1
+    ;; For icon fonts (e.g. FontAwesome) with no ASCII mappings, sample the first 48 glyphs directly.
+    when sample_gids.len () == 0.
+        g = local U32 1
+        lim = /math/min (U32 face.num_glyphs) (U32 49)
+        while g < lim.
+            sample_gids.append g
+            g <- g + 1
+
+    gsl = sample_gids.slice ()
+    gi = local USize 0
+    while gi < gsl.len.
+        gid = gsl[gi]
+        ext_box[0] <- HbGlyphExtents{}
+        hb_ok = hb.font_get_extents hfont gid ext_ptr
+        ol = local face.glyphOutline 'C gid
+        defer ol.deinit ()
+
+        ;; Compute Slate's outline control box (matching HarfBuzz `ot-font` CFF `hb_font_get_glyph_extents`).
+        has_pt = local false
+        min_x = local F32 0.0
+        max_x = local F32 0.0
+        min_y = local F32 0.0
+        max_y = local F32 0.0
+        csl = ol.cmds.slice ()
+        ci = local USize 0
+        while ci < csl.len.
+            match csl[ci].
+                .move_to m => includePoint m.x m.y @has_pt @min_x @max_x @min_y @max_y
+                .line_to l => includePoint l.x l.y @has_pt @min_x @max_x @min_y @max_y
+                .quad_to q => do
+                    includePoint q.cx q.cy @has_pt @min_x @max_x @min_y @max_y
+                    includePoint q.x q.y @has_pt @min_x @max_x @min_y @max_y
+                .cubic_to c => do
+                    includePoint c.c1x c.c1y @has_pt @min_x @max_x @min_y @max_y
+                    includePoint c.c2x c.c2y @has_pt @min_x @max_x @min_y @max_y
+                    includePoint c.x c.y @has_pt @min_x @max_x @min_y @max_y
+                .close => ()
+            ci <- ci + 1
+
+        when hb_ok != 0 and ext_box[0].width > 0 and ext_box[0].height < 0.
+            total_cases.* <- total_cases.* + 1
+            hb_e = ext_box[0]
+            sl_xb = /math/round min_x
+            sl_yb = /math/round max_y
+            sl_w = /math/round (max_x - min_x)
+            sl_h = /math/round (min_y - max_y)
+            ok = has_pt
+                and /math/abs (sl_xb - /refl/convert F32 hb_e.x_bearing) <= 1.0
+                and /math/abs (sl_yb - /refl/convert F32 hb_e.y_bearing) <= 1.0
+                and /math/abs (sl_w - /refl/convert F32 hb_e.width) <= 2.0
+                and /math/abs (sl_h - /refl/convert F32 hb_e.height) <= 2.0
+            ;; Also rasterize at 24px and confirm non-empty pixel coverage.
+            rg = local raster/rasterizeGlyph 'C @face gid 24.0 0.0
+            defer rg.deinit ()
+            px_sum = local U32 0
+            psl = rg.pixels.slice ()
+            pi = local USize 0
+            while pi < psl.len.
+                px_sum <- px_sum + U32 psl[pi]
+                pi <- pi + 1
+            unless ok and rg.width > 0 and rg.height > 0 and px_sum > 0.
+                total_fails.* <- total_fails.* + 1
+                msg = local (/mem/ArrayList 'C U8).empty
+                defer msg.deinit ()
+                msg.appendSlice "CFF OUTLINE DIFF ["
+                msg.appendSlice font_path
+                msg.appendSlice "] gid="
+                appendI64 @msg (I64 gid)
+                msg.appendSlice " HB=("
+                appendI64 @msg (I64 hb_e.x_bearing)
+                msg.append ','
+                appendI64 @msg (I64 hb_e.y_bearing)
+                msg.append ','
+                appendI64 @msg (I64 hb_e.width)
+                msg.append ','
+                appendI64 @msg (I64 hb_e.height)
+                msg.appendSlice ") SLATE=("
+                appendI64 @msg (/instr/floatToIntSat I64 sl_xb)
+                msg.append ','
+                appendI64 @msg (/instr/floatToIntSat I64 sl_yb)
+                msg.append ','
+                appendI64 @msg (/instr/floatToIntSat I64 sl_w)
+                msg.append ','
+                appendI64 @msg (/instr/floatToIntSat I64 sl_h)
+                msg.append ')'
+                /io/stderr.println (msg.slice ())
+        gi <- gi + 1
+
 public main = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
     /c/c_allocator.run. fun ().
         (/fs/hostFsRead 'C).run. fun ().
@@ -381,6 +549,22 @@ public main = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
                 OracleCase{ .label = "nko_basic", .text = "\u{07D2}\u{07DE}\u{07CF}" }
             ]
             runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansNKo-Regular.ttf" types/Script.nko .rtl nko_cases[0 ..< 1] @cases_n @fails_n
+
+            ;; Real system CFF `.otf` fonts: verify both OpenType shaping parity and CFF outline/raster parity!
+            otf_latin_cases = local [
+                OracleCase{ .label = "otf_basic", .text = "Hello, World! 0123456789" }
+                OracleCase{ .label = "otf_ligatures", .text = "office waffle efficient fly" }
+                OracleCase{ .label = "otf_kerning", .text = "AVATAR To Yo We Va LT" }
+            ]
+            runFontSuite @hb "/usr/share/fonts/opentype/urw-base35/P052-Roman.otf" types/Script.latin .ltr otf_latin_cases[0 ..< 3] @cases_n @fails_n
+            runFontSuite @hb "/usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf" types/Script.latin .ltr otf_latin_cases[0 ..< 3] @cases_n @fails_n
+            runFontSuite @hb "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Regular.otf" types/Script.latin .ltr otf_latin_cases[0 ..< 3] @cases_n @fails_n
+            runFontSuite @hb "/usr/share/fonts/opentype/urw-base35/C059-Roman.otf" types/Script.latin .ltr otf_latin_cases[0 ..< 3] @cases_n @fails_n
+            verifyCffOutlinesWithHb @hb "/usr/share/fonts/opentype/urw-base35/P052-Roman.otf" @cases_n @fails_n
+            verifyCffOutlinesWithHb @hb "/usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf" @cases_n @fails_n
+            verifyCffOutlinesWithHb @hb "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Regular.otf" @cases_n @fails_n
+            verifyCffOutlinesWithHb @hb "/usr/share/fonts/opentype/urw-base35/C059-Roman.otf" @cases_n @fails_n
+            verifyCffOutlinesWithHb @hb "/usr/share/fonts/opentype/font-awesome/FontAwesome.otf" @cases_n @fails_n
 
             summary = local (/mem/ArrayList 'C U8).empty
             defer summary.deinit ()

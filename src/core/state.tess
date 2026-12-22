@@ -98,7 +98,12 @@ public FocusManager = fun R: Region -> Type. newtype struct {
             n = USize input.key_event_count
             while i < n.
                 ev = input.key_events[i]
-                when ev.pressed and ev.key == inp/key_tab.
+                when
+                    ev.pressed
+                    ev.key == inp/key_tab
+                    not ev.mods.ctrl ()
+                    not ev.mods.alt ()
+                .
                     backwards = ev.mods.shift ()
                     cur_idx = local (opt USize) null
                     j = local USize 0
@@ -182,6 +187,8 @@ public StateStore = fun R: Region -> Type. newtype struct {
             self.elements.get id
 
     ;;; Update or insert persisted layout bounds and scroll content size for `id`.
+    ;;; When `id` was already touched earlier in the same `frame` (multi-fragment inline span),
+    ;;; union the bounding rectangles instead of overwriting with the final fragment.
     touchElement = fun
         self: ptr $Rs Self
         id: t/ElementId
@@ -197,15 +204,30 @@ public StateStore = fun R: Region -> Type. newtype struct {
         res = self.elements.getOrPut id
         unless res.found_existing.
             self.element_keys.append id
-        res.value_ptr.* <- ElementRuntimeState{
-            .rect = rect
-            .clip_rect = clip_rect
-            .scroll_x = scroll_x
-            .scroll_y = scroll_y
-            .content_w = content_w
-            .content_h = content_h
-            .last_seen_frame = frame
-        }
+        if
+            res.found_existing
+            res.value_ptr.last_seen_frame == frame
+            not res.value_ptr.rect.isEmpty ()
+            not rect.isEmpty ()
+        .
+            prev = res.value_ptr.rect
+            ux0 = /math/min prev.x rect.x
+            uy0 = /math/min prev.y rect.y
+            ux1 = /math/max (prev.right ()) (rect.right ())
+            uy1 = /math/max (prev.bottom ()) (rect.bottom ())
+            res.value_ptr.rect <- t/Rect{ .x = ux0, .y = uy0, .w = ux1 - ux0, .h = uy1 - uy0 }
+            res.value_ptr.content_w <- ux1 - ux0
+            res.value_ptr.content_h <- uy1 - uy0
+        else
+            res.value_ptr.* <- ElementRuntimeState{
+                .rect = rect
+                .clip_rect = clip_rect
+                .scroll_x = scroll_x
+                .scroll_y = scroll_y
+                .content_w = content_w
+                .content_h = content_h
+                .last_seen_frame = frame
+            }
 
     ;;; Accumulate a scroll delta `(dx, dy)` onto element `id` (clamped during Pass 5).
     scrollBy = fun self: ptr $Rs Self, id: t/ElementId, dx: F32, dy: F32 -> ()

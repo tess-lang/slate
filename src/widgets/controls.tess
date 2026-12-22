@@ -4,16 +4,30 @@
 
 core = ~/core
 
+;;; Uniform return value for value-mutating widgets (`checkbox`, `toggle`, `radio`, `slider`, `dropdown`, `tabBar`).
+public ChangeResult = struct {
+    ;;; `true` when the bound state value changed on this frame.
+    .changed: Bool = false
+    ;;; Underlying widget `Interaction` (for attaching tooltips/popovers or inspecting `.id`/`.rect`).
+    .interaction: core/Interaction = core/Interaction{}
+}
+
 ;;; Configuration descriptor for `label`.
 public LabelDesc = struct {
     ;;; Optional static string label ID.
     .id: opt ptr 'Constant slice U8 = null
+    ;;; Optional explicit pre-hashed ID.
+    .id_raw: opt core/ElementId = null
     ;;; Optional style class (for example `core/class_heading` or `core/class_caption`).
     .class: core/StyleClassId = core/class_none
     ;;; Optional local style override.
     .style: core/StylePatch = core/StylePatch.empty
+    ;;; Optional container sizing when non-start `text_align` needs a full-width box.
+    .sizing: opt core/Sizing = null
     ;;; Horizontal text alignment.
     .text_align: core/TextAlign = .start
+    ;;; Overflow wrapping fallback policy.
+    .overflow_wrap: core/OverflowWrap = .normal
     ;;; Enable soft line wrapping.
     .wrap: Bool = true
 }
@@ -23,11 +37,27 @@ public label = fun
     text: ptr $R slice U8
     desc: LabelDesc
 -> core/ElementId with [core/Ui, /mem/Read R].
-    core/text text core/SpanDesc{
+    needs_wrap_box = desc.sizing != null or desc.text_align != .start
+    when needs_wrap_box.
+        sz = desc.sizing orelse core/growW ()
+        return core/box {
+            .id = desc.id
+            .id_raw = desc.id_raw
+            .class = desc.class
+            .style = desc.style
+            .sizing = sz
+            .layout = .inline_flow
+            .text_align = desc.text_align
+            .overflow_wrap = desc.overflow_wrap
+        }. fun ().
+            core/text text { .wrap = desc.wrap, .text_align = desc.text_align, .overflow_wrap = desc.overflow_wrap }
+    core/text text {
         .id = desc.id
+        .id_raw = desc.id_raw
         .class = desc.class
         .style = desc.style
         .text_align = desc.text_align
+        .overflow_wrap = desc.overflow_wrap
         .wrap = desc.wrap
     }
 
@@ -50,6 +80,8 @@ public LinkDesc = struct {
     .style: core/StylePatch = core/StylePatch.empty
     ;;; Explicit BiDi isolate/override wrapping mode.
     .bidi_mode: core/InlineBidiMode = .normal
+    ;;; Disabled flag blocking activation and focus.
+    .disabled: Bool = false
 }
 
 ;;; Render an interactive inline hyperlink supporting multi-line/BiDi fragment hit-testing and keyboard activation.
@@ -57,20 +89,25 @@ public link = fun
     text: ptr $R slice U8
     desc: LinkDesc
 -> core/Interaction with [core/Ui, /mem/Read R].
-    inter = local core/span text core/SpanDesc{
+    st = local desc.style
+    when desc.disabled and st.opacity == null.
+        st.opacity <- 0.45
+    inter = local core/span text {
         .id = desc.id
         .id_raw = desc.id_raw
         .class = desc.class
-        .style = desc.style
+        .style = st
         .bidi_mode = desc.bidi_mode
-        .interactive = true
-        .focusable = true
-        .cursor = .pointer
+        .interactive = not desc.disabled
+        .focusable = not desc.disabled
+        .cursor = if desc.disabled. .not_allowed else .pointer
     }
-    when inter.focused.
+    when not desc.disabled and inter.focused.
         fi = local core/Ui.frameInput ()
         when fi.keyPressed core/key_enter or fi.keyPressed core/key_space.
             inter.clicked <- true
+    when desc.disabled.
+        inter.clicked <- false
     inter
 
 ;;; Configuration descriptor for `button` and `iconButton`.
@@ -96,7 +133,7 @@ public button = fun
     text: ptr $R slice U8
     desc: ButtonDesc
 -> core/Interaction with [core/Ui, /mem/Read R].
-    inter = local core/boxInteract core/BoxDesc{
+    inter = local core/boxInteract {
         .id = desc.id
         .id_raw = desc.id_raw
         .class = desc.class
@@ -111,7 +148,7 @@ public button = fun
         .disabled = desc.disabled
         .cursor = if desc.disabled. .not_allowed else .pointer
     }. fun ().
-        _ = core/text text core/SpanDesc{ .wrap = false }
+        core/text text { .wrap = false }
 
     when not desc.disabled and inter.focused.
         fi = local core/Ui.frameInput ()
@@ -129,6 +166,8 @@ public iconButton = fun
     desc = local desc_in
     when desc.class == core/class_button.
         desc.class <- core/class_icon_button
+    when desc.sizing.width is .fit b, b.min == 0.0 and desc.sizing.height is .fit hb, hb.min == 0.0.
+        desc.sizing <- core/fixed2 30.0 30.0
     button glyph_text desc
 
 ;;; Configuration descriptor for a selectable filter `chip`.
@@ -141,6 +180,8 @@ public ChipDesc = struct {
     .class: core/StyleClassId = core/class_chip
     ;;; Optional local style overrides.
     .style: core/StylePatch = core/StylePatch.empty
+    ;;; Sizing policy (defaults to shrink-wrapping).
+    .sizing: core/Sizing = core/Sizing{}
     ;;; Disabled flag.
     .disabled: Bool = false
 }
@@ -151,11 +192,12 @@ public chip = fun
     selected: Bool
     desc: ChipDesc
 -> core/Interaction with [core/Ui, /mem/Read R].
-    button text ButtonDesc{
+    button text {
         .id = desc.id
         .id_raw = desc.id_raw
         .class = desc.class
         .style = desc.style
+        .sizing = desc.sizing
         .selected = selected
         .disabled = desc.disabled
     }
@@ -168,43 +210,72 @@ public CheckDesc = struct {
     .id_raw: opt core/ElementId = null
     ;;; Optional local style override applied to the indicator box.
     .style: core/StylePatch = core/StylePatch.empty
+    ;;; Sizing policy for the outer row wrapper.
+    .sizing: core/Sizing = core/Sizing{}
     ;;; Disabled flag.
     .disabled: Bool = false
 }
 
-;;; Render a labeled checkbox mutating `checked` and returning `true` when toggled.
+;;; Mirror parent hover/press visual feedback onto a non-interactive indicator box via `resolveClass`.
+private mirroredIndicatorStyle = fun
+    cls: core/StyleClassId
+    parent_inter: core/Interaction
+    selected: Bool
+    disabled: Bool
+    local_patch: core/StylePatch
+-> core/StylePatch with [core/Ui].
+    when disabled or (not parent_inter.hovered and not parent_inter.pressed).
+        return local_patch
+    fl = local core/StateFlags.none
+    fl <- fl.withFlag core/StateFlags.bit_hovered parent_inter.hovered
+    fl <- fl.withFlag core/StateFlags.bit_pressed parent_inter.pressed
+    fl <- fl.withFlag core/StateFlags.bit_selected selected
+    rs = core/Ui.resolveClass cls fl local_patch
+    out = local local_patch
+    out.bg <- rs.bg
+    out.border_color <- rs.border_color
+    out
+
+;;; Render a labeled checkbox mutating `checked` and returning `ChangeResult`.
 public checkbox = fun
     text: ptr $Rt slice U8
     checked: ptr $Rb Bool
     desc: CheckDesc
--> Bool with [core/Ui, /mem/Read Rt, /mem/ReadWrite Rb].
+-> ChangeResult with [core/Ui, /mem/Read Rt, /mem/ReadWrite Rb].
     is_checked = checked.*
-    inter = local core/boxInteract core/BoxDesc{
+    id = core/Ui.openBox {
         .id = desc.id
         .id_raw = desc.id_raw
         .class = core/class_root
+        .sizing = desc.sizing
         .layout = .row
         .align_items = .center
-        .style = core/StylePatch{ .gap = 8.0, .corner_radii = core/radiiAll 4.0 }
+        .style = { .padding = core/padXY 0.0 2.0, .gap = 8.0, .corner_radii = core/radiiAll 4.0 }
         .interactive = true
         .focusable = true
         .selected = is_checked
         .disabled = desc.disabled
         .cursor = if desc.disabled. .not_allowed else .pointer
-    }. fun ().
-        core/box core/BoxDesc{
+    }
+    inter = core/Ui.queryInteraction id
+    do
+        defer core/Ui.closeBox ()
+        ind_style = mirroredIndicatorStyle core/class_checkbox inter is_checked desc.disabled desc.style
+        core/box {
             .class = core/class_checkbox
-            .style = desc.style
+            .style = ind_style
             .sizing = core/fixed2 18.0 18.0
             .justify = .center
             .align_items = .center
             .selected = is_checked
-            .disabled = desc.disabled
         }. fun ().
             when is_checked.
-                _ = core/text "x" core/SpanDesc{ .wrap = false }
+                core/box {
+                    .sizing = core/fixed2 8.0 8.0
+                    .style = { .bg = core/hex 0xFFFFFF, .corner_radii = core/radiiAll 2.0 }
+                }. fun (). ()
         when text.len > 0.
-            _ = core/text text core/SpanDesc{ .wrap = false }
+            core/text text { .wrap = false }
 
     toggled = local inter.clicked
     when not desc.disabled and inter.focused.
@@ -214,47 +285,48 @@ public checkbox = fun
     when desc.disabled. toggled <- false
     when toggled.
         checked.* <- not is_checked
-    toggled
+    ChangeResult{ .changed = toggled, .interaction = inter }
 
-;;; Render a pill toggle switch mutating `on` and returning `true` when toggled.
+;;; Render a pill toggle switch mutating `on` and returning `ChangeResult`.
 public toggle = fun
     text: ptr $Rt slice U8
     on: ptr $Rb Bool
     desc: CheckDesc
--> Bool with [core/Ui, /mem/Read Rt, /mem/ReadWrite Rb].
+-> ChangeResult with [core/Ui, /mem/Read Rt, /mem/ReadWrite Rb].
     is_on = on.*
-    inter = local core/boxInteract core/BoxDesc{
+    id = core/Ui.openBox {
         .id = desc.id
         .id_raw = desc.id_raw
         .class = core/class_root
+        .sizing = desc.sizing
         .layout = .row
         .align_items = .center
-        .style = core/StylePatch{ .gap = 8.0, .corner_radii = core/radiiAll 4.0 }
+        .style = { .padding = core/padXY 0.0 2.0, .gap = 8.0, .corner_radii = core/radiiAll 4.0 }
         .interactive = true
         .focusable = true
         .selected = is_on
         .disabled = desc.disabled
         .cursor = if desc.disabled. .not_allowed else .pointer
-    }. fun ().
-        core/box core/BoxDesc{
+    }
+    inter = core/Ui.queryInteraction id
+    do
+        defer core/Ui.closeBox ()
+        ind_style = mirroredIndicatorStyle core/class_toggle inter is_on desc.disabled desc.style
+        core/box {
             .class = core/class_toggle
-            .style = desc.style
+            .style = ind_style
             .sizing = core/fixed2 36.0 20.0
             .layout = .row
             .justify = if is_on. .end else .start
             .align_items = .center
             .selected = is_on
-            .disabled = desc.disabled
         }. fun ().
-            core/box core/BoxDesc{
+            core/box {
                 .sizing = core/fixed2 14.0 14.0
-                .style = core/StylePatch{
-                    .bg = core/hex 0xFFFFFF
-                    .corner_radii = core/radiiAll 999.0
-                }
+                .style = { .bg = core/hex 0xFFFFFF, .corner_radii = core/radiiAll 999.0 }
             }. fun (). ()
         when text.len > 0.
-            _ = core/text text core/SpanDesc{ .wrap = false }
+            core/text text { .wrap = false }
 
     toggled = local inter.clicked
     when not desc.disabled and inter.focused.
@@ -264,48 +336,49 @@ public toggle = fun
     when desc.disabled. toggled <- false
     when toggled.
         on.* <- not is_on
-    toggled
+    ChangeResult{ .changed = toggled, .interaction = inter }
 
-;;; Render a radio option selecting `option_value` into `selected` and returning `true` when changed.
+;;; Render a radio option selecting `option_value` into `selected` and returning `ChangeResult`.
 public radio = fun
     text: ptr $Rt slice U8
     selected: ptr $Rs U32
     option_value: U32
     desc: CheckDesc
--> Bool with [core/Ui, /mem/Read Rt, /mem/ReadWrite Rs].
+-> ChangeResult with [core/Ui, /mem/Read Rt, /mem/ReadWrite Rs].
     is_sel = selected.* == option_value
-    inter = local core/boxInteract core/BoxDesc{
+    id = core/Ui.openBox {
         .id = desc.id
         .id_raw = desc.id_raw
         .class = core/class_root
+        .sizing = desc.sizing
         .layout = .row
         .align_items = .center
-        .style = core/StylePatch{ .gap = 8.0, .corner_radii = core/radiiAll 4.0 }
+        .style = { .padding = core/padXY 0.0 2.0, .gap = 8.0, .corner_radii = core/radiiAll 4.0 }
         .interactive = true
         .focusable = true
         .selected = is_sel
         .disabled = desc.disabled
         .cursor = if desc.disabled. .not_allowed else .pointer
-    }. fun ().
-        core/box core/BoxDesc{
+    }
+    inter = core/Ui.queryInteraction id
+    do
+        defer core/Ui.closeBox ()
+        ind_style = mirroredIndicatorStyle core/class_radio inter is_sel desc.disabled desc.style
+        core/box {
             .class = core/class_radio
-            .style = desc.style
+            .style = ind_style
             .sizing = core/fixed2 18.0 18.0
             .justify = .center
             .align_items = .center
             .selected = is_sel
-            .disabled = desc.disabled
         }. fun ().
             when is_sel.
-                core/box core/BoxDesc{
+                core/box {
                     .sizing = core/fixed2 8.0 8.0
-                    .style = core/StylePatch{
-                        .bg = core/hex 0xFFFFFF
-                        .corner_radii = core/radiiAll 999.0
-                    }
+                    .style = { .bg = core/hex 0xFFFFFF, .corner_radii = core/radiiAll 999.0 }
                 }. fun (). ()
         when text.len > 0.
-            _ = core/text text core/SpanDesc{ .wrap = false }
+            core/text text { .wrap = false }
 
     activated = local inter.clicked
     when not desc.disabled and inter.focused.
@@ -313,10 +386,10 @@ public radio = fun
         when fi.keyPressed core/key_enter or fi.keyPressed core/key_space.
             activated <- true
     when desc.disabled. activated <- false
-    when activated and not is_sel.
+    changed = activated and not is_sel
+    when changed.
         selected.* <- option_value
-        return true
-    false
+    ChangeResult{ .changed = changed, .interaction = inter }
 
 ;;; Configuration descriptor for `slider`.
 public SliderDesc = struct {
@@ -331,24 +404,25 @@ public SliderDesc = struct {
     ;;; Keyboard arrow increment step (`0.0` defaults to 5% of range).
     .step: F32 = 0.0
     ;;; Sizing policy (defaults to full width, 24px height).
-    .sizing: core/Sizing = core/Sizing{ .width = core/grow (), .height = core/fixed 24.0 }
+    .sizing: core/Sizing = { .width = core/grow (), .height = core/fixed 24.0 }
     ;;; Disabled flag.
     .disabled: Bool = false
 }
 
-;;; Render an RTL-aware horizontal slider with pointer-capture dragging and keyboard arrow stepping.
+;;; Render an RTL-aware horizontal slider with pointer-capture dragging and keyboard stepping.
 public slider = fun
     value: ptr $Rv F32
     desc: SliderDesc
--> Bool with [core/Ui, /mem/ReadWrite Rv].
+-> ChangeResult with [core/Ui, /mem/ReadWrite Rv].
     lo = desc.min_val
-    hi = if desc.max_val > lo. desc.max_val else lo + 1.0
+    hi = if desc.max_val > lo. desc.max_val else lo
     range = hi - lo
-    cur = local /math/clamp value.* lo hi
-    norm_val = (cur - lo) / range
+    degenerate = not range > 0.0
+    cur = local (if degenerate. lo else /math/clamp value.* lo hi)
+    norm_val = if degenerate. F32 0.0 else /math/clamp ((cur - lo) / range) (F32 0.0) (F32 1.0)
     is_rtl = core/Ui.currentDirection () == .rtl
 
-    id = core/Ui.openBox core/BoxDesc{
+    id = core/Ui.openBox {
         .id = desc.id
         .id_raw = desc.id_raw
         .class = core/class_slider
@@ -363,24 +437,28 @@ public slider = fun
     inter = core/Ui.queryInteraction id
     do
         defer core/Ui.closeBox ()
-        ;; Background track with filled progress segment.
-        core/box core/BoxDesc{
+        core/box {
             .class = core/class_slider_track
             .sizing = core/sizing (core/grow ()) (core/fixed 6.0)
             .layout = .row
             .align_items = .center
-            .clip = core/ClipDesc{ .clip_x = true, .clip_y = true }
+            .clip = { .clip_x = true, .clip_y = true }
         }. fun ().
-            core/box core/BoxDesc{
+            core/box {
                 .class = core/class_progress_fill
                 .sizing = core/sizing (core/percent norm_val) (core/grow ())
             }. fun (). ()
-        ;; Floating thumb positioned along the track according to `norm_val` and direction.
+
+        ;; Position thumb along the track; clip to enclosing container while keeping thumb within bounds.
         thumb_sz: F32 = 14.0
-        track_x = norm_val * inter.rect.w
+        half_t = thumb_sz * 0.5
+        travel = /math/max (F32 0.0) (inter.rect.w - thumb_sz)
+        track_x = half_t + norm_val * travel
         thumb_off_x = if is_rtl. -track_x else track_x
-        core/box core/BoxDesc{
+        thumb_style = mirroredIndicatorStyle core/class_slider_thumb inter false desc.disabled core/StylePatch.empty
+        core/box {
             .class = core/class_slider_thumb
+            .style = thumb_style
             .sizing = core/fixed2 thumb_sz thumb_sz
             .floating = core/FloatingDesc{
                 .attach_to = .parent
@@ -389,53 +467,60 @@ public slider = fun
                 .offset = [thumb_off_x, 0.0]
                 .pointer_mode = .passthrough
                 .collision = .none
+                .clip_to = .attached_parent
                 .z_index = 1
             }
         }. fun (). ()
 
     changed = local false
-    unless desc.disabled.
+    unless desc.disabled or degenerate.
+        prev: F32 = cur
         when (inter.pressed or inter.dragging) and inter.rect.w > 0.001.
             core/Ui.setCursor .grabbing
             fi = local core/Ui.frameInput ()
             raw_t = /math/clamp ((fi.pointer_x - inter.rect.x) / inter.rect.w) (F32 0.0) (F32 1.0)
             t_val = if is_rtl. 1.0 - raw_t else raw_t
             next_v = local lo + t_val * range
-            when desc.step > 0.0.
+            when desc.step > 0.0 and t_val < 0.9999.
                 next_v <- lo + /math/round ((next_v - lo) / desc.step) * desc.step
                 next_v <- /math/clamp next_v lo hi
             when /math/abs (next_v - cur) > 0.00001.
                 cur <- next_v
-                changed <- true
 
         when inter.focused.
             fi = local core/Ui.frameInput ()
             step_v = if desc.step > 0.0. desc.step else range * 0.05
+            page_v = step_v * 5.0
             inc_key = if is_rtl. core/key_left else core/key_right
             dec_key = if is_rtl. core/key_right else core/key_left
-            when fi.keyPressed inc_key.
+            when fi.keyPressedRepeat inc_key or fi.keyPressedRepeat core/key_up.
                 cur <- /math/clamp (cur + step_v) lo hi
-                changed <- true
-            when fi.keyPressed dec_key.
+            when fi.keyPressedRepeat dec_key or fi.keyPressedRepeat core/key_down.
                 cur <- /math/clamp (cur - step_v) lo hi
-                changed <- true
+            when fi.keyPressedRepeat core/key_page_up.
+                cur <- /math/clamp (cur + page_v) lo hi
+            when fi.keyPressedRepeat core/key_page_down.
+                cur <- /math/clamp (cur - page_v) lo hi
             when fi.keyPressed core/key_home.
                 cur <- lo
-                changed <- true
             when fi.keyPressed core/key_end.
                 cur <- hi
-                changed <- true
+
+        when /math/abs (cur - prev) > 0.00001.
+            changed <- true
 
     when changed.
         value.* <- cur
-    changed
+    ChangeResult{ .changed = changed, .interaction = inter }
 
 ;;; Configuration descriptor for `progressBar`.
 public ProgressBarDesc = struct {
     ;;; Optional static string label ID.
     .id: opt ptr 'Constant slice U8 = null
+    ;;; Optional explicit pre-hashed ID.
+    .id_raw: opt core/ElementId = null
     ;;; Sizing policy (defaults to full width, 8px height).
-    .sizing: core/Sizing = core/Sizing{ .width = core/grow (), .height = core/fixed 8.0 }
+    .sizing: core/Sizing = { .width = core/grow (), .height = core/fixed 8.0 }
     ;;; Optional track style override.
     .style: core/StylePatch = core/StylePatch.empty
     ;;; Optional fill bar style override.
@@ -447,16 +532,17 @@ public progressBar = fun
     fraction: F32
     desc: ProgressBarDesc
 -> () with [core/Ui].
-    f = /math/clamp fraction (F32 0.0) (F32 1.0)
-    core/box core/BoxDesc{
+    f = if fraction == fraction. /math/clamp fraction (F32 0.0) (F32 1.0) else F32 0.0
+    core/box {
         .id = desc.id
+        .id_raw = desc.id_raw
         .class = core/class_progress
         .style = desc.style
         .sizing = desc.sizing
         .layout = .row
-        .clip = core/ClipDesc{ .clip_x = true, .clip_y = true }
+        .clip = { .clip_x = true, .clip_y = true }
     }. fun ().
-        core/box core/BoxDesc{
+        core/box {
             .class = core/class_progress_fill
             .style = desc.fill_style
             .sizing = core/sizing (core/percent f) (core/grow ())
@@ -466,7 +552,7 @@ public progressBar = fun
 public divider = fun vertical: Bool -> () with [core/Ui].
     sz = if vertical. core/sizing (core/fixed 1.0) (core/grow ())
         else core/sizing (core/grow ()) (core/fixed 1.0)
-    core/box core/BoxDesc{
+    core/box {
         .class = core/class_divider
         .sizing = sz
     }. fun (). ()

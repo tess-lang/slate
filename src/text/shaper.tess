@@ -96,24 +96,43 @@ private applyGposPipeline = fun
                         ot/FeatureRequest{ .tag = types/otTag "abvm", .mask = 0, .is_global = true }
                         ot/FeatureRequest{ .tag = types/otTag "blwm", .mask = 0, .is_global = true }
                     ]
+                    ;; Check specifically whether GPOS supplies `kern`/`dist` lookups before disabling legacy `kern`.
+                    kern_feats = local [
+                        ot/FeatureRequest{ .tag = types/otTag "dist", .mask = 0, .is_global = true }
+                        ot/FeatureRequest{ .tag = types/otTag "kern", .mask = 0, .is_global = true }
+                    ]
+                    kern_plan = local ot/compileLookups R @gpos_tbl ls_off kern_feats[0 ..< 2] true
+                    defer kern_plan.deinit ()
+                    when kern_plan.len () > 0. has_gpos_kern <- true
+
                     plan = local ot/compileLookups R @gpos_tbl ls_off feats[0 ..< 7] true
                     defer plan.deinit ()
                     psl = plan.slice ()
-                    when psl.len > 0. has_gpos_kern <- true
                     i = local USize 0
                     while i < psl.len.
                         gpos/applyLookup sb @gpos_tbl gdef psl[i]
                         i <- i + 1
 
-    ;; Apply legacy TrueType `kern` Format 0 table when `GPOS` did not supply positioning.
+    ;; Apply legacy TrueType `kern` Format 0 table when `GPOS` did not supply `kern`/`dist` positioning.
+    ;; Skip intervening GDEF marks and respect RTL visual pair order.
     unless has_gpos_kern.
         sl = sb.glyphSlice ()
         i = local USize 0
-        while i + 1 < sl.len.
-            k = face.kernPair sl[i].glyph_id sl[i + 1].glyph_id
-            when k != 0.
-                sl[i].x_advance <- sl[i].x_advance + k
-                sb.markUnsafe i (i + 2)
+        while i < sl.len.
+            when sl[i].glyph_props band buf/gp_mark == 0.
+                j = local i + 1
+                while j < sl.len and sl[j].glyph_props band buf/gp_mark != 0.
+                    j <- j + 1
+                when j < sl.len.
+                    left_g = if sb.direction == .rtl. sl[j].glyph_id else sl[i].glyph_id
+                    right_g = if sb.direction == .rtl. sl[i].glyph_id else sl[j].glyph_id
+                    k = face.kernPair left_g right_g
+                    when k != 0.
+                        if sb.direction == .rtl.
+                            sl[j].x_advance <- sl[j].x_advance + k
+                        else
+                            sl[i].x_advance <- sl[i].x_advance + k
+                        sb.markUnsafe i (j + 1)
             i <- i + 1
 
 ;;; Shape `text` against `face` in integer font design units (HarfBuzz-compatible output).
@@ -244,10 +263,12 @@ public shapeFaceScaled = fun
     i = local USize 0
     while i < usl.len.
         u = usl[i]
+        ;; Do not inject letter_spacing onto zero-advance combining marks or hidden ignorables.
+        extra_ls = if u.x_advance > 0. req.letter_spacing else F32 0.0
         out.append types/ShapedGlyph{
             .glyph_id = u.glyph_id
             .cluster = u.cluster
-            .x_advance = /refl/convert F32 u.x_advance * scale + req.letter_spacing
+            .x_advance = /refl/convert F32 u.x_advance * scale + extra_ls
             .y_advance = /refl/convert F32 u.y_advance * scale
             .x_offset = /refl/convert F32 u.x_offset * scale
             .y_offset = /refl/convert F32 u.y_offset * scale
@@ -299,12 +320,19 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
             self.fonts.append (RegisteredFont Rsrc){ .baked = bf }
             id
 
+    ;;; Resolve an index in `fonts`, falling back cleanly to `FontId.default` (`0`) if out of range.
+    private resolveFontIndex = fun self: ptr $Rs Self, font_id: types/FontId -> opt USize
+        with [/mem/Read Rs, /mem/Read R].
+            n = self.fonts.len ()
+            when n == 0. return null
+            idx = USize (font_id.raw ())
+            if idx < n. idx else USize 0
+
     ;;; Query scaled `FontMetrics` for `(font_id, font_size)`.
     metrics = fun self: ptr $Rs Self, font_id: types/FontId, font_size: F32 -> types/FontMetrics
         with [/mem/Read Rs, /mem/Read R].
-            idx = USize (font_id.raw ())
+            idx = self.resolveFontIndex font_id orelse return types/FontMetrics{}
             sl = self.fonts.slice ()
-            when idx >= sl.len. return types/FontMetrics{}
             match sl[idx].
                 .ttf f => do
                     lf = local f
@@ -313,14 +341,24 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
                     lb = local b
                     lb.metricsAt font_size
 
+    ;;; Return `true` when `font_id` refers to a baked bitmap or SDF font atlas.
+    isBaked = fun self: ptr $Rs Self, font_id: types/FontId -> Bool with [
+        /mem/Read Rs
+        /mem/Read R
+    ].
+        idx = self.resolveFontIndex font_id orelse return false
+        sl = self.fonts.slice ()
+        match sl[idx].
+            .ttf _ => false
+            .baked _ => true
+
     ;;; Return `true` when `font_id` refers to a baked SDF font atlas.
     isSdfFont = fun self: ptr $Rs Self, font_id: types/FontId -> Bool with [
         /mem/Read Rs
         /mem/Read R
     ].
-        idx = USize (font_id.raw ())
+        idx = self.resolveFontIndex font_id orelse return false
         sl = self.fonts.slice ()
-        when idx >= sl.len. return false
         match sl[idx].
             .ttf _ => false
             .baked b => b.is_sdf
@@ -343,9 +381,9 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
         /mem/Read Rsrc
         /ctrl/Err
     ].
-        idx = USize (font_id.raw ())
+        idx = self.resolveFontIndex font_id orelse return null
         sl = self.fonts.slice ()
-        when idx >= sl.len. return null
+        eff_fid = /instr/castWrap U32 idx
         sf = if scale_factor > 0.0. scale_factor else 1.0
         sub_b = subpixel_bin band 3
         match sl[idx].
@@ -353,7 +391,7 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
                 px_q4_f = /math/clamp (/math/round (font_size * sf * 4.0)) 4.0 4096.0
                 px_q4 = /instr/floatToIntSat U16 px_q4_f
                 key = atlas_mod/GlyphKey{
-                    .font_id = font_id.raw ()
+                    .font_id = eff_fid
                     .glyph_id = glyph_id
                     .px_size_q4 = px_q4
                     .subpixel_bin = sub_b
@@ -374,7 +412,7 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
             .baked b => do
                 px_scale = if b.base_size > 0.0. font_size / b.base_size else 1.0
                 key = atlas_mod/GlyphKey{
-                    .font_id = font_id.raw ()
+                    .font_id = eff_fid
                     .glyph_id = glyph_id
                     .px_size_q4 = 0
                     .subpixel_bin = 0
@@ -437,9 +475,8 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
         do body () where
             types/TextShaper.fontMetrics fid fsz => self.metrics fid fsz
             types/TextShaper.shapeRun req text cluster_base out => do
-                idx = USize (req.font_id.raw ())
+                idx = self.resolveFontIndex req.font_id orelse return 0
                 sl = self.fonts.slice ()
-                when idx >= sl.len. return 0
                 tmp = local (/mem/ArrayList R types/ShapedGlyph).empty
                 defer tmp.deinit ()
                 match sl[idx].

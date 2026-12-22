@@ -7,7 +7,7 @@
 ;;; baked bitmap/SDF fonts, and embedded default font), and `/slate/testing` (headless driver).
 
 ;;; Semantic version string of the `slate` package.
-public slate_version : ptr 'Constant slice U8 = "0.5.0"
+public slate_version : ptr 'Constant slice U8 = "0.6.0"
 
 ;;; Immediate-mode UI core engine, 6-pass layout solver, and `StyleSheet` module.
 public core = ~/core

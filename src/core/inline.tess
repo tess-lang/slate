@@ -234,8 +234,15 @@ private cpIndexForByte = fun
 private isBreakByte = fun pbytes: ptr $R slice U8, off: USize -> Bool with [/mem/Read R].
     when off >= pbytes.len. return false
     b = pbytes[off]
-    when b == 0x0A or b == 0x0D. return true
-    when b == 0xE2 and off + 2 < pbytes.len and pbytes[off + 1] == 0x80 and pbytes[off + 2] == 0xA8.
+    when b == 0x0A or b == 0x0D or b == 0x0B or b == 0x0C. return true
+    when b == 0xC2 and off + 1 < pbytes.len and pbytes[off + 1] == 0x85.
+        return true
+    when
+        b == 0xE2
+        off + 2 < pbytes.len
+        pbytes[off + 1] == 0x80
+        pbytes[off + 2] == 0xA8 or pbytes[off + 2] == 0xA9
+    .
         return true
     false
 
@@ -546,6 +553,7 @@ private emitWrappedLine = fun
     line_b_end: U32
     max_width: F32
     y_cursor: F32
+    trim_trailing_ws: Bool
 -> F32 with [/mem/ReadWrite Ra, /mem/ReadWrite R, /mem/Alloc R, t/TextShaper, /ctrl/Err].
     para = (arena.inline_paras.slice ())[USize para_idx]
     p_s = USize para.assembled_start
@@ -553,19 +561,31 @@ private emitWrappedLine = fun
     u_s = USize para.unwrapped_start
     u_e = u_s + USize para.unwrapped_count
 
-    ;; Trim trailing hard break character from rendered byte range.
+    ;; Trim trailing hard break character (`\r`, `\n`, VT, FF, NEL, LS, PS) from rendered byte range.
     vis_end = local line_b_end
-    while
-        vis_end > line_b_start
-        isBreakByte ((arena.para_bytes.slice ())[p_s ..< p_e]) (USize (vis_end - 1))
-    .
-        vis_end <- vis_end - 1
-    ;; Also trim UTF-8 3-byte U+2028 (`E2 80 A8`) if line ended on explicit lineBreak.
-    when vis_end >= line_b_start + 3.
+    trimmed = local true
+    while trimmed and vis_end > line_b_start.
+        trimmed <- false
         pb = (arena.para_bytes.slice ())[p_s ..< p_e]
-        o = USize (vis_end - 3)
-        when pb[o] == 0xE2 and pb[o + 1] == 0x80 and pb[o + 2] == 0xA8.
+        b_last = pb[USize (vis_end - 1)]
+        if b_last == 0x0A or b_last == 0x0D or b_last == 0x0B or b_last == 0x0C.
+            vis_end <- vis_end - 1
+            trimmed <- true
+        else if vis_end >= line_b_start + 2 and pb[USize (vis_end - 2)] == 0xC2 and b_last == 0x85.
+            vis_end <- vis_end - 2
+            trimmed <- true
+        else if vis_end >= line_b_start + 3 and pb[USize (vis_end - 3)] == 0xE2 and pb[USize (vis_end - 2)] == 0x80 and (b_last == 0xA8 or b_last == 0xA9).
             vis_end <- vis_end - 3
+            trimmed <- true
+        else
+            ()
+    ;; On soft-wrapped lines, trim hanging trailing spaces so `.center`/`.right`/RTL `.start` align accurately.
+    when trim_trailing_ws.
+        while
+            vis_end > line_b_start
+            isTrailingSpaceAt ((arena.para_bytes.slice ())[p_s ..< p_e]) (USize (vis_end - 1))
+        .
+            vis_end <- vis_end - 1
 
     ;; Compute UAX #9 Rule L1 line-adjusted embedding levels for this line's codepoints.
     offs_all = (arena.para_bidi_byte_offs.slice ())[USize para.bidi_off_start ..< USize para.bidi_off_start + USize para.bidi_cp_count + 1]
@@ -858,29 +878,30 @@ public layoutInlineParagraph = fun
         ;; Wrap before this segment when it overflows `max_width` and the current line is non-empty.
         when para.wrap and has_content_on_line and line_w_acc + seg_vis_w > max_width + 0.001.
             when emitted_lines > 0. y_cur <- y_cur + para.line_gap
-            lh = emitWrappedLine R arena para_idx line_b_s seg_s max_width y_cur
+            lh = emitWrappedLine R arena para_idx line_b_s seg_s max_width y_cur true
             y_cur <- y_cur + lh
             emitted_lines <- emitted_lines + 1
             line_b_s <- seg_s
             line_w_acc <- 0.0
             has_content_on_line <- false
 
-        ;; Optional `.break_word` cluster splitting when a single segment exceeds `max_width`.
+        ;; Optional `.break_word` UAX #29 grapheme-cluster splitting when a single segment exceeds `max_width`.
         if
             para.wrap
             para.overflow_wrap == .break_word
             not has_content_on_line
             seg_vis_w > max_width + 0.001
         .
-            offs_all = (arena.para_bidi_byte_offs.slice ())[USize para.bidi_off_start ..< USize para.bidi_off_start + USize para.bidi_cp_count + 1]
             cur_s = local seg_s
             while cur_s < seg_e.
-                cp_i = local cpIndexForByte offs_all (USize para.bidi_cp_count) cur_s
                 piece_w = local F32 0.0
                 piece_e = local cur_s
-                while cp_i < USize para.bidi_cp_count and offs_all[cp_i] < seg_e.
-                    b0 = offs_all[cp_i]
-                    b1 = /math/min seg_e offs_all[cp_i + 1]
+                pb_seg = (arena.para_bytes.slice ())[p_s + USize cur_s ..< p_s + USize seg_e]
+                git = local /unicode/graphemeIter pb_seg
+                g_off = local cur_s
+                while git.next () is val gr.
+                    b0 = g_off
+                    b1 = /math/min seg_e (g_off + /instr/castWrap U32 gr.len)
                     cw = local F32 0.0
                     rk = local u_s
                     while rk < u_e.
@@ -888,14 +909,20 @@ public layoutInlineParagraph = fun
                         when ur.byte_end > b0 and ur.byte_start < b1 and not ur.is_line_break.
                             cw <- cw + runSliceWidth (arena.unwrapped_glyphs.slice ()) ur (/math/max b0 ur.byte_start) (/math/min b1 ur.byte_end)
                         rk <- rk + 1
-                    when piece_e > cur_s and piece_w + cw > max_width + 0.001. break
+                    ;; Never emit a phantom zero-width line (e.g., splitting an `FSI` control from its `U+FFFC` block).
+                    when
+                        piece_e > cur_s
+                        piece_w > 0.0001
+                        piece_w + cw > max_width + 0.001
+                    .
+                        break
                     piece_w <- piece_w + cw
                     piece_e <- b1
-                    cp_i <- cp_i + 1
+                    g_off <- b1
                 when piece_e <= cur_s. piece_e <- seg_e
                 if piece_e < seg_e.
                     when emitted_lines > 0. y_cur <- y_cur + para.line_gap
-                    lh = emitWrappedLine R arena para_idx cur_s piece_e max_width y_cur
+                    lh = emitWrappedLine R arena para_idx cur_s piece_e max_width y_cur true
                     y_cur <- y_cur + lh
                     emitted_lines <- emitted_lines + 1
                     cur_s <- piece_e
@@ -911,7 +938,7 @@ public layoutInlineParagraph = fun
 
         when bo.kind == .mandatory.
             when emitted_lines > 0. y_cur <- y_cur + para.line_gap
-            lh = emitWrappedLine R arena para_idx line_b_s seg_e max_width y_cur
+            lh = emitWrappedLine R arena para_idx line_b_s seg_e max_width y_cur false
             y_cur <- y_cur + lh
             emitted_lines <- emitted_lines + 1
             line_b_s <- seg_e
@@ -923,7 +950,7 @@ public layoutInlineParagraph = fun
 
     when has_content_on_line and line_b_s < para.assembled_len.
         when emitted_lines > 0. y_cur <- y_cur + para.line_gap
-        lh = emitWrappedLine R arena para_idx line_b_s para.assembled_len max_width y_cur
+        lh = emitWrappedLine R arena para_idx line_b_s para.assembled_len max_width y_cur false
         y_cur <- y_cur + lh
         emitted_lines <- emitted_lines + 1
 
@@ -987,10 +1014,13 @@ public layoutSingleLine = fun
 
     pos = local USize 0
     while pos < text.len.
-        ;; Find codepoint index and L1 level at `pos`.
-        cp_i = local USize 0
-        while cp_i < n_cps and offs[cp_i] < pos.
-            cp_i <- cp_i + 1
+        ;; Binary search for codepoint index and L1 level at `pos`.
+        lo_cp = local USize 0
+        hi_cp = local n_cps
+        while lo_cp < hi_cp.
+            mid_cp = lo_cp + ((hi_cp - lo_cp) bshr 1)
+            if offs[mid_cp] < pos. lo_cp <- mid_cp + 1 else hi_cp <- mid_cp
+        cp_i = lo_cp
         lvl = if
             cp_i < n_cps
             line_lvls[cp_i] != bidi/level_removed
@@ -1169,6 +1199,8 @@ public hitTestSingleLineX = fun
     text.len
 
 ;;; Compute the visual caret X coordinate for logical UTF-8 byte offset `byte_off`.
+;;; At mixed LTR/RTL run boundaries, prefers the run matching `line.base_dir` so every
+;;; grapheme boundary maps to a unique, collision-free visual stop.
 public caretXForByte = fun
     line: ptr $Rl (SingleLineLayout $R)
     text: ptr $Rt slice U8
@@ -1178,29 +1210,36 @@ public caretXForByte = fun
     when runs.len == 0 or text.len == 0.
         return CaretPos{ .x = 0.0, .is_rtl = line.base_dir == .rtl }
 
+    base_is_rtl = line.base_dir == .rtl
     glyphs = line.glyphs.slice ()
+
+    ;; Pass 1: check exact run boundaries first, preferring the run matching `base_dir`.
+    boundary_fallback = local (opt CaretPos) null
     ri = local USize 0
     while ri < runs.len.
         vr = runs[ri]
         is_rtl = vr.bidi_level band 1 == 1
         rs = USize vr.byte_start
         re = USize vr.byte_end
-        when byte_off >= rs and byte_off <= re.
-            when byte_off == rs.
-                return CaretPos{ .x = if is_rtl. vr.x + vr.width else vr.x, .is_rtl = is_rtl }
-            when byte_off == re.
-                ;; Prefer the start of a later run if `byte_off` is at the exact run boundary and another run owns it.
-                has_next_owner = local false
-                nj = local USize 0
-                while nj < runs.len.
-                    when nj != ri and USize runs[nj].byte_start == byte_off.
-                        has_next_owner <- true
-                        break
-                    nj <- nj + 1
-                unless has_next_owner.
-                    return CaretPos{ .x = if is_rtl. vr.x else vr.x + vr.width, .is_rtl = is_rtl }
+        if byte_off == rs.
+            cand = CaretPos{ .x = if is_rtl. vr.x + vr.width else vr.x, .is_rtl = is_rtl }
+            when is_rtl == base_is_rtl. return cand
+            when boundary_fallback == null. boundary_fallback <- cand
+        else when byte_off == re.
+            cand = CaretPos{ .x = if is_rtl. vr.x else vr.x + vr.width, .is_rtl = is_rtl }
+            when is_rtl == base_is_rtl. return cand
+            when boundary_fallback == null. boundary_fallback <- cand
+        ri <- ri + 1
+    when boundary_fallback is val bf. return bf
 
-            ;; Locate the cluster cell containing `byte_off` (with proportional ligature interpolation).
+    ;; Pass 2: interior cluster offset inside the owning visual run (with ligature interpolation).
+    ri <- 0
+    while ri < runs.len.
+        vr = runs[ri]
+        is_rtl = vr.bidi_level band 1 == 1
+        rs = USize vr.byte_start
+        re = USize vr.byte_end
+        when byte_off > rs and byte_off < re.
             g_s = USize vr.glyph_start
             g_e = g_s + USize vr.glyph_count
             gi = local g_s
@@ -1211,7 +1250,6 @@ public caretXForByte = fun
                         return CaretPos{ .x = if is_rtl. cell.x0 + cell.w else cell.x0, .is_rtl = is_rtl }
                     when byte_off == cell.end.
                         return CaretPos{ .x = if is_rtl. cell.x0 else cell.x0 + cell.w, .is_rtl = is_rtl }
-                    ;; Interpolate proportionally across multi-grapheme clusters (e.g. ligatures).
                     total_g = (graphemeCountAndBoundary text cell.start cell.end 0).count
                     it = local /unicode/graphemeIter text[cell.start ..< cell.end]
                     idx = local USize 0
@@ -1228,8 +1266,7 @@ public caretXForByte = fun
                     gi <- gi + 1
         ri <- ri + 1
 
-    ;; Fallback: end of paragraph edge matching base direction.
-    if line.base_dir == .rtl.
+    if base_is_rtl.
         CaretPos{ .x = 0.0, .is_rtl = true }
     else
         CaretPos{ .x = line.total_w, .is_rtl = false }

@@ -37,3 +37,26 @@ test opentype_script_tags = fun () -> () with [/ctrl/Err].
     /testing/expectEqual (U8 2) arab.len
     /testing/expect. arab.tags[0] == types/otTag "arab"
     /testing/expect. arab.tags[1] == types/otTag "DFLT"
+
+test script_extensions_neutral_backfill_and_script_specific_brackets = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        ;; Leading Arabic Tatweel (U+0640, Script_Extensions includes Arabic/Syriac) before Arabic letter
+        ;; must resolve cleanly to Arabic (never leaking Common or splitting into an extra run).
+        r1 = local sc/itemizeScripts 'Shared "\u{0640}\u{0633}\u{0644}\u{0627}\u{0645}"
+        defer r1.deinit ()
+        s1 = r1.slice ()
+        /testing/expectEqual (USize 1) s1.len
+        /testing/expect. s1[0].script == types/Script.arabic
+
+        ;; Tibetan paired brackets (U+0F3C / U+0F3D) have explicit Tibetan script and must NOT be
+        ;; overwritten by enclosing Latin text.
+        r2 = local sc/itemizeScripts 'Shared "a \u{0F3C}\u{0F40}\u{0F3D} b"
+        defer r2.deinit ()
+        s2 = r2.slice ()
+        /testing/expectEqual (USize 3) s2.len
+        /testing/expect. s2[0].script == types/Script.latin
+        /testing/expect. s2[1].script == types/Script.tibetan
+        /testing/expect. s2[2].script == types/Script.latin

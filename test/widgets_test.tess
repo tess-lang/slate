@@ -513,3 +513,197 @@ test click_focuses_widgets_clears_on_background_and_overlays_steal_focus = fun (
         h.pressKey core/key_enter core/Modifiers.none build
         /testing/expectEqual (USize 1) dd_sel
         /testing/expectEqual dd_id (h.ctx.frameOutput ()).focused_id
+
+test change_result_degenerate_slider_and_popover_trigger_toggle = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
+        defer h.deinit ()
+
+        sl_id = core/ElementId.global "deg_sl"
+        pop_btn = core/ElementId.global "tog_pop_btn"
+        chk_id = core/ElementId.global "chg_chk"
+
+        sl_val = local F32 5.0
+        sl_changed = local false
+        chk_val = local false
+        chk_changed = local false
+        pop_open = local false
+
+        build = fun ().
+            core/col { .sizing = core/grow2 (), .style = { .gap = 8.0 } }. fun ().
+                ;; Degenerate slider (`min == max`) must never divide by zero or produce NaN.
+                sr = w/slider @sl_val {
+                    .id_raw = sl_id
+                    .min_val = 5.0
+                    .max_val = 5.0
+                    .sizing = core/sizing (core/fixed 160.0) (core/fixed 24.0)
+                }
+                sl_changed <- sr.changed
+
+                cr = w/checkbox "Toggle flag" @chk_val { .id_raw = chk_id }
+                chk_changed <- cr.changed
+
+                pb = w/button "Toggle Pop" { .id_raw = pop_btn }
+                when pb.clicked. pop_open <- not pop_open
+                w/popover pb.id @pop_open { .id = "tog_pop" }. fun ().
+                    w/label "Inside popover" {}
+
+        h.step build
+        rsl = h.rectOf sl_id orelse /ctrl/fail 'Missing "deg_sl"
+        h.clickAt (rsl.centerX ()) (rsl.centerY ()) build
+        /testing/expect. not sl_changed and sl_val == 5.0
+
+        rchk = h.rectOf chk_id orelse /ctrl/fail 'Missing "chg_chk"
+        h.clickAt (rchk.centerX ()) (rchk.centerY ()) build
+        /testing/expect. chk_changed and chk_val
+
+        ;; Click trigger once to open, click trigger again to close cleanly without immediately re-opening!
+        rpb = h.rectOf pop_btn orelse /ctrl/fail 'Missing "tog_pop_btn"
+        h.clickAt (rpb.centerX ()) (rpb.centerY ()) build
+        /testing/expect. pop_open
+        h.clickAt (rpb.centerX ()) (rpb.centerY ()) build
+        /testing/expect. not pop_open
+
+test text_input_utf8_max_len_paste_sanitization_and_readonly_password = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 400.0 200.0
+        defer h.deinit ()
+
+        ti_id = core/ElementId.global "ti_utf8_cap"
+        ro_id = core/ElementId.global "ti_ro"
+        buf = local (/mem/ArrayList 'Shared U8).empty
+        defer buf.deinit ()
+        ro_buf = local (/mem/ArrayList 'Shared U8).empty
+        defer ro_buf.deinit ()
+        ro_buf.appendSlice "secret"
+
+        build = fun ().
+            core/col { .sizing = core/fixed2 320.0 120.0, .style = { .gap = 8.0 } }. fun ().
+                w/textInput @buf {
+                    .id_raw = ti_id
+                    .max_len = 5
+                    .sizing = core/growW ()
+                }
+                w/textInput @ro_buf {
+                    .id_raw = ro_id
+                    .read_only = true
+                    .password = true
+                    .sizing = core/growW ()
+                }
+
+        h.step build
+        rti = h.rectOf ti_id orelse /ctrl/fail 'Missing "ti_utf8_cap"
+        h.clickAt (rti.x + 8.0) (rti.centerY ()) build
+
+        ;; Pasting multiline text with a 3-byte UTF-8 char crossing `max_len = 5` strips `\n` and
+        ;; truncates on a valid UTF-8 codepoint boundary ("a b" = 3 bytes; next 3-byte char won't split!).
+        ctrl_mod = core/Modifiers.none.withBit core/Modifiers.bit_ctrl
+        h.input.setPasteText "a\nb\u{20AC}z"
+        h.pressKey core/key_v ctrl_mod build
+        /testing/expect. /mem/eql (buf.slice ()) "a b"
+
+        ;; Read-only password field ignores typing/backspace and blocks Ctrl+C copy of secret text.
+        rro = h.rectOf ro_id orelse /ctrl/fail 'Missing "ti_ro"
+        h.clickAt (rro.x + 8.0) (rro.centerY ()) build
+        h.typeUtf8 "X" build
+        h.pressKey core/key_backspace core/Modifiers.none build
+        /testing/expect. /mem/eql (ro_buf.slice ()) "secret"
+        h.pressKey core/key_a ctrl_mod build
+        h.pressKey core/key_c ctrl_mod build
+        /testing/expectEqual (U16 0) (h.ctx.frameOutput ()).clipboard_copy_len
+
+test click_focus_hides_ring_and_tab_shows_single_ring = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 320.0 120.0
+        defer h.deinit ()
+
+        btn_id = core/ElementId.global "ring_btn"
+        build = fun ().
+            core/col { .sizing = core/grow2 (), .style = { .padding = core/pad 12.0 } }. fun ().
+                w/button "Ring Test" { .id_raw = btn_id }
+
+        countRings = fun cmds: ptr $Rc slice core/RenderCommand -> U32 with [/mem/Read Rc].
+            n = local U32 0
+            i = local USize 0
+            while i < cmds.len.
+                when cmds[i] is .rect rc.
+                    when
+                        rc.fill[3] < 0.001
+                        rc.border_widths[0] >= 1.9
+                        rc.border_color[3] > 0.5
+                    .
+                        n <- n + 1
+                i <- i + 1
+            n
+
+        h.step build
+        rb = h.rectOf btn_id orelse /ctrl/fail 'Missing "ring_btn"
+        ;; Mouse click focuses without keyboard focus ring.
+        h.clickAt (rb.centerX ()) (rb.centerY ()) build
+        /testing/expectEqual btn_id (h.ctx.frameOutput ()).focused_id
+        /testing/expectEqual (U32 0) (countRings (h.ctx.commands ()))
+
+        ;; Tab focus displays exactly 1 deduplicated focus ring.
+        h.clickAt 300.0 100.0 build
+        h.pressKey core/key_tab core/Modifiers.none build
+        /testing/expectEqual btn_id (h.ctx.frameOutput ()).focused_id
+        /testing/expectEqual (U32 1) (countRings (h.ctx.commands ()))
+
+test dropdown_mouse_hover_across_siblings_does_not_flicker_keyboard_highlight = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
+        defer h.deinit ()
+
+        dd_id = core/ElementId.global "dd_noflicker"
+        menu_id = core/ElementId.mixKey dd_id 0x4D45_4E55_504F_5000
+        opt0_id = core/ElementId.mixKey menu_id 0
+        opt1_id = core/ElementId.mixKey menu_id 1
+        opt2_id = core/ElementId.mixKey menu_id 2
+        sel = local USize 0
+        dd_sl = test_dd_items[0 ..< 3]
+
+        build = fun ().
+            core/col { .sizing = core/grow2 (), .style = { .padding = core/pad 12.0 } }. fun ().
+                w/dropdown dd_sl @sel { .id_raw = dd_id }
+
+        h.step build
+        rdd = h.rectOf dd_id orelse /ctrl/fail 'Missing "dd_noflicker"
+        ;; Open dropdown -> option 0 is initially focused & highlighted.
+        h.clickAt (rdd.centerX ()) (rdd.centerY ()) build
+        /testing/expectEqual opt0_id (h.ctx.frameOutput ()).focused_id
+
+        ;; Move mouse onto sibling option 2, then pause across frames (alternating ptr_moved true/false).
+        r2 = h.rectOf opt2_id orelse /ctrl/fail 'Missing "opt2"
+        h.moveTo (r2.centerX ()) (r2.centerY ()) build
+        /testing/expectEqual opt2_id (h.ctx.frameOutput ()).focused_id
+        h.step build
+        /testing/expectEqual opt2_id (h.ctx.frameOutput ()).focused_id
+        h.step build
+        /testing/expectEqual opt2_id (h.ctx.frameOutput ()).focused_id
+
+        ;; Move mouse back to earlier sibling option 0 and pause -> must NOT snap back to option 2!
+        r0 = h.rectOf opt0_id orelse /ctrl/fail 'Missing "opt0"
+        h.moveTo (r0.centerX ()) (r0.centerY ()) build
+        /testing/expectEqual opt0_id (h.ctx.frameOutput ()).focused_id
+        h.step build
+        /testing/expectEqual opt0_id (h.ctx.frameOutput ()).focused_id
+
+        ;; Press Down while mouse stays stationary over option 0 -> moves to option 1 and stays stable!
+        h.pressKey core/key_down core/Modifiers.none build
+        /testing/expectEqual opt1_id (h.ctx.frameOutput ()).focused_id
+        h.step build
+        /testing/expectEqual opt1_id (h.ctx.frameOutput ()).focused_id
+        h.pressKey core/key_enter core/Modifiers.none build
+        /testing/expectEqual (USize 1) sel

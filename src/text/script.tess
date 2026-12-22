@@ -89,13 +89,15 @@ public itemizeScripts = fun
         sc = res_sl[i]
         bt = ucd/bidiBracketType cp
 
-        if bt == .open.
+        ;; Only neutral-script paired brackets inherit surrounding script; concrete-script brackets
+        ;; (e.g. Tibetan U+0F3A..0F3D, Ogham U+169B..169C) keep their own script.
+        if isNeutralScript sc and bt == .open.
             when btop < 64.
                 paired = ucd/bidiPairedBracket cp orelse 0
                 bstack[btop] <- BracketEntry{ .close_cp = paired, .script = cur_sc }
                 btop <- btop + 1
             res_sl[i] <- cur_sc
-        else if bt == .close.
+        else if isNeutralScript sc and bt == .close.
             matched_sc = local cur_sc
             k = local btop
             while k > 0.
@@ -110,21 +112,22 @@ public itemizeScripts = fun
         else if isNeutralScript sc.
             if not isNeutralScript cur_sc and isCompatible cp cur_sc.
                 res_sl[i] <- cur_sc
+            else if not isNeutralScript cur_sc.
+                ;; Incompatible Script_Extensions character following a concrete script: leave neutral for
+                ;; forward backfill if a compatible concrete script follows, or resolve via first extension later.
+                res_sl[i] <- types/Script.common
             else
-                exts = ucd/scriptExtensionsRaw cp
-                when exts.len > 0.
-                    ;; Prefer first extension script only if no enclosing concrete script exists yet.
-                    when isNeutralScript cur_sc.
-                        first_sc = types/Script exts[0]
-                        res_sl[i] <- first_sc
+                ;; Leading neutral character before any concrete script: leave neutral so the first concrete
+                ;; script backfills it when compatible (e.g. Tatweel U+0640 before Arabic).
+                res_sl[i] <- types/Script.common
         else
-            ;; Concrete script encountered: backfill any immediately preceding neutral characters.
+            ;; Concrete script encountered: backfill any immediately preceding compatible neutral characters.
+            b = local i
+            while b > 0 and isNeutralScript res_sl[b - 1] and isCompatible cp_sl[b - 1] sc.
+                b <- b - 1
+                res_sl[b] <- sc
+            ;; Update open bracket entries that were pushed before any concrete script appeared.
             when isNeutralScript cur_sc.
-                b = local i
-                while b > 0 and isNeutralScript res_sl[b - 1].
-                    b <- b - 1
-                    res_sl[b] <- sc
-                ;; Update open bracket entries that were pushed before any concrete script appeared.
                 bi = local USize 0
                 while bi < btop.
                     when isNeutralScript bstack[bi].script.
@@ -132,6 +135,15 @@ public itemizeScripts = fun
                     bi <- bi + 1
             cur_sc <- sc
             res_sl[i] <- sc
+        i <- i + 1
+
+    ;; Resolve any remaining neutral characters that had Script_Extensions without an adjacent compatible script.
+    i <- 0
+    while i < n.
+        when isNeutralScript res_sl[i].
+            exts = ucd/scriptExtensionsRaw cp_sl[i]
+            when exts.len > 0.
+                res_sl[i] <- types/Script exts[0]
         i <- i + 1
 
     ;; Merge adjacent identical scripts into contiguous ScriptRuns.

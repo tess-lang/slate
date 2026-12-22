@@ -391,12 +391,10 @@ public textInput = fun
         si <- si + 1
 
     ;; Emit text content or muted placeholder aligned identically to caret and hit-testing.
-    content_sizing = if inter.rect.w > 0.0.
-        core/sizing (core/fitMin inner_w) (core/fit ())
-    else
-        core/growW ()
+    ;; Using `growW ()` expands to `inner_w` for RTL right-alignment without feeding previous-frame
+    ;; `inter.rect.w` back into parent `fit_w` (which would otherwise inflate `grow` columns each frame).
     core/box core/BoxDesc{
-        .sizing = content_sizing
+        .sizing = core/growW ()
         .layout = .row_ltr
         .justify = if align_right. .end else .start
         .align_items = .center

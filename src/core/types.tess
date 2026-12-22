@@ -64,6 +64,14 @@ public ElementId = newtype U64 with
         h = /hash/mixU64 (U64 parent) key
         Self (if h == 0. U64 1 else h)
 
+    ;;; Derive a deterministic `ElementId` from a compile-time `/comptime/SourceLoc`.
+    fromSourceLoc = fun loc: /comptime/SourceLoc -> Self.
+        Self (/hash/uidFromLoc loc)
+
+    ;;; Derive a deterministic `ElementId` from the caller's compile-time source location.
+    here = fun infer loc: /comptime/SourceLoc -> Self.
+        Self (/hash/uidFromLoc loc)
+
     instance /ops/Eq Self.
         eq = fun a, b. U64 a == U64 b
 

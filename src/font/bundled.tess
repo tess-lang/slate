@@ -1,0 +1,35 @@
+;;; Bundled permissive-licensed TrueType font family (IBM Plex Sans Regular/Bold + IBM Plex Mono Regular).
+;;;
+;;; Licensed under the SIL Open Font License 1.1 (`assets/fonts/OFL.txt`). Embedded via
+;;; `/comptime/embedFile` so Slate applications, Mosaic showcases, and Wasm32 web demos render crisp
+;;; anti-aliased outlines out of the box without depending on host system font installations.
+;;; Binaries that do not reference this module pay zero binary size cost.
+
+ttf = ~/font/ttf
+
+;;; Human-readable bundled font family name.
+public family_name : ptr 'Constant slice U8 = "IBM Plex"
+
+;;; SIL OFL 1.1 license text accompanying the bundled IBM Plex font files.
+public license_text : ptr 'Constant slice U8 = /comptime/embedFile "../../assets/fonts/OFL.txt"
+
+;;; Raw static TrueType bytes for `IBM Plex Sans Regular` (~203 KiB).
+public sans_regular_ttf : ptr 'Constant slice U8 = /comptime/embedFile "../../assets/fonts/IBMPlexSans-Regular.ttf"
+
+;;; Raw static TrueType bytes for `IBM Plex Sans Bold` (~203 KiB).
+public sans_bold_ttf : ptr 'Constant slice U8 = /comptime/embedFile "../../assets/fonts/IBMPlexSans-Bold.ttf"
+
+;;; Raw static TrueType bytes for `IBM Plex Mono Regular` (~169 KiB).
+public mono_regular_ttf : ptr 'Constant slice U8 = /comptime/embedFile "../../assets/fonts/IBMPlexMono-Regular.ttf"
+
+;;; Parse the bundled `IBM Plex Sans Regular` font directly from `'Constant` memory (zero copies).
+public parseSansRegular = fun () -> opt (ttf/FontFace 'Constant).
+    (ttf/FontFace 'Constant).parse sans_regular_ttf 0
+
+;;; Parse the bundled `IBM Plex Sans Bold` font directly from `'Constant` memory (zero copies).
+public parseSansBold = fun () -> opt (ttf/FontFace 'Constant).
+    (ttf/FontFace 'Constant).parse sans_bold_ttf 0
+
+;;; Parse the bundled `IBM Plex Mono Regular` font directly from `'Constant` memory (zero copies).
+public parseMonoRegular = fun () -> opt (ttf/FontFace 'Constant).
+    (ttf/FontFace 'Constant).parse mono_regular_ttf 0

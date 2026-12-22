@@ -105,3 +105,38 @@ test skyline_atlas_pack_grow_and_dirty_rect = fun () -> () with [/mem/ReadWrite 
         /testing/expect. at.width >= 128 or at.height >= 128
         /testing/expect. at.generation >= 2
         /testing/expect. at.takeDirtyRect () != null
+
+test bundled_ibm_plex_fonts_parse_and_rasterize = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    /testing/expect. font/bundled/sans_regular_ttf.len > 100000
+    /testing/expect. font/bundled/sans_bold_ttf.len > 100000
+    /testing/expect. font/bundled/mono_regular_ttf.len > 100000
+    /testing/expect. /str/contains font/bundled/license_text "SIL OPEN FONT LICENSE"
+
+    sans = local font/bundled/parseSansRegular () orelse /ctrl/fail 'InvalidFont "bundled IBM Plex Sans Regular failed to parse"
+    bold = local font/bundled/parseSansBold () orelse /ctrl/fail 'InvalidFont "bundled IBM Plex Sans Bold failed to parse"
+    mono = local font/bundled/parseMonoRegular () orelse /ctrl/fail 'InvalidFont "bundled IBM Plex Mono Regular failed to parse"
+    /testing/expect. sans.units_per_em > 0
+    /testing/expect. bold.units_per_em > 0
+    /testing/expect. mono.units_per_em > 0
+
+    gid_a = sans.glyphIndex (U32 'A')
+    /testing/expect. gid_a != 0
+    /testing/expect. bold.glyphIndex (U32 'A') != 0
+    /testing/expect. mono.glyphIndex (U32 'A') != 0
+
+    withHeap. fun ().
+        sans_in = local font/bundled/parseSansRegular () orelse /ctrl/fail 'InvalidFont "bundled IBM Plex Sans Regular failed to parse"
+        gid_in = sans_in.glyphIndex (U32 'A')
+        rg = local raster/rasterizeGlyph 'Shared @sans_in gid_in 16.0 0.0
+        defer rg.deinit ()
+        /testing/expect. rg.width > 0 and rg.height > 0
+
+test element_id_source_location_uid = fun () -> () with [/ctrl/Err].
+    id_a = ~/core/types/ElementId.here ()
+    id_b = ~/core/types/ElementId.here ()
+    /testing/expect. id_a.isValid ()
+    /testing/expect. id_b.isValid ()
+    /testing/expect. id_a != id_b

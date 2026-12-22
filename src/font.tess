@@ -5,6 +5,7 @@ public raster = ~/font/raster
 public atlas = ~/font/atlas
 public baked = ~/font/baked
 public default_font = ~/font/default_font
+public bundled = ~/font/bundled
 
 public FontFace = ~/font/ttf/FontFace
 public HMetric = ~/font/ttf/HMetric

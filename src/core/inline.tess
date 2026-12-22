@@ -347,7 +347,7 @@ public measureInlineParagraph = fun
     do
         fba = local /mem/fixedBufferAllocator (arena.text_scratch.slice ())
         pbytes = (arena.para_bytes.slice ())[p_s ..< p_e]
-        bp = local fba.run (fun (). bidi/resolveParagraphWithFallback R pbytes para_copy.dir_pref para_copy.layout_dir)
+        bp = local fba.run (fun. bidi/resolveParagraphWithFallback R pbytes para_copy.dir_pref para_copy.layout_dir)
         para_lvl <- bp.para_level
         resolved_dir <- bp.baseDirection ()
         bidi_cp_count <- /instr/castWrap U32 (bp.len ())
@@ -365,7 +365,7 @@ public measureInlineParagraph = fun
     do
         fba = local /mem/fixedBufferAllocator (arena.text_scratch.slice ())
         pbytes = (arena.para_bytes.slice ())[p_s ..< p_e]
-        brks = local fba.run (fun (). lb/findLineBreaks R pbytes)
+        brks = local fba.run (fun. lb/findLineBreaks R pbytes)
         break_count <- /instr/castWrap U32 (brks.len ())
         arena.para_breaks.appendSlice (brks.slice ())
 
@@ -374,7 +374,7 @@ public measureInlineParagraph = fun
     do
         fba = local /mem/fixedBufferAllocator (arena.text_scratch.slice ())
         pbytes = (arena.para_bytes.slice ())[p_s ..< p_e]
-        sruns = local fba.run (fun (). script_mod/itemizeScripts R pbytes)
+        sruns = local fba.run (fun. script_mod/itemizeScripts R pbytes)
         sruns_sl = sruns.slice ()
 
         r_s = USize para_copy.range_start

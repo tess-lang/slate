@@ -5,7 +5,7 @@ types = ~/text/types
 
 private test_heap = shared (array 262144 U8) undefined
 
-private withHeap = fun body: fun () -> () with [
+private withHeap = fun body: fun -> () with [
     /mem/Alloc 'Shared
     /mem/ReadWrite 'Shared
     /ctrl/Err
@@ -15,8 +15,8 @@ private withHeap = fun body: fun () -> () with [
         /testing/expect. fl.initSlice test_heap[0 ..< 262144]
         fl.run body
 
-test basic_ascii_and_mandatory_breaks = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test basic_ascii_and_mandatory_breaks = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         brks = local lb/findLineBreaks 'Shared "hello world\nfoo"
         defer brks.deinit ()
         sl = brks.slice ()
@@ -28,8 +28,8 @@ test basic_ascii_and_mandatory_breaks = fun () -> () with [/mem/ReadWrite 'Share
         /testing/expectEqual (USize 15) sl[2].byte_offset
         /testing/expect. sl[2].kind == .mandatory
 
-test cjk_and_inline_block_breaks = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test cjk_and_inline_block_breaks = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         ;; Two CJK ideographs allow a break between them
         brks = local lb/findLineBreaks 'Shared "\u{4E2D}\u{6587}"
         defer brks.deinit ()
@@ -47,8 +47,8 @@ test cjk_and_inline_block_breaks = fun () -> () with [/mem/ReadWrite 'Shared, /c
         /testing/expectEqual (USize 4) csl[1].byte_offset
         /testing/expectEqual (USize 5) csl[2].byte_offset
 
-test crlf_and_non_breaking_space = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test crlf_and_non_breaking_space = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         brks = local lb/findLineBreaks 'Shared "a\r\nb\u{00A0}c"
         defer brks.deinit ()
         sl = brks.slice ()

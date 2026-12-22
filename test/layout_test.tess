@@ -7,14 +7,14 @@ test_drv = ~/testing
 heap_buf = shared (array 2097152 U8) undefined
 
 private withHeap = fun
-    body: fun () -> () with [/mem/Alloc 'Shared, /mem/ReadWrite 'Shared, /ctrl/Err]
+    body: fun -> () with [/mem/Alloc 'Shared, /mem/ReadWrite 'Shared, /ctrl/Err]
 -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
     alloc = local (/mem/FreeListAllocator 'Shared).empty
     /testing/expect. alloc.initSlice heap_buf[0 ..< 2097152]
     alloc.run body
 
-test flex_row_ltr_and_rtl_mirroring = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test flex_row_ltr_and_rtl_mirroring = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 200.0
         defer h.deinit ()
 
@@ -25,16 +25,16 @@ test flex_row_ltr_and_rtl_mirroring = fun () -> () with [/mem/ReadWrite 'Shared,
         id_pb = core/ElementId.global "phys_b"
 
         ;; LTR logical row with logical padding (inline_start = 10, inline_end = 30).
-        h.step. fun ().
+        h.step fun.
             core/row {
                 .sizing = core/fixed2 400.0 100.0
                 .style = {
                     .padding = core/padLogical 10.0 0.0 30.0 0.0
                     .gap = 20.0
                 }
-            }. fun ().
-                core/box { .id_raw = id_a, .sizing = core/fixed2 50.0 40.0 }. fun (). ()
-                core/box { .id_raw = id_b, .sizing = core/fixed2 80.0 40.0 }. fun (). ()
+            } fun.
+                core/box { .id_raw = id_a, .sizing = core/fixed2 50.0 40.0 } fun. ()
+                core/box { .id_raw = id_b, .sizing = core/fixed2 80.0 40.0 } fun. ()
 
         ra = h.rectOf id_a orelse /ctrl/fail 'Missing "missing id_a"
         rb = h.rectOf id_b orelse /ctrl/fail 'Missing "missing id_b"
@@ -42,26 +42,26 @@ test flex_row_ltr_and_rtl_mirroring = fun () -> () with [/mem/ReadWrite 'Shared,
         test_drv/expectApprox rb.x 80.0 0.01
 
         ;; RTL logical row mirrors inline_start (10) to right edge and places A to the right of B.
-        h.step. fun ().
-            core/withDirection .rtl. fun ().
+        h.step fun.
+            core/withDirection .rtl fun.
                 core/row {
                     .sizing = core/fixed2 400.0 100.0
                     .style = {
                         .padding = core/padLogical 10.0 0.0 30.0 0.0
                         .gap = 20.0
                     }
-                }. fun ().
-                    core/box { .id_raw = id_a, .sizing = core/fixed2 50.0 40.0 }. fun (). ()
-                    core/box { .id_raw = id_b, .sizing = core/fixed2 80.0 40.0 }. fun (). ()
+                } fun.
+                    core/box { .id_raw = id_a, .sizing = core/fixed2 50.0 40.0 } fun. ()
+                    core/box { .id_raw = id_b, .sizing = core/fixed2 80.0 40.0 } fun. ()
                 ;; Physical `.row_ltr` stays left-to-right even inside `.rtl`.
                 core/box {
                     .id_raw = id_ltr
                     .layout = .row_ltr
                     .sizing = core/fixed2 400.0 50.0
                     .style = { .padding = core/padLTRB 12.0 0.0 4.0 0.0, .gap = 10.0 }
-                }. fun ().
-                    core/box { .id_raw = id_pa, .sizing = core/fixed2 50.0 30.0 }. fun (). ()
-                    core/box { .id_raw = id_pb, .sizing = core/fixed2 60.0 30.0 }. fun (). ()
+                } fun.
+                    core/box { .id_raw = id_pa, .sizing = core/fixed2 50.0 30.0 } fun. ()
+                    core/box { .id_raw = id_pb, .sizing = core/fixed2 60.0 30.0 } fun. ()
 
         ra_rtl = h.rectOf id_a orelse /ctrl/fail 'Missing "missing rtl id_a"
         rb_rtl = h.rectOf id_b orelse /ctrl/fail 'Missing "missing rtl id_b"
@@ -74,11 +74,11 @@ test flex_row_ltr_and_rtl_mirroring = fun () -> () with [/mem/ReadWrite 'Shared,
         test_drv/expectApprox rpa.x 12.0 0.01
         test_drv/expectApprox rpb.x 72.0 0.01
 
-test flex_grow_weights_bounds_clamping_and_shrink = fun () -> () with [
+test flex_grow_weights_bounds_clamping_and_shrink = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 200.0
         defer h.deinit ()
 
@@ -88,27 +88,27 @@ test flex_grow_weights_bounds_clamping_and_shrink = fun () -> () with [
         s1 = core/ElementId.global "s1"
         s2 = core/ElementId.global "s2"
 
-        h.step. fun ().
+        h.step fun.
             ;; Weighted grow with middle child capped at max=120 -> surplus redistributes to g1 & g3 (140 each).
-            core/row core/BoxDesc{ .sizing = core/fixed2 400.0 50.0 }. fun ().
-                core/box core/BoxDesc{ .id_raw = g1, .sizing = core/sizing (core/growWeight 1.0) (core/fixed 40.0) }. fun (). ()
+            core/row core/BoxDesc{ .sizing = core/fixed2 400.0 50.0 } fun.
+                core/box core/BoxDesc{ .id_raw = g1, .sizing = core/sizing (core/growWeight 1.0) (core/fixed 40.0) } fun. ()
                 core/box core/BoxDesc{
                     .id_raw = g2
                     .sizing = core/sizing (.grow core/GrowAxis{ .weight = 2.0, .bounds = core/SizeBounds{ .max = 120.0 } }) (core/fixed 40.0)
-                }. fun (). ()
-                core/box core/BoxDesc{ .id_raw = g3, .sizing = core/sizing (core/growWeight 1.0) (core/fixed 40.0) }. fun (). ()
+                } fun. ()
+                core/box core/BoxDesc{ .id_raw = g3, .sizing = core/sizing (core/growWeight 1.0) (core/fixed 40.0) } fun. ()
 
             ;; Shrink down to min bounds: 180px row with two flexible containers (min=60 & min=120) -> exact 60 & 120.
-            core/row core/BoxDesc{ .sizing = core/fixed2 180.0 50.0 }. fun ().
+            core/row core/BoxDesc{ .sizing = core/fixed2 180.0 50.0 } fun.
                 core/box core/BoxDesc{
                     .id_raw = s1
                     .sizing = core/sizing (core/fitRange 60.0 200.0) (core/fixed 40.0)
-                }. fun ().
+                } fun.
                     _ = core/text "aaaa bbbb cccc dddd" core/SpanDesc{}
                 core/box core/BoxDesc{
                     .id_raw = s2
                     .sizing = core/sizing (core/fitRange 120.0 200.0) (core/fixed 40.0)
-                }. fun ().
+                } fun.
                     _ = core/text "eeee ffff gggg hhhh" core/SpanDesc{}
 
         rg1 = h.rectOf g1 orelse /ctrl/fail 'Missing "g1"
@@ -124,8 +124,8 @@ test flex_grow_weights_bounds_clamping_and_shrink = fun () -> () with [
         test_drv/expectApprox rs2.w 120.0 0.05
         test_drv/expectApprox (rs1.w + rs2.w) 180.0 0.05
 
-test flex_wrap_multi_line_and_aspect_ratio = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test flex_wrap_multi_line_and_aspect_ratio = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 300.0 400.0
         defer h.deinit ()
 
@@ -136,24 +136,24 @@ test flex_wrap_multi_line_and_aspect_ratio = fun () -> () with [/mem/ReadWrite '
         c4 = core/ElementId.global "wrap_4"
         ar_id = core/ElementId.global "aspect_box"
 
-        h.step. fun ().
+        h.step fun.
             core/row core/BoxDesc{
                 .sizing = core/sizing (core/fixed 300.0) (core/fit ())
                 .wrap = true
                 .style = core/StylePatch{ .gap = 10.0, .cross_gap = 12.0 }
-            }. fun ().
-                core/box core/BoxDesc{ .id_raw = c0, .sizing = core/fixed2 120.0 30.0 }. fun (). ()
-                core/box core/BoxDesc{ .id_raw = c1, .sizing = core/fixed2 120.0 30.0 }. fun (). ()
-                core/box core/BoxDesc{ .id_raw = c2, .sizing = core/fixed2 120.0 40.0 }. fun (). ()
-                core/box core/BoxDesc{ .id_raw = c3, .sizing = core/fixed2 120.0 40.0 }. fun (). ()
-                core/box core/BoxDesc{ .id_raw = c4, .sizing = core/fixed2 120.0 25.0 }. fun (). ()
+            } fun.
+                core/box core/BoxDesc{ .id_raw = c0, .sizing = core/fixed2 120.0 30.0 } fun. ()
+                core/box core/BoxDesc{ .id_raw = c1, .sizing = core/fixed2 120.0 30.0 } fun. ()
+                core/box core/BoxDesc{ .id_raw = c2, .sizing = core/fixed2 120.0 40.0 } fun. ()
+                core/box core/BoxDesc{ .id_raw = c3, .sizing = core/fixed2 120.0 40.0 } fun. ()
+                core/box core/BoxDesc{ .id_raw = c4, .sizing = core/fixed2 120.0 25.0 } fun. ()
 
             ;; 16:9 aspect ratio box with fixed width 160 -> fit height 90.
             core/box core/BoxDesc{
                 .id_raw = ar_id
                 .sizing = core/sizing (core/fixed 160.0) (core/fit ())
                 .aspect_ratio = 16.0 / 9.0
-            }. fun (). ()
+            } fun. ()
 
         r0 = h.rectOf c0 orelse /ctrl/fail 'Missing "c0"
         r1 = h.rectOf c1 orelse /ctrl/fail 'Missing "c1"
@@ -174,11 +174,11 @@ test flex_wrap_multi_line_and_aspect_ratio = fun () -> () with [/mem/ReadWrite '
         test_drv/expectApprox rar.w 160.0 0.01
         test_drv/expectApprox rar.h 90.0 0.05
 
-test stylesheet_single_inheritance_cycles_variants_and_overrides = fun () -> () with [
+test stylesheet_single_inheritance_cycles_variants_and_overrides = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         ;; Verify cycle detection rejects cyclic inheritance graphs.
         cyclic = local (core/StyleSheet 'Shared).empty
         defer cyclic.deinit ()
@@ -224,14 +224,14 @@ test stylesheet_single_inheritance_cycles_variants_and_overrides = fun () -> () 
         seen_gap = local F32 0.0
         seen_text_r = local F32 0.0
         seen_light_r = local F32 0.0
-        h.step. fun ().
-            core/overrideClassTree core/class_button { .gap = 22.0 }. fun ().
+        h.step fun.
+            core/overrideClassTree core/class_button { .gap = 22.0 } fun.
                 rs = core/Ui.resolveClass core/class_button_primary core/StateFlags.none {}
                 seen_gap <- rs.gap
-            core/box { .class = core/class_button_primary }. fun ().
+            core/box { .class = core/class_button_primary } fun.
                 ts = core/Ui.currentTextStyle ()
                 seen_text_r <- ts.color[0]
-            core/withStyleSheet core/StyleSheetId.light. fun ().
+            core/withStyleSheet core/StyleSheetId.light fun.
                 ts_l = core/Ui.currentTextStyle ()
                 seen_light_r <- ts_l.color[0]
         test_drv/expectApprox seen_gap 22.0 0.01
@@ -239,11 +239,11 @@ test stylesheet_single_inheritance_cycles_variants_and_overrides = fun () -> () 
         ;; Light theme root text color is dark slate (#0F172A, R ~= 0.059), not dark theme light text!
         /testing/expect. seen_light_r < 0.2
 
-test stylesheet_undefined_parent_error_and_hierarchical_opacity = fun () -> () with [
+test stylesheet_undefined_parent_error_and_hierarchical_opacity = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         ;; Undefined parent must fail `compile ()` instead of silently ignoring inheritance.
         bad = local (core/StyleSheet 'Shared).empty
         defer bad.deinit ()
@@ -256,15 +256,15 @@ test stylesheet_undefined_parent_error_and_hierarchical_opacity = fun () -> () w
         ;; Hierarchical opacity multiplies ancestor and descendant alpha on rects, text, and images.
         h = local (test_drv/TestHarness 'Shared).init 300.0 200.0
         defer h.deinit ()
-        h.step. fun ().
+        h.step fun.
             core/col {
                 .sizing = core/fixed2 200.0 120.0
                 .style = { .opacity = 0.5 }
-            }. fun ().
+            } fun.
                 core/box {
                     .sizing = core/fixed2 100.0 40.0
                     .style = { .bg = core/rgba 1.0 0.0 0.0 1.0, .opacity = 0.5 }
-                }. fun ().
+                } fun.
                     core/text "Half" {}
                 core/image {
                     .texture_id = 7

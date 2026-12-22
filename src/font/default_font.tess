@@ -133,7 +133,7 @@ public DefaultFontStorage = fun R: Region -> Type. newtype struct {
     .pixels: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
 } with
     ;;; Build the embedded default bitmap font atlas in region `R`.
-    build = fun () -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    build = fun -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         st = local Self{}
         unwind defer st.deinit ()
         aw : USize = 128

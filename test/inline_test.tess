@@ -8,29 +8,29 @@ test_drv = ~/testing
 heap_buf = shared (array 2097152 U8) undefined
 
 private withHeap = fun
-    body: fun () -> () with [/mem/Alloc 'Shared, /mem/ReadWrite 'Shared, /ctrl/Err]
+    body: fun -> () with [/mem/Alloc 'Shared, /mem/ReadWrite 'Shared, /ctrl/Err]
 -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
     alloc = local (/mem/FreeListAllocator 'Shared).empty
     /testing/expect. alloc.initSlice heap_buf[0 ..< 2097152]
     alloc.run body
 
-test inline_flow_multi_span_wrapping_and_explicit_line_break = fun () -> () with [
+test inline_flow_multi_span_wrapping_and_explicit_line_break = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 120.0 200.0
         defer h.deinit ()
 
         flow_id = core/ElementId.global "wrap_flow"
-        h.step. fun ().
-            core/withTextStyle core/TextStylePatch{ .font_size = 16.0 }. fun ().
+        h.step fun.
+            core/withTextStyle core/TextStylePatch{ .font_size = 16.0 } fun.
                 core/flow core/BoxDesc{
                     .id_raw = flow_id
                     .sizing = core/sizing (core/fixed 100.0) (core/fit ())
                     .text_align = .center
                     .line_gap = 4.0
-                }. fun ().
+                } fun.
                     _ = core/span "Hello " core/SpanDesc{}
                     _ = core/span "world again" core/SpanDesc{}
                     core/lineBreak ()
@@ -43,29 +43,29 @@ test inline_flow_multi_span_wrapping_and_explicit_line_break = fun () -> () with
         test_drv/expectApprox lines[2].x_offset 38.0 0.05
         test_drv/expectValidCommands (h.ctx.commands ()) (h.ctx.shapedGlyphs ())
 
-test inline_flow_bidi_reordering_and_inline_block_baseline = fun () -> () with [
+test inline_flow_bidi_reordering_and_inline_block_baseline = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 200.0
         defer h.deinit ()
 
         heb_id = core/ElementId.global "inline_heb"
         lat_id = core/ElementId.global "inline_lat"
         badge_id = core/ElementId.global "inline_badge"
-        h.step. fun ().
-            core/withTextStyle core/TextStylePatch{ .font_size = 16.0 }. fun ().
+        h.step fun.
+            core/withTextStyle core/TextStylePatch{ .font_size = 16.0 } fun.
                 core/flow core/BoxDesc{
                     .sizing = core/sizing (core/fixed 360.0) (core/fit ())
                     .direction = .rtl
-                }. fun ().
+                } fun.
                     _ = core/span "\u{05E9}\u{05DC}\u{05D5}\u{05DD} " core/SpanDesc{ .id_raw = heb_id }
                     core/inlineBox core/BoxDesc{
                         .id_raw = badge_id
                         .sizing = core/fixed2 40.0 20.0
                         .style = core/StylePatch{ .bg = core/hex 0x3B82F6 }
-                    }. fun (). ()
+                    } fun. ()
                     _ = core/span " world" core/SpanDesc{ .id_raw = lat_id }
 
         vruns = h.ctx.visualRuns ()
@@ -93,23 +93,23 @@ test inline_flow_bidi_reordering_and_inline_block_baseline = fun () -> () with [
         test_drv/expectApprox br.h 20.0 0.01
         test_drv/expectValidCommands (h.ctx.commands ()) (h.ctx.shapedGlyphs ())
 
-test inline_flow_unsafe_to_break_boundary_reshaping = fun () -> () with [
+test inline_flow_unsafe_to_break_boundary_reshaping = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 200.0 200.0
         defer h.deinit ()
         h.shaper <- test_drv/MonospaceShaper.withLigatures
 
         ;; "abxycd" at 16px (8px per char, "xy" is 6px + 6px = 12px joined with unsafe_to_break).
         ;; Wrapping at max_width = 23px with `.break_word` forces a cut right between 'x' and 'y'!
-        h.step. fun ().
-            core/withTextStyle core/TextStylePatch{ .font_size = 16.0 }. fun ().
+        h.step fun.
+            core/withTextStyle core/TextStylePatch{ .font_size = 16.0 } fun.
                 core/flow core/BoxDesc{
                     .sizing = core/sizing (core/fixed 23.0) (core/fit ())
                     .overflow_wrap = .break_word
-                }. fun ().
+                } fun.
                     _ = core/span "abxycd" core/SpanDesc{}
 
         lines = h.ctx.lineBoxes ()
@@ -127,22 +127,22 @@ test inline_flow_unsafe_to_break_boundary_reshaping = fun () -> () with [
             i <- i + 1
         /testing/expect. saw_plain_x and saw_plain_y
 
-test inline_flow_multiline_link_fragment_hit_testing = fun () -> () with [
+test inline_flow_multiline_link_fragment_hit_testing = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 120.0 200.0
         defer h.deinit ()
 
         link_id = core/ElementId.global "wrapped_link"
         clicked_link = local false
 
-        build = fun ().
-            core/withTextStyle core/TextStylePatch{ .font_size = 16.0 }. fun ().
+        build = fun.
+            core/withTextStyle core/TextStylePatch{ .font_size = 16.0 } fun.
                 core/flow core/BoxDesc{
                     .sizing = core/sizing (core/fixed 100.0) (core/fit ())
-                }. fun ().
+                } fun.
                     _ = core/span "Open " core/SpanDesc{}
                     inter = core/span "very long clickable link" core/SpanDesc{
                         .id_raw = link_id
@@ -179,17 +179,17 @@ test inline_flow_multiline_link_fragment_hit_testing = fun () -> () with [
         h.clickAt frag2_x frag2_y build
         /testing/expect. clicked_link
 
-test bidi_single_line_caret_ligature_split_and_disjoint_selection = fun () -> () with [
+test bidi_single_line_caret_ligature_split_and_disjoint_selection = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         ;; Test 1: proportional ligature splitting on "fi" (advance = 12.0 px).
         shaper = local test_drv/MonospaceShaper.withLigatures
         line = local (core/SingleLineLayout 'Shared).empty
         defer line.deinit ()
 
-        shaper.run. fun ().
+        shaper.run fun.
             core/inline/layoutSingleLine "fi" core/TextStyle{ .font_size = 16.0 } .ltr @line
 
         /testing/expect. line.glyphs.len () == 1
@@ -206,7 +206,7 @@ test bidi_single_line_caret_ligature_split_and_disjoint_selection = fun () -> ()
         ;; leaving "ג" unselected in the middle -> 2 strictly disjoint selection rects!
         mixed = "ab \u{05D0}\u{05D1}\u{05D2} cd"
         plain_shaper = local test_drv/MonospaceShaper.default
-        plain_shaper.run. fun ().
+        plain_shaper.run fun.
             core/inline/layoutSingleLine mixed core/TextStyle{ .font_size = 16.0 } .ltr @line
 
         rects = local (/mem/ArrayList 'Shared core/Rect).empty
@@ -225,26 +225,26 @@ test bidi_single_line_caret_ligature_split_and_disjoint_selection = fun () -> ()
         x2 = (core/caretXForByte @line mixed b1).x
         /testing/expect. x1 > x0 and x2 > x1
 
-test rtl_layout_direction_keeps_latin_punctuation_trailing = fun () -> () with [
+test rtl_layout_direction_keeps_latin_punctuation_trailing = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
         defer h.deinit ()
 
         ;; In RTL UI layout mode, a Latin label with trailing ':' must keep ':' at the visual RIGHT
         ;; (UAX #9 P2/P3 first strong char -> LTR paragraph level 0) while still right-aligning via layout_dir.
-        h.step. fun ().
-            core/withDirection .rtl. fun ().
-                core/col { .sizing = core/growW () }. fun ().
-                    core/flow { .sizing = core/growW (), .text_align = .start }. fun ().
+        h.step fun.
+            core/withDirection .rtl fun.
+                core/col { .sizing = core/growW () } fun.
+                    core/flow { .sizing = core/growW (), .text_align = .start } fun.
                         core/text "Keyboard-Navigable Dropdown:" {}
-                    core/flow { .sizing = core/growW (), .text_align = .start }. fun ().
+                    core/flow { .sizing = core/growW (), .text_align = .start } fun.
                         core/text "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}:" {}
-                    core/flow { .sizing = core/growW (), .text_align = .start }. fun ().
+                    core/flow { .sizing = core/growW (), .text_align = .start } fun.
                         core/text "16:9" {}
-                    core/flow { .sizing = core/growW (), .text_align = .start, .direction = .rtl }. fun ().
+                    core/flow { .sizing = core/growW (), .text_align = .start, .direction = .rtl } fun.
                         core/text "Keyboard-Navigable Dropdown:" {}
 
         lines = h.ctx.lineBoxes ()

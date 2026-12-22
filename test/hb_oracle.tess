@@ -41,7 +41,7 @@ private HbFaceDestroyFn = ptr 'C (fun ptr 'C Opaque -> () with [/host/Interop])
 private HbFontCreateFn = ptr 'C (fun ptr 'C Opaque -> opt ptr 'C Opaque with [/host/Interop])
 private HbFontSetScaleFn = ptr 'C (fun ptr 'C Opaque, I32, I32 -> () with [/host/Interop])
 private HbFontDestroyFn = ptr 'C (fun ptr 'C Opaque -> () with [/host/Interop])
-private HbBufCreateFn = ptr 'C (fun () -> opt ptr 'C Opaque with [/host/Interop])
+private HbBufCreateFn = ptr 'C (fun -> opt ptr 'C Opaque with [/host/Interop])
 private HbBufDestroyFn = ptr 'C (fun ptr 'C Opaque -> () with [/host/Interop])
 private HbBufSetDirFn = ptr 'C (fun ptr 'C Opaque, U32 -> () with [/host/Interop])
 private HbBufSetScriptFn = ptr 'C (fun ptr 'C Opaque, U32 -> () with [/host/Interop])
@@ -76,7 +76,7 @@ private loadSym = fun T: Type, h: /host/DynLibHandle, name: ptr 'Constant slice 
         raw = /host/dlSym h name orelse /ctrl/fail 'MissingSymbol "missing libharfbuzz symbol"
         /unsafe/eraseAction. /refl/bitCast T raw
 
-private loadHarfBuzz = fun () -> HbApi with [/host/Interop, /ctrl/Err].
+private loadHarfBuzz = fun -> HbApi with [/host/Interop, /ctrl/Err].
     h = /host/dlOpen "libharfbuzz.so.0"
     when h == null.
         /ctrl/fail 'MissingHarfBuzz "failed to dlOpen libharfbuzz.so.0"
@@ -530,9 +530,9 @@ private verifyColorEmojiCbdt = fun
             /io/stderr.println "CBDT COLOR EMOJI RASTER FAIL"
         i <- i + 1
 
-public main = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
-    /c/c_allocator.run. fun ().
-        (/fs/hostFsRead 'C).run. fun ().
+public main = fun -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run fun.
+        (/fs/hostFsRead 'C).run fun.
             hb = local loadHarfBuzz ()
             defer _ = /host/dlClose hb.handle
 

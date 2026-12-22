@@ -366,7 +366,7 @@ public Sizing = struct {
 }
 
 ;;; Unconstrained `.fit` axis size.
-public fit = fun () -> AxisSize. .fit SizeBounds{}
+public fit = fun -> AxisSize. .fit SizeBounds{}
 
 ;;; `.fit` axis size with a minimum logical pixel extent.
 public fitMin = fun min_v: F32 -> AxisSize. .fit SizeBounds{ .min = min_v }
@@ -379,7 +379,7 @@ public fitRange = fun min_v: F32, max_v: F32 -> AxisSize.
     .fit SizeBounds{ .min = min_v, .max = max_v }
 
 ;;; Standard `.grow` axis size with weight `1.0`.
-public grow = fun () -> AxisSize. .grow GrowAxis{}
+public grow = fun -> AxisSize. .grow GrowAxis{}
 
 ;;; Weighted `.grow` axis size.
 public growWeight = fun weight: F32 -> AxisSize. .grow GrowAxis{ .weight = weight }
@@ -399,15 +399,15 @@ public sizing = fun w: AxisSize, h: AxisSize -> Sizing.
     Sizing{ .width = w, .height = h }
 
 ;;; Grow along both axes (`width = grow`, `height = grow`).
-public grow2 = fun () -> Sizing.
+public grow2 = fun -> Sizing.
     Sizing{ .width = grow (), .height = grow () }
 
 ;;; Grow horizontally while fitting height (`width = grow`, `height = fit`).
-public growW = fun () -> Sizing.
+public growW = fun -> Sizing.
     Sizing{ .width = grow (), .height = fit () }
 
 ;;; Fit width while growing vertically (`width = fit`, `height = grow`).
-public growH = fun () -> Sizing.
+public growH = fun -> Sizing.
     Sizing{ .width = fit (), .height = grow () }
 
 ;;; Exact fixed `(w, h)` sizing in logical pixels.

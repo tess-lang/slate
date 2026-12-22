@@ -8,17 +8,17 @@ test_drv = ~/testing
 heap_buf = shared (array 2097152 U8) undefined
 
 private withHeap = fun
-    body: fun () -> () with [/mem/Alloc 'Shared, /mem/ReadWrite 'Shared, /ctrl/Err]
+    body: fun -> () with [/mem/Alloc 'Shared, /mem/ReadWrite 'Shared, /ctrl/Err]
 -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
     alloc = local (/mem/FreeListAllocator 'Shared).empty
     /testing/expect. alloc.initSlice heap_buf[0 ..< 2097152]
     alloc.run body
 
-test floating_logical_vs_physical_anchors_under_rtl = fun () -> () with [
+test floating_logical_vs_physical_anchors_under_rtl = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
         defer h.deinit ()
 
@@ -26,12 +26,12 @@ test floating_logical_vs_physical_anchors_under_rtl = fun () -> () with [
         logical_f = core/ElementId.global "logical_float"
         physical_f = core/ElementId.global "physical_float"
 
-        h.step. fun ().
-            core/withDirection .rtl. fun ().
+        h.step fun.
+            core/withDirection .rtl fun.
                 core/box core/BoxDesc{
                     .id_raw = anchor_id
                     .sizing = core/fixed2 100.0 40.0
-                }. fun ().
+                } fun.
                     ;; Under RTL, target `.bottom_start` = bottom-right (x=400), element `.top_start` = top-right -> float x = 400 - 60 = 340.
                     _ = core/floatingBox core/BoxDesc{
                         .id_raw = logical_f
@@ -41,7 +41,7 @@ test floating_logical_vs_physical_anchors_under_rtl = fun () -> () with [
                         .target_anchor = .bottom_start
                         .element_anchor = .top_start
                         .collision = .none
-                    }. fun (). ()
+                    } fun. ()
 
                     ;; Physical `.bottom_left` / `.top_left` stays on physical left (x = 300) even under RTL.
                     _ = core/floatingBox core/BoxDesc{
@@ -52,7 +52,7 @@ test floating_logical_vs_physical_anchors_under_rtl = fun () -> () with [
                         .target_anchor = .bottom_left
                         .element_anchor = .top_left
                         .collision = .none
-                    }. fun (). ()
+                    } fun. ()
 
         ra = h.rectOf anchor_id orelse /ctrl/fail 'Missing "anchor"
         rl = h.rectOf logical_f orelse /ctrl/fail 'Missing "logical"
@@ -62,11 +62,11 @@ test floating_logical_vs_physical_anchors_under_rtl = fun () -> () with [
         test_drv/expectApprox rp.x ra.x 0.01
         test_drv/expectApprox rp.y (ra.bottom ()) 0.01
 
-test floating_deferred_element_target_and_capture_vs_passthrough = fun () -> () with [
+test floating_deferred_element_target_and_capture_vs_passthrough = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
         defer h.deinit ()
 
@@ -77,7 +77,7 @@ test floating_deferred_element_target_and_capture_vs_passthrough = fun () -> () 
         btn_clicks = local U32 0
         capture_mode = local core/PointerMode .capture
 
-        build = fun ().
+        build = fun.
             ;; Floating element declared BEFORE `target_id` in tree order!
             _ = core/floatingBox core/BoxDesc{
                 .id_raw = float_id
@@ -90,15 +90,15 @@ test floating_deferred_element_target_and_capture_vs_passthrough = fun () -> () 
                 .pointer_mode = capture_mode
                 .collision = .none
                 .z_index = 10
-            }. fun (). ()
+            } fun. ()
 
             ;; Underlying interactive button also serving as `target_id`.
             inter = core/boxInteract core/BoxDesc{
                 .id_raw = target_id
                 .sizing = core/fixed2 100.0 50.0
                 .interactive = true
-            }. fun ().
-                _ = core/box core/BoxDesc{ .id_raw = btn_id, .sizing = core/fixed2 100.0 50.0 }. fun (). ()
+            } fun.
+                _ = core/box core/BoxDesc{ .id_raw = btn_id, .sizing = core/fixed2 100.0 50.0 } fun. ()
             when inter.clicked. btn_clicks <- btn_clicks + 1
 
         ;; Frame 1 resolves deferred target rect and places `float_id` directly over `target_id`.
@@ -118,19 +118,19 @@ test floating_deferred_element_target_and_capture_vs_passthrough = fun () -> () 
         h.clickAt 20.0 20.0 build
         /testing/expect. btn_clicks == 1
 
-test floating_viewport_flip_and_clamp_collision = fun () -> () with [
+test floating_viewport_flip_and_clamp_collision = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 300.0 200.0
         defer h.deinit ()
 
         pop_id = core/ElementId.global "edge_popover"
-        h.step. fun ().
+        h.step fun.
             ;; Place anchor near bottom-right corner of 300x200 viewport.
-            core/col core/BoxDesc{ .sizing = core/fixed2 300.0 200.0, .justify = .end, .align_items = .end }. fun ().
-                core/box core/BoxDesc{ .sizing = core/fixed2 40.0 24.0 }. fun ().
+            core/col core/BoxDesc{ .sizing = core/fixed2 300.0 200.0, .justify = .end, .align_items = .end } fun.
+                core/box core/BoxDesc{ .sizing = core/fixed2 40.0 24.0 } fun.
                     ;; Anchored below (`.bottom_start` -> `.top_start`) would overflow bottom (y=200) and right (x=300).
                     ;; `.flip_and_clamp` must flip vertically ABOVE anchor and clamp horizontally inside `margin=8`.
                     _ = core/floatingBox core/BoxDesc{
@@ -143,7 +143,7 @@ test floating_viewport_flip_and_clamp_collision = fun () -> () with [
                         .offset = [0.0, 4.0]
                         .collision = .flip_and_clamp
                         .viewport_margin = 8.0
-                    }. fun (). ()
+                    } fun. ()
 
         rp = h.rectOf pop_id orelse /ctrl/fail 'Missing "popover"
         safe = core/Rect{ .x = 8.0, .y = 8.0, .w = 284.0, .h = 184.0 }
@@ -151,11 +151,11 @@ test floating_viewport_flip_and_clamp_collision = fun () -> () with [
         ;; Flipped above anchor (anchor top is 176, offset flipped to -4 -> bottom at 172 -> y = 112).
         test_drv/expectApprox rp.y 112.0 0.05
 
-test floating_modal_backdrop_outside_click_and_focus_trap = fun () -> () with [
+test floating_modal_backdrop_outside_click_and_focus_trap = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
         defer h.deinit ()
 
@@ -165,13 +165,13 @@ test floating_modal_backdrop_outside_click_and_focus_trap = fun () -> () with [
         modal_id = core/ElementId.global "test_modal"
         saw_outside = local false
 
-        build = fun ().
+        build = fun.
             _ = core/box core/BoxDesc{
                 .id_raw = bg_btn
                 .sizing = core/fixed2 80.0 30.0
                 .interactive = true
                 .focusable = true
-            }. fun (). ()
+            } fun. ()
 
             inter = core/floatingBox core/BoxDesc{
                 .id_raw = modal_id
@@ -184,9 +184,9 @@ test floating_modal_backdrop_outside_click_and_focus_trap = fun () -> () with [
                 .z_index = 100
                 .modal = true
                 .backdrop_color = core/rgba 0.0 0.0 0.0 0.5
-            }. fun ().
-                _ = core/box core/BoxDesc{ .id_raw = m_btn1, .sizing = core/fixed2 60.0 24.0, .interactive = true, .focusable = true }. fun (). ()
-                _ = core/box core/BoxDesc{ .id_raw = m_btn2, .sizing = core/fixed2 60.0 24.0, .interactive = true, .focusable = true }. fun (). ()
+            } fun.
+                _ = core/box core/BoxDesc{ .id_raw = m_btn1, .sizing = core/fixed2 60.0 24.0, .interactive = true, .focusable = true } fun. ()
+                _ = core/box core/BoxDesc{ .id_raw = m_btn2, .sizing = core/fixed2 60.0 24.0, .interactive = true, .focusable = true } fun. ()
             when inter.outside_clicked. saw_outside <- true
 
         h.step build
@@ -203,11 +203,11 @@ test floating_modal_backdrop_outside_click_and_focus_trap = fun () -> () with [
         /testing/expect. saw_outside
         test_drv/expectValidCommands (h.ctx.commands ()) (h.ctx.shapedGlyphs ())
 
-test modal_inside_click_and_nested_floating_escape_stacking = fun () -> () with [
+test modal_inside_click_and_nested_floating_escape_stacking = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
         defer h.deinit ()
 
@@ -222,7 +222,7 @@ test modal_inside_click_and_nested_floating_escape_stacking = fun () -> () with 
         pop_open = local true
         modal_open = local true
 
-        build = fun ().
+        build = fun.
             when modal_open.
                 mi = core/floatingBox {
                     .id_raw = m_id
@@ -236,13 +236,13 @@ test modal_inside_click_and_nested_floating_escape_stacking = fun () -> () with 
                     .z_index = 100
                     .modal = true
                     .backdrop_color = core/rgba 0.0 0.0 0.0 0.5
-                }. fun ().
+                } fun.
                     bi = core/boxInteract {
                         .id_raw = m_btn
                         .sizing = core/fixed2 120.0 30.0
                         .interactive = true
                         .focusable = true
-                    }. fun (). ()
+                    } fun. ()
                     when bi.clicked. inner_clicks <- inner_clicks + 1
 
                     ;; Nested non-modal popup inside the modal with a lower raw `z_index` still
@@ -256,13 +256,13 @@ test modal_inside_click_and_nested_floating_escape_stacking = fun () -> () with 
                             .target_anchor = .bottom_start
                             .element_anchor = .top_start
                             .z_index = 10
-                        }. fun ().
+                        } fun.
                             pbi = core/boxInteract {
                                 .id_raw = p_btn
                                 .sizing = core/fixed2 100.0 36.0
                                 .interactive = true
                                 .focusable = true
-                            }. fun (). ()
+                            } fun. ()
                             when pbi.clicked. pop_clicks <- pop_clicks + 1
                         when core/Ui.consumeEscape p_id.
                             pop_open <- false

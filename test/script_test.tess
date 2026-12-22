@@ -5,7 +5,7 @@ types = ~/text/types
 
 private test_heap = shared (array 262144 U8) undefined
 
-private withHeap = fun body: fun () -> () with [
+private withHeap = fun body: fun -> () with [
     /mem/Alloc 'Shared
     /mem/ReadWrite 'Shared
     /ctrl/Err
@@ -15,8 +15,8 @@ private withHeap = fun body: fun () -> () with [
         /testing/expect. fl.initSlice test_heap[0 ..< 262144]
         fl.run body
 
-test mixed_script_segmentation_and_brackets = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test mixed_script_segmentation_and_brackets = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         ;; "Hello (مرحبا) world" -> Latin "(", Arabic "مرحبا", Latin ") world"
         runs = local sc/itemizeScripts 'Shared "Hello (\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}) world"
         defer runs.deinit ()
@@ -26,7 +26,7 @@ test mixed_script_segmentation_and_brackets = fun () -> () with [/mem/ReadWrite 
         /testing/expect. sl[1].script == types/Script.arabic
         /testing/expect. sl[2].script == types/Script.latin
 
-test opentype_script_tags = fun () -> () with [/ctrl/Err].
+test opentype_script_tags = fun -> () with [/ctrl/Err].
     dev = sc/otScriptTags types/Script.devanagari
     /testing/expectEqual (U8 3) dev.len
     /testing/expect. dev.tags[0] == types/otTag "dev2"
@@ -38,11 +38,11 @@ test opentype_script_tags = fun () -> () with [/ctrl/Err].
     /testing/expect. arab.tags[0] == types/otTag "arab"
     /testing/expect. arab.tags[1] == types/otTag "DFLT"
 
-test script_extensions_neutral_backfill_and_script_specific_brackets = fun () -> () with [
+test script_extensions_neutral_backfill_and_script_specific_brackets = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         ;; Leading Arabic Tatweel (U+0640, Script_Extensions includes Arabic/Syriac) before Arabic letter
         ;; must resolve cleanly to Arabic (never leaking Common or splitting into an extra run).
         r1 = local sc/itemizeScripts 'Shared "\u{0640}\u{0633}\u{0644}\u{0627}\u{0645}"

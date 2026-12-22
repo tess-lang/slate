@@ -389,9 +389,9 @@ private runLineBreakTestTxt = fun dir: ptr $Rd slice U8 -> ()
         when failures > 0.
             /ctrl/fail 'ConformanceFailure "LineBreakTest.txt conformance failed"
 
-public main = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
-    /c/c_allocator.run. fun ().
-        (/fs/hostFsRead 'C).run. fun ().
+public main = fun -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run fun.
+        (/fs/hostFsRead 'C).run fun.
             dir = if /host/argsCount () > 1. /host/arg 1 else ".tess-cache/ucd/18.0.0"
             runBidiTestTxt dir
             runBidiCharacterTestTxt dir

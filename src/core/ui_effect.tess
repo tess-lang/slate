@@ -14,7 +14,7 @@ public Ui = effect.
     ;;; Open a container or visual box element and push it onto the active parent stack.
     openBox : fun desc: t/BoxDesc -> t/ElementId
     ;;; Close the topmost open box element on the active parent stack.
-    closeBox : fun () -> ()
+    closeBox : fun -> ()
     ;;; Emit a standalone text leaf or inline span inside the current `.inline_flow` container.
     emitText : fun text: ptr $R slice U8, desc: t/SpanDesc -> t/ElementId with [/mem/Read R]
     ;;; Emit a textured image leaf element.
@@ -22,39 +22,39 @@ public Ui = effect.
     ;;; Emit a backend-defined custom draw leaf element.
     emitCustom : fun desc: t/CustomDesc -> t/ElementId
     ;;; Emit an explicit mandatory line break inside the current `.inline_flow` container.
-    emitLineBreak : fun () -> ()
+    emitLineBreak : fun -> ()
     ;;; Push a keyed scope onto the hierarchical `ElementId` stack (for dynamic loops).
     pushIdScope : fun key: U64 -> ()
     ;;; Pop the topmost scope from the `ElementId` stack.
-    popIdScope : fun () -> ()
+    popIdScope : fun -> ()
     ;;; Push a bidirectional layout direction preference onto the direction stack.
     pushDirection : fun dir: t/Direction -> ()
     ;;; Pop the topmost direction preference from the direction stack.
-    popDirection : fun () -> ()
+    popDirection : fun -> ()
     ;;; Push an active `StyleSheetId` for the enclosed subtree.
     pushStyleSheet : fun sheet_id: t/StyleSheetId -> ()
     ;;; Pop the topmost `StyleSheetId` from the stylesheet stack.
-    popStyleSheet : fun () -> ()
+    popStyleSheet : fun -> ()
     ;;; Push a scoped class override patch for the enclosed subtree.
     pushClassOverride : fun class_id: t/StyleClassId, patch: t/StylePatch, include_descendants: Bool -> ()
     ;;; Pop the topmost scoped class override.
-    popClassOverride : fun () -> ()
+    popClassOverride : fun -> ()
     ;;; Push a sparse inherited `TextStylePatch` for the enclosed subtree.
     pushTextStyle : fun patch: t/TextStylePatch -> ()
     ;;; Pop the topmost inherited typography override.
-    popTextStyle : fun () -> ()
+    popTextStyle : fun -> ()
     ;;; Query the active inherited `Direction` preference.
-    currentDirection : fun () -> t/Direction
+    currentDirection : fun -> t/Direction
     ;;; Query the active inherited `TextStyle`.
-    currentTextStyle : fun () -> t/TextStyle
+    currentTextStyle : fun -> t/TextStyle
     ;;; Resolve a style class with state flags and local overrides against the active `StyleSheet` and override stack.
     resolveClass : fun class_id: t/StyleClassId, flags: t/StateFlags, local_patch: t/StylePatch -> t/ResolvedStyle
     ;;; Query previous-frame bounds and current-frame pointer/focus interaction for `id`.
     queryInteraction : fun id: t/ElementId -> t/Interaction
     ;;; Return a copy of the current frame's `FrameInput` snapshot.
-    frameInput : fun () -> inp/FrameInput
+    frameInput : fun -> inp/FrameInput
     ;;; Return `true` if the pointer moved since the previous frame.
-    pointerMoved : fun () -> Bool
+    pointerMoved : fun -> Bool
     ;;; Consume an `Escape` press exclusively for the topmost dismissible overlay `owner_id`.
     consumeEscape : fun owner_id: t/ElementId -> Bool
     ;;; Request a platform cursor shape hint for this frame.
@@ -62,13 +62,13 @@ public Ui = effect.
     ;;; Request copying UTF-8 `text` to the host clipboard in `FrameOutput`.
     copyToClipboard : fun text: ptr $R slice U8 -> () with [/mem/Read R]
     ;;; Request host clipboard paste text on the next frame in `FrameOutput`.
-    requestPaste : fun () -> ()
+    requestPaste : fun -> ()
     ;;; Return the currently focused `ElementId` (`ElementId.none` when unfocused).
-    focusedId : fun () -> t/ElementId
+    focusedId : fun -> t/ElementId
     ;;; Programmatically move focus to `id` (`via_keyboard` controls keyboard focus-ring visibility).
     requestFocus : fun id: t/ElementId, via_keyboard: Bool -> ()
     ;;; Programmatically clear keyboard focus.
-    releaseFocus : fun () -> ()
+    releaseFocus : fun -> ()
     ;;; Programmatically update persisted scroll offset `(sx, sy)` on scrollable container `id`.
     setScrollOffset : fun id: t/ElementId, sx: F32, sy: F32 -> ()
     ;;; Read raw bytes from persistent typed widget state slot `(id, type_hash)` into `dst`.
@@ -158,7 +158,7 @@ public UiContext = fun R: Region -> Type. newtype struct {
     .opacity_stack: /mem/ArrayList R F32 = (/mem/ArrayList R F32).empty
 } with
     ;;; Initialize a `UiContext R` with built-in dark (`sheet_default`) and light (`sheet_light`) themes.
-    init = fun () -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    init = fun -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         ctx = local Self{}
         unwind defer ctx.deinit ()
         dark = style_mod/defaultDarkSheet R
@@ -811,7 +811,7 @@ public UiContext = fun R: Region -> Type. newtype struct {
     ;;; Execute `body` with `effect Ui` handled by this `UiContext`.
     public runUi = fun
         self: ptr $Rs Self
-        body: fun () -> $O with [Ui, ...$Rest]
+        body: fun -> $O with [Ui, ...$Rest]
     -> O with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, t/TextShaper, /ctrl/Err, ...Rest].
         do body () where
             Ui.openBox desc => do
@@ -912,7 +912,7 @@ public UiContext = fun R: Region -> Type. newtype struct {
     public runFrame = fun
         self: ptr $Rs Self
         input: ptr $Ri inp/FrameInput
-        body: fun () -> $O with [Ui, ...$Rest]
+        body: fun -> $O with [Ui, ...$Rest]
     -> ptr R slice cmds/RenderCommand with [
         /mem/ReadWrite Rs
         /mem/ReadWrite R
@@ -962,7 +962,7 @@ public UiContext = fun R: Region -> Type. newtype struct {
 ;;; Open a general container box, run `body`, and close the box cleanly even on early return or unwind.
 public box = fun
     desc: t/BoxDesc
-    body: fun () -> $O with [Ui, ...$Rest]
+    body: fun -> $O with [Ui, ...$Rest]
 -> O with [Ui, ...Rest].
     _ = Ui.openBox desc
     defer Ui.closeBox ()
@@ -971,7 +971,7 @@ public box = fun
 ;;; Open a box, run `body`, close it, and return its `Interaction` state.
 public boxInteract = fun
     desc: t/BoxDesc
-    body: fun () -> $O with [Ui, ...$Rest]
+    body: fun -> $O with [Ui, ...$Rest]
 -> t/Interaction with [Ui, ...Rest].
     id = Ui.openBox desc
     do
@@ -982,7 +982,7 @@ public boxInteract = fun
 ;;; Open a logical horizontal flex row container (`.layout = .row`).
 public row = fun
     desc_in: t/BoxDesc
-    body: fun () -> $O with [Ui, ...$Rest]
+    body: fun -> $O with [Ui, ...$Rest]
 -> O with [Ui, ...Rest].
     desc = local desc_in
     desc.layout <- .row
@@ -991,7 +991,7 @@ public row = fun
 ;;; Open a vertical flex column container (`.layout = .col`).
 public col = fun
     desc_in: t/BoxDesc
-    body: fun () -> $O with [Ui, ...$Rest]
+    body: fun -> $O with [Ui, ...$Rest]
 -> O with [Ui, ...Rest].
     desc = local desc_in
     desc.layout <- .col
@@ -1000,7 +1000,7 @@ public col = fun
 ;;; Open a rich BiDi inline formatting container (`.layout = .inline_flow`).
 public flow = fun
     desc_in: t/BoxDesc
-    body: fun () -> $O with [Ui, ...$Rest]
+    body: fun -> $O with [Ui, ...$Rest]
 -> O with [Ui, ...Rest].
     desc = local desc_in
     desc.layout <- .inline_flow
@@ -1009,14 +1009,14 @@ public flow = fun
 ;;; Open an inline-block widget container inside an `.inline_flow` paragraph.
 public inlineBox = fun
     desc: t/BoxDesc
-    body: fun () -> $O with [Ui, ...$Rest]
+    body: fun -> $O with [Ui, ...$Rest]
 -> O with [Ui, ...Rest].
     box desc body
 
 ;;; Open a detached z-ordered floating root container.
 public floating = fun
     fdesc: t/FloatingDesc
-    body: fun () -> $O with [Ui, ...$Rest]
+    body: fun -> $O with [Ui, ...$Rest]
 -> O with [Ui, ...Rest].
     box t/BoxDesc{ .floating = fdesc } body
 
@@ -1024,7 +1024,7 @@ public floating = fun
 public floatingBox = fun
     desc_in: t/BoxDesc
     fdesc: t/FloatingDesc
-    body: fun () -> $O with [Ui, ...$Rest]
+    body: fun -> $O with [Ui, ...$Rest]
 -> t/Interaction with [Ui, ...Rest].
     desc = local desc_in
     desc.floating <- fdesc
@@ -1034,14 +1034,14 @@ public floatingBox = fun
 public scroll = fun
     desc_in: t/BoxDesc
     clip: t/ClipDesc
-    body: fun () -> $O with [Ui, ...$Rest]
+    body: fun -> $O with [Ui, ...$Rest]
 -> t/Interaction with [Ui, ...Rest].
     desc = local desc_in
     desc.clip <- clip
     boxInteract desc body
 
 ;;; Emit a flexible empty spacer growing along both axes.
-public spacer = fun () -> () with [Ui].
+public spacer = fun -> () with [Ui].
     _ = Ui.openBox t/BoxDesc{ .sizing = t/grow2 () }
     Ui.closeBox ()
 
@@ -1066,7 +1066,7 @@ public span = fun
     Ui.queryInteraction id
 
 ;;; Emit an explicit mandatory line break inside an `.inline_flow` container.
-public lineBreak = fun () -> () with [Ui].
+public lineBreak = fun -> () with [Ui].
     Ui.emitLineBreak ()
 
 ;;; Emit a textured image leaf element and return its `ElementId`.
@@ -1080,7 +1080,7 @@ public custom = fun desc: t/CustomDesc -> t/ElementId with [Ui].
 ;;; Run `body` inside a keyed hierarchical `ElementId` scope (ideal for dynamic loops).
 public idScope = fun
     key: U64
-    body: fun () -> $O with [Ui, ...$Rest]
+    body: fun -> $O with [Ui, ...$Rest]
 -> O with [Ui, ...Rest].
     Ui.pushIdScope key
     defer Ui.popIdScope ()
@@ -1089,7 +1089,7 @@ public idScope = fun
 ;;; Run `body` inside a UTF-8 string-keyed hierarchical `ElementId` scope.
 public idScopeStr = fun
     key: ptr $R slice U8
-    body: fun () -> $O with [Ui, ...$Rest]
+    body: fun -> $O with [Ui, ...$Rest]
 -> O with [Ui, /mem/Read R, ...Rest].
     Ui.pushIdScope (/hash/fnv1aBytes key)
     defer Ui.popIdScope ()
@@ -1098,7 +1098,7 @@ public idScopeStr = fun
 ;;; Run `body` with an overridden inherited bidirectional `Direction` preference.
 public withDirection = fun
     dir: t/Direction
-    body: fun () -> $O with [Ui, ...$Rest]
+    body: fun -> $O with [Ui, ...$Rest]
 -> O with [Ui, ...Rest].
     Ui.pushDirection dir
     defer Ui.popDirection ()
@@ -1107,7 +1107,7 @@ public withDirection = fun
 ;;; Run `body` with an alternate registered `StyleSheetId` active for the subtree.
 public withStyleSheet = fun
     sheet_id: t/StyleSheetId
-    body: fun () -> $O with [Ui, ...$Rest]
+    body: fun -> $O with [Ui, ...$Rest]
 -> O with [Ui, ...Rest].
     Ui.pushStyleSheet sheet_id
     defer Ui.popStyleSheet ()
@@ -1117,7 +1117,7 @@ public withStyleSheet = fun
 public overrideClass = fun
     class_id: t/StyleClassId
     patch: t/StylePatch
-    body: fun () -> $O with [Ui, ...$Rest]
+    body: fun -> $O with [Ui, ...$Rest]
 -> O with [Ui, ...Rest].
     Ui.pushClassOverride class_id patch false
     defer Ui.popClassOverride ()
@@ -1127,7 +1127,7 @@ public overrideClass = fun
 public overrideClassTree = fun
     class_id: t/StyleClassId
     patch: t/StylePatch
-    body: fun () -> $O with [Ui, ...$Rest]
+    body: fun -> $O with [Ui, ...$Rest]
 -> O with [Ui, ...Rest].
     Ui.pushClassOverride class_id patch true
     defer Ui.popClassOverride ()
@@ -1136,7 +1136,7 @@ public overrideClassTree = fun
 ;;; Run `body` with an overridden inherited `TextStylePatch`.
 public withTextStyle = fun
     patch: t/TextStylePatch
-    body: fun () -> $O with [Ui, ...$Rest]
+    body: fun -> $O with [Ui, ...$Rest]
 -> O with [Ui, ...Rest].
     Ui.pushTextStyle patch
     defer Ui.popTextStyle ()
@@ -1145,7 +1145,7 @@ public withTextStyle = fun
 ;;; Run `body` with an overridden OpenType language tag (such as `otTag "JAN "` or `otLanguageFromBcp47 "zh-Hans"`).
 public withLanguage = fun
     language: t/OtTag
-    body: fun () -> $O with [Ui, ...$Rest]
+    body: fun -> $O with [Ui, ...$Rest]
 -> O with [Ui, ...Rest].
     withTextStyle t/TextStylePatch{ .language = language } body
 

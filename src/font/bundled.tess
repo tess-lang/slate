@@ -23,13 +23,13 @@ public sans_bold_ttf : ptr 'Constant slice U8 = /comptime/embedFile "../../asset
 public mono_regular_ttf : ptr 'Constant slice U8 = /comptime/embedFile "../../assets/fonts/NotoMono-Regular.ttf"
 
 ;;; Parse the bundled `Noto Sans Regular` font directly from `'Constant` memory (zero copies).
-public parseSansRegular = fun () -> opt (ttf/FontFace 'Constant).
+public parseSansRegular = fun -> opt (ttf/FontFace 'Constant).
     (ttf/FontFace 'Constant).parse sans_regular_ttf 0
 
 ;;; Parse the bundled `Noto Sans Bold` font directly from `'Constant` memory (zero copies).
-public parseSansBold = fun () -> opt (ttf/FontFace 'Constant).
+public parseSansBold = fun -> opt (ttf/FontFace 'Constant).
     (ttf/FontFace 'Constant).parse sans_bold_ttf 0
 
 ;;; Parse the bundled `Noto Mono Regular` font directly from `'Constant` memory (zero copies).
-public parseMonoRegular = fun () -> opt (ttf/FontFace 'Constant).
+public parseMonoRegular = fun -> opt (ttf/FontFace 'Constant).
     (ttf/FontFace 'Constant).parse mono_regular_ttf 0

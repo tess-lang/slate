@@ -40,7 +40,7 @@ private ScrollDragState = struct {
 ;;; Render a scrollable viewport with automatic wheel scrolling and draggable scrollbar overlays.
 public scrollView = fun
     desc: ScrollViewDesc
-    body: fun () -> $O with [core/Ui, ...$Rest]
+    body: fun -> $O with [core/Ui, ...$Rest]
 -> core/Interaction with [core/Ui, ...Rest].
     inter = core/scroll {
         .id = desc.id
@@ -106,7 +106,7 @@ public scrollView = fun
             .collision = .none
             .clip_to = .attached_parent
             .z_index = 10
-        }. fun (). ()
+        } fun. ()
     else
         st.dragging_y <- false
 
@@ -150,7 +150,7 @@ public scrollView = fun
             .collision = .none
             .clip_to = .attached_parent
             .z_index = 10
-        }. fun (). ()
+        } fun. ()
     else
         st.dragging_x <- false
 
@@ -250,7 +250,7 @@ public tabBar = fun
                 .selected = i == cur
                 .disabled = desc.disabled
                 .cursor = if desc.disabled. .not_allowed else .pointer
-            }. fun ().
+            } fun.
                 core/text labels[i] { .wrap = false }
             i <- i + 1
 

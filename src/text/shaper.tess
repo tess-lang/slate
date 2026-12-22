@@ -1047,7 +1047,7 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
     ;;; Discharge `effect TextShaper` against this `FontRegistry`.
     run = fun
         self: ptr $Rs Self
-        body: fun () -> $O with [types/TextShaper, ...$Rest]
+        body: fun -> $O with [types/TextShaper, ...$Rest]
     -> O with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /mem/Read Rsrc, /ctrl/Err, ...Rest].
         do body () where
             types/TextShaper.fontMetrics fid fsz => self.metrics fid fsz

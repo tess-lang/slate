@@ -9,7 +9,7 @@ types = ~/text/types
 
 private test_heap = shared (array 1048576 U8) undefined
 
-private withHeap = fun body: fun () -> () with [
+private withHeap = fun body: fun -> () with [
     /mem/Alloc 'Shared
     /mem/ReadWrite 'Shared
     /ctrl/Err
@@ -19,8 +19,8 @@ private withHeap = fun body: fun () -> () with [
         /testing/expect. fl.initSlice test_heap[0 ..< 1048576]
         fl.run body
 
-test default_font_metrics_and_shaping = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test default_font_metrics_and_shaping = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         st = local (default_font/DefaultFontStorage 'Shared).build ()
         defer st.deinit ()
         bf = local st.asBakedFont ()
@@ -37,8 +37,8 @@ test default_font_metrics_and_shaping = fun () -> () with [/mem/ReadWrite 'Share
         /testing/expectEqual (U32 0) gsl[0].cluster
         /testing/expectEqual (U32 1) gsl[1].cluster
 
-test analytical_scanline_square_coverage = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test analytical_scanline_square_coverage = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         ;; Axis-aligned 10x10 square in Y-up coordinates: x in [0, 10], y in [0, 10].
         ol = local (ttf/GlyphOutline 'Shared).empty
         defer ol.deinit ()
@@ -86,8 +86,8 @@ test analytical_scanline_square_coverage = fun () -> () with [/mem/ReadWrite 'Sh
         ;; Edge columns have ~128 coverage (0.5 * 255 = 127.5 -> 128), so total is within 8 of 4080.
         /testing/expect. sum2 >= 4072 and sum2 <= 4088
 
-test skyline_atlas_pack_grow_and_dirty_rect = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test skyline_atlas_pack_grow_and_dirty_rect = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         at = local (atlas/GlyphAtlas 'Shared).init 64 256
         defer at.deinit ()
         /testing/expect. at.takeDirtyRect () != null
@@ -106,7 +106,7 @@ test skyline_atlas_pack_grow_and_dirty_rect = fun () -> () with [/mem/ReadWrite 
         /testing/expect. at.generation >= 2
         /testing/expect. at.takeDirtyRect () != null
 
-test bundled_noto_fonts_parse_and_rasterize = fun () -> () with [
+test bundled_noto_fonts_parse_and_rasterize = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
@@ -128,14 +128,14 @@ test bundled_noto_fonts_parse_and_rasterize = fun () -> () with [
     /testing/expect. bold.glyphIndex (U32 'A') != 0
     /testing/expect. mono.glyphIndex (U32 'A') != 0
 
-    withHeap. fun ().
+    withHeap fun.
         sans_in = local font/bundled/parseSansRegular () orelse /ctrl/fail 'InvalidFont "bundled Noto Sans Regular failed to parse"
         gid_in = sans_in.glyphIndex (U32 'A')
         rg = local raster/rasterizeGlyph 'Shared @sans_in gid_in 16.0 0.0
         defer rg.deinit ()
         /testing/expect. rg.width > 0 and rg.height > 0
 
-test element_id_source_location_uid = fun () -> () with [/ctrl/Err].
+test element_id_source_location_uid = fun -> () with [/ctrl/Err].
     id_a = ~/core/types/ElementId.here ()
     id_b = ~/core/types/ElementId.here ()
     /testing/expect. id_a.isValid ()
@@ -355,11 +355,11 @@ private buildSyntheticCffOtf = fun out: ptr $Ro (/mem/ArrayList 'Shared U8) -> (
         out.appendSlice (@hmtx)[0 ..< 12]
         out.appendSlice (@maxp)[0 ..< 6]
 
-test cff_synthetic_otf_parse_charstrings_and_rasterize = fun () -> () with [
+test cff_synthetic_otf_parse_charstrings_and_rasterize = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         otf = local (/mem/ArrayList 'Shared U8).empty
         defer otf.deinit ()
         buildSyntheticCffOtf @otf
@@ -393,11 +393,11 @@ test cff_synthetic_otf_parse_charstrings_and_rasterize = fun () -> () with [
         defer rg_b.deinit ()
         /testing/expect. rg_b.width >= 8 and rg_b.height >= 4
 
-test glyph_atlas_clear_and_unclosed_contour_rasterize = fun () -> () with [
+test glyph_atlas_clear_and_unclosed_contour_rasterize = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         ;; Unclosed contour (no explicit `.close`) must auto-close cleanly during scanline rasterization.
         ol = local (ttf/GlyphOutline 'Shared).empty
         defer ol.deinit ()
@@ -434,8 +434,8 @@ private appendPngChunk = fun
     out.appendSlice payload
     appendU32BE out 0
 
-test png_deflate_and_rgba8_atlas_pack = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test png_deflate_and_rgba8_atlas_pack = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         ;; Build a valid 2x2 RGBA8 PNG (uncompressed zlib/DEFLATE block) with full-alpha red + half-alpha green.
         png_bytes = local (/mem/ArrayList 'Shared U8).empty
         defer png_bytes.deinit ()
@@ -497,8 +497,8 @@ test png_deflate_and_rgba8_atlas_pack = fun () -> () with [/mem/ReadWrite 'Share
         /testing/expectEqual (U8 255) apx[off0]
         /testing/expectEqual (U8 255) apx[off0 + 3]
 
-test colr_v0_and_v1_synthetic_rasterize = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test colr_v0_and_v1_synthetic_rasterize = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         ;; Build a synthetic CFF OTF extended with CPAL + COLR v1 (glyph 1 via v0 layer + glyph 2 via v1 PaintGlyph+Solid).
         base_otf = local (/mem/ArrayList 'Shared U8).empty
         defer base_otf.deinit ()

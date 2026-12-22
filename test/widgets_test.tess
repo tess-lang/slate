@@ -21,17 +21,17 @@ private test_dd_items : array 3 (ptr 'Constant slice U8) = [
 ]
 
 private withHeap = fun
-    body: fun () -> () with [/mem/Alloc 'Shared, /mem/ReadWrite 'Shared, /ctrl/Err]
+    body: fun -> () with [/mem/Alloc 'Shared, /mem/ReadWrite 'Shared, /ctrl/Err]
 -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
     alloc = local (/mem/FreeListAllocator 'Shared).empty
     /testing/expect. alloc.initSlice heap_buf[0 ..< 2097152]
     alloc.run body
 
-test controls_mouse_keyboard_and_disabled_interactions = fun () -> () with [
+test controls_mouse_keyboard_and_disabled_interactions = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
         defer h.deinit ()
 
@@ -47,8 +47,8 @@ test controls_mouse_keyboard_and_disabled_interactions = fun () -> () with [
         toggled = local false
         radio_val = local U32 0
 
-        build = fun ().
-            core/col core/BoxDesc{ .sizing = core/grow2 (), .style = core/StylePatch{ .gap = 8.0 } }. fun ().
+        build = fun.
+            core/col core/BoxDesc{ .sizing = core/grow2 (), .style = core/StylePatch{ .gap = 8.0 } } fun.
                 when (w/button "Save" w/ButtonDesc{ .id_raw = btn_id, .class = core/class_button_primary }).clicked.
                     clicks <- clicks + 1
                 when (w/button "Disabled" w/ButtonDesc{ .id_raw = dis_id, .disabled = true }).clicked.
@@ -88,19 +88,19 @@ test controls_mouse_keyboard_and_disabled_interactions = fun () -> () with [
         h.pressKey core/key_enter core/Modifiers.none build
         /testing/expect. clicks == 2
 
-test slider_pointer_capture_drag_outside_bounds_and_keys = fun () -> () with [
+test slider_pointer_capture_drag_outside_bounds_and_keys = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 200.0
         defer h.deinit ()
 
         sl_id = core/ElementId.global "w_slider"
         val_f = local F32 0.25
 
-        build = fun ().
-            core/col core/BoxDesc{ .sizing = core/fixed2 200.0 100.0 }. fun ().
+        build = fun.
+            core/col core/BoxDesc{ .sizing = core/fixed2 200.0 100.0 } fun.
                 _ = w/slider @val_f w/SliderDesc{ .id_raw = sl_id, .min_val = 0.0, .max_val = 100.0, .step = 5.0 }
                 w/progressBar (val_f / 100.0) w/ProgressBarDesc{}
 
@@ -127,8 +127,8 @@ test slider_pointer_capture_drag_outside_bounds_and_keys = fun () -> () with [
         h.pressKey core/key_home core/Modifiers.none build
         test_drv/expectApprox val_f 0.0 0.05
 
-test scroll_view_and_tabs_navigation = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test scroll_view_and_tabs_navigation = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
         defer h.deinit ()
 
@@ -137,14 +137,14 @@ test scroll_view_and_tabs_navigation = fun () -> () with [/mem/ReadWrite 'Shared
         sv_scroll_y = local F32 0.0
         tab_sl = test_tab_labels[0 ..< 3]
 
-        build = fun ().
-            core/col core/BoxDesc{ .sizing = core/grow2 () }. fun ().
+        build = fun.
+            core/col core/BoxDesc{ .sizing = core/grow2 () } fun.
                 _ = w/tabBar tab_sl @tab_idx w/TabBarDesc{}
                 sv = w/scrollView w/ScrollViewDesc{
                     .id_raw = sv_id
                     .sizing = core/fixed2 200.0 80.0
-                }. fun ().
-                    core/box core/BoxDesc{ .sizing = core/fixed2 180.0 240.0 }. fun (). ()
+                } fun.
+                    core/box core/BoxDesc{ .sizing = core/fixed2 180.0 240.0 } fun. ()
                 sv_scroll_y <- sv.scroll_offset[1]
 
         h.step build
@@ -161,11 +161,11 @@ test scroll_view_and_tabs_navigation = fun () -> () with [/mem/ReadWrite 'Shared
         h.step build
         test_drv/expectApprox sv_scroll_y 60.0 0.05
 
-test text_input_bidi_grapheme_editing_disjoint_selection_and_clipboard = fun () -> () with [
+test text_input_bidi_grapheme_editing_disjoint_selection_and_clipboard = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 200.0
         defer h.deinit ()
 
@@ -174,8 +174,8 @@ test text_input_bidi_grapheme_editing_disjoint_selection_and_clipboard = fun () 
         defer buf.deinit ()
         last_res = local w/TextInputResult{}
 
-        build = fun ().
-            core/col core/BoxDesc{ .sizing = core/fixed2 320.0 100.0 }. fun ().
+        build = fun.
+            core/col core/BoxDesc{ .sizing = core/fixed2 320.0 100.0 } fun.
                 last_res <- w/textInput @buf w/TextInputDesc{
                     .id_raw = ti_id
                     .placeholder = "Type here..."
@@ -223,11 +223,11 @@ test text_input_bidi_grapheme_editing_disjoint_selection_and_clipboard = fun () 
         h.pressKey core/key_v ctrl_mod build
         /testing/expect. /mem/eql (buf.slice ()) "OK"
 
-test tooltip_popover_dropdown_and_modal_lifecycle = fun () -> () with [
+test tooltip_popover_dropdown_and_modal_lifecycle = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
         defer h.deinit ()
 
@@ -241,19 +241,19 @@ test tooltip_popover_dropdown_and_modal_lifecycle = fun () -> () with [
         dd_sel = local USize 0
         dd_sl = test_dd_items[0 ..< 3]
 
-        build = fun ().
-            core/col core/BoxDesc{ .sizing = core/grow2 (), .style = core/StylePatch{ .gap = 8.0 } }. fun ().
+        build = fun.
+            core/col core/BoxDesc{ .sizing = core/grow2 (), .style = core/StylePatch{ .gap = 8.0 } } fun.
                 bi = w/button "Hover me" w/ButtonDesc{ .id_raw = tt_btn }
                 tt_visible <- w/tooltip bi "Delayed hint" w/TooltipDesc{ .delay_sec = 0.25 }
 
                 pi = w/button "Open Popover" w/ButtonDesc{ .id_raw = pop_btn }
                 when pi.clicked. pop_open <- true
-                _ = w/popover pi.id @pop_open w/PopoverDesc{}. fun ().
+                _ = w/popover pi.id @pop_open w/PopoverDesc{} fun.
                     _ = w/label "Popover content" w/LabelDesc{}
 
                 _ = w/dropdown dd_sl @dd_sel w/DropdownDesc{ .id_raw = dd_btn }
 
-                _ = w/modal @modal_open w/ModalDesc{}. fun ().
+                _ = w/modal @modal_open w/ModalDesc{} fun.
                     _ = w/label "Confirm action" w/LabelDesc{}
 
         h.step build
@@ -289,11 +289,11 @@ test tooltip_popover_dropdown_and_modal_lifecycle = fun () -> () with [
         /testing/expect. not modal_open
         test_drv/expectValidCommands (h.ctx.commands ()) (h.ctx.shapedGlyphs ())
 
-test rtl_text_input_caret_and_hittest_align_with_rendered_glyphs = fun () -> () with [
+test rtl_text_input_caret_and_hittest_align_with_rendered_glyphs = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 120.0
         defer h.deinit ()
 
@@ -303,9 +303,9 @@ test rtl_text_input_caret_and_hittest_align_with_rendered_glyphs = fun () -> () 
         buf.appendSlice "Hello"
         last_res = local w/TextInputResult{}
 
-        build = fun ().
-            core/withDirection .rtl. fun ().
-                core/col core/BoxDesc{ .sizing = core/fixed2 320.0 80.0 }. fun ().
+        build = fun.
+            core/withDirection .rtl fun.
+                core/col core/BoxDesc{ .sizing = core/fixed2 320.0 80.0 } fun.
                     last_res <- w/textInput @buf w/TextInputDesc{
                         .id_raw = ti_id
                         .sizing = core/growW ()
@@ -344,18 +344,18 @@ test rtl_text_input_caret_and_hittest_align_with_rendered_glyphs = fun () -> () 
         /testing/expect. caret_x > 0.0
         /testing/expect. /math/abs (caret_x - glyph_right) <= 2.5
 
-test with_text_style_font_id_propagates_through_builtin_classes = fun () -> () with [
+test with_text_style_font_id_propagates_through_builtin_classes = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 320.0 160.0
         defer h.deinit ()
 
         custom_font = core/FontId 7
-        h.step. fun ().
-            core/withTextStyle core/TextStylePatch{ .font_id = custom_font, .font_size = 16.0 }. fun ().
-                core/col core/BoxDesc{ .class = core/class_card, .sizing = core/grow2 () }. fun ().
+        h.step fun.
+            core/withTextStyle core/TextStylePatch{ .font_id = custom_font, .font_size = 16.0 } fun.
+                core/col core/BoxDesc{ .class = core/class_card, .sizing = core/grow2 () } fun.
                     _ = w/label "Heading" w/LabelDesc{ .class = core/class_heading }
                     _ = w/button "Action" w/ButtonDesc{ .class = core/class_button_primary }
 
@@ -369,11 +369,11 @@ test with_text_style_font_id_propagates_through_builtin_classes = fun () -> () w
             ci <- ci + 1
         /testing/expect. seen_runs >= 2
 
-test tight_bounds_preserve_widget_content_width_and_dropdown_expands_for_wide_options = fun () -> () with [
+test tight_bounds_preserve_widget_content_width_and_dropdown_expands_for_wide_options = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
         defer h.deinit ()
 
@@ -385,9 +385,9 @@ test tight_bounds_preserve_widget_content_width_and_dropdown_expands_for_wide_op
         ]
         sel = local USize 0
 
-        build = fun ().
+        build = fun.
             ;; Tight 60px column containing a multi-word non-wrapping button: button must still fit its label!
-            core/col core/BoxDesc{ .sizing = core/fixed2 60.0 120.0 }. fun ().
+            core/col core/BoxDesc{ .sizing = core/fixed2 60.0 120.0 } fun.
                 _ = w/button "Primary Action" w/ButtonDesc{ .id_raw = btn_id }
             ;; Dropdown with narrow selected trigger ("Hi") and much wider second option.
             _ = w/dropdown opts[0 ..< 2] @sel w/DropdownDesc{
@@ -407,11 +407,11 @@ test tight_bounds_preserve_widget_content_width_and_dropdown_expands_for_wide_op
         rm = h.rectOf menu_id orelse /ctrl/fail 'Missing "dropdown_menu"
         /testing/expect. rm.w > rd.w + 100.0
 
-test tab_focus_ring_visible_on_checkbox_toggle_and_radio = fun () -> () with [
+test tab_focus_ring_visible_on_checkbox_toggle_and_radio = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 200.0
         defer h.deinit ()
 
@@ -419,8 +419,8 @@ test tab_focus_ring_visible_on_checkbox_toggle_and_radio = fun () -> () with [
         tog = local false
         rad = local U32 0
 
-        build = fun ().
-            core/col core/BoxDesc{ .sizing = core/grow2 (), .style = core/StylePatch{ .gap = 8.0 } }. fun ().
+        build = fun.
+            core/col core/BoxDesc{ .sizing = core/grow2 (), .style = core/StylePatch{ .gap = 8.0 } } fun.
                 _ = w/checkbox "Check" @chk w/CheckDesc{ .id = "f_chk" }
                 _ = w/toggle "Toggle" @tog w/CheckDesc{ .id = "f_tog" }
                 _ = w/radio "Radio" @rad 0 w/CheckDesc{ .id = "f_rad" }
@@ -444,11 +444,11 @@ test tab_focus_ring_visible_on_checkbox_toggle_and_radio = fun () -> () with [
             /testing/expect. has_ring
             step_i <- step_i + 1
 
-test click_focuses_widgets_clears_on_background_and_overlays_steal_focus = fun () -> () with [
+test click_focuses_widgets_clears_on_background_and_overlays_steal_focus = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
         defer h.deinit ()
 
@@ -461,11 +461,11 @@ test click_focuses_widgets_clears_on_background_and_overlays_steal_focus = fun (
         dd_sel = local USize 0
         dd_sl = test_dd_items[0 ..< 3]
 
-        build = fun ().
+        build = fun.
             core/col core/BoxDesc{
                 .sizing = core/grow2 ()
                 .style = core/StylePatch{ .padding = core/pad 12.0, .gap = 10.0 }
-            }. fun ().
+            } fun.
                 _ = w/slider @val_f w/SliderDesc{
                     .id_raw = sl_id
                     .min_val = 0.0
@@ -475,7 +475,7 @@ test click_focuses_widgets_clears_on_background_and_overlays_steal_focus = fun (
                 }
                 pb = w/button "Open Popover" w/ButtonDesc{ .id_raw = pop_btn }
                 when pb.clicked. pop_open <- true
-                _ = w/popover pb.id @pop_open w/PopoverDesc{ .id_raw = pop_id }. fun ().
+                _ = w/popover pb.id @pop_open w/PopoverDesc{ .id_raw = pop_id } fun.
                     _ = w/label "Popover Body" w/LabelDesc{}
                 _ = w/dropdown dd_sl @dd_sel w/DropdownDesc{ .id_raw = dd_id }
 
@@ -514,11 +514,11 @@ test click_focuses_widgets_clears_on_background_and_overlays_steal_focus = fun (
         /testing/expectEqual (USize 1) dd_sel
         /testing/expectEqual dd_id (h.ctx.frameOutput ()).focused_id
 
-test change_result_degenerate_slider_and_popover_trigger_toggle = fun () -> () with [
+test change_result_degenerate_slider_and_popover_trigger_toggle = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
         defer h.deinit ()
 
@@ -532,8 +532,8 @@ test change_result_degenerate_slider_and_popover_trigger_toggle = fun () -> () w
         chk_changed = local false
         pop_open = local false
 
-        build = fun ().
-            core/col { .sizing = core/grow2 (), .style = { .gap = 8.0 } }. fun ().
+        build = fun.
+            core/col { .sizing = core/grow2 (), .style = { .gap = 8.0 } } fun.
                 ;; Degenerate slider (`min == max`) must never divide by zero or produce NaN.
                 sr = w/slider @sl_val {
                     .id_raw = sl_id
@@ -548,7 +548,7 @@ test change_result_degenerate_slider_and_popover_trigger_toggle = fun () -> () w
 
                 pb = w/button "Toggle Pop" { .id_raw = pop_btn }
                 when pb.clicked. pop_open <- not pop_open
-                w/popover pb.id @pop_open { .id = "tog_pop" }. fun ().
+                w/popover pb.id @pop_open { .id = "tog_pop" } fun.
                     w/label "Inside popover" {}
 
         h.step build
@@ -567,11 +567,11 @@ test change_result_degenerate_slider_and_popover_trigger_toggle = fun () -> () w
         h.clickAt (rpb.centerX ()) (rpb.centerY ()) build
         /testing/expect. not pop_open
 
-test text_input_utf8_max_len_paste_sanitization_and_readonly_password = fun () -> () with [
+test text_input_utf8_max_len_paste_sanitization_and_readonly_password = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 200.0
         defer h.deinit ()
 
@@ -583,8 +583,8 @@ test text_input_utf8_max_len_paste_sanitization_and_readonly_password = fun () -
         defer ro_buf.deinit ()
         ro_buf.appendSlice "secret"
 
-        build = fun ().
-            core/col { .sizing = core/fixed2 320.0 120.0, .style = { .gap = 8.0 } }. fun ().
+        build = fun.
+            core/col { .sizing = core/fixed2 320.0 120.0, .style = { .gap = 8.0 } } fun.
                 w/textInput @buf {
                     .id_raw = ti_id
                     .max_len = 5
@@ -618,17 +618,17 @@ test text_input_utf8_max_len_paste_sanitization_and_readonly_password = fun () -
         h.pressKey core/key_c ctrl_mod build
         /testing/expectEqual (U16 0) (h.ctx.frameOutput ()).clipboard_copy_len
 
-test click_focus_hides_ring_and_tab_shows_single_ring = fun () -> () with [
+test click_focus_hides_ring_and_tab_shows_single_ring = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 320.0 120.0
         defer h.deinit ()
 
         btn_id = core/ElementId.global "ring_btn"
-        build = fun ().
-            core/col { .sizing = core/grow2 (), .style = { .padding = core/pad 12.0 } }. fun ().
+        build = fun.
+            core/col { .sizing = core/grow2 (), .style = { .padding = core/pad 12.0 } } fun.
                 w/button "Ring Test" { .id_raw = btn_id }
 
         countRings = fun cmds: ptr $Rc slice core/RenderCommand -> U32 with [/mem/Read Rc].
@@ -658,11 +658,11 @@ test click_focus_hides_ring_and_tab_shows_single_ring = fun () -> () with [
         /testing/expectEqual btn_id (h.ctx.frameOutput ()).focused_id
         /testing/expectEqual (U32 1) (countRings (h.ctx.commands ()))
 
-test dropdown_mouse_hover_across_siblings_does_not_flicker_keyboard_highlight = fun () -> () with [
+test dropdown_mouse_hover_across_siblings_does_not_flicker_keyboard_highlight = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
         defer h.deinit ()
 
@@ -674,8 +674,8 @@ test dropdown_mouse_hover_across_siblings_does_not_flicker_keyboard_highlight = 
         sel = local USize 0
         dd_sl = test_dd_items[0 ..< 3]
 
-        build = fun ().
-            core/col { .sizing = core/grow2 (), .style = { .padding = core/pad 12.0 } }. fun ().
+        build = fun.
+            core/col { .sizing = core/grow2 (), .style = { .padding = core/pad 12.0 } } fun.
                 w/dropdown dd_sl @sel { .id_raw = dd_id }
 
         h.step build

@@ -5,7 +5,7 @@ types = ~/text/types
 
 private test_heap = shared (array 262144 U8) undefined
 
-private withHeap = fun body: fun () -> () with [
+private withHeap = fun body: fun -> () with [
     /mem/Alloc 'Shared
     /mem/ReadWrite 'Shared
     /ctrl/Err
@@ -15,8 +15,8 @@ private withHeap = fun body: fun () -> () with [
         /testing/expect. fl.initSlice test_heap[0 ..< 262144]
         fl.run body
 
-test ltr_and_rtl_paragraphs = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test ltr_and_rtl_paragraphs = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         p_ltr = local bidi/resolveParagraph 'Shared "hello world" .auto
         defer p_ltr.deinit ()
         /testing/expect. p_ltr.baseDirection () == .ltr
@@ -33,8 +33,8 @@ test ltr_and_rtl_paragraphs = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/E
         /testing/expectEqual (U8 1) rlvls[0]
         /testing/expectEqual (U8 1) rlvls[3]
 
-test mixed_ltr_rtl_and_numbers = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test mixed_ltr_rtl_and_numbers = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         ;; "abc שלום 123" under LTR base: L=0, R=1, EN following R -> level 2
         p = local bidi/resolveParagraph 'Shared "abc \u{05E9}\u{05DC} 123" .ltr
         defer p.deinit ()
@@ -44,7 +44,7 @@ test mixed_ltr_rtl_and_numbers = fun () -> () with [/mem/ReadWrite 'Shared, /ctr
         /testing/expectEqual (U8 1) lvls[5]
         /testing/expectEqual (U8 2) lvls[7]
 
-test visual_reordering_and_mirroring = fun () -> () with [/ctrl/Err].
+test visual_reordering_and_mirroring = fun -> () with [/ctrl/Err].
     spans = local [
         bidi/VisualRunSpan{ .index = 0, .level = 0 }
         bidi/VisualRunSpan{ .index = 1, .level = 1 }
@@ -62,8 +62,8 @@ test visual_reordering_and_mirroring = fun () -> () with [/ctrl/Err].
     /testing/expectEqual (U32 ')') (bidi/mirrorForLevel '(' 1)
     /testing/expectEqual (U32 '(') (bidi/mirrorForLevel '(' 0)
 
-test inline_block_object_replacement_bidi = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test inline_block_object_replacement_bidi = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         ;; RTL paragraph with embedded U+FFFC inline-block between Hebrew words
         p = local bidi/resolveParagraph 'Shared "\u{05E9}\u{05DC} \u{FFFC} \u{05D5}\u{05DD}" .rtl
         defer p.deinit ()

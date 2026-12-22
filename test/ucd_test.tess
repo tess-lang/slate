@@ -3,7 +3,7 @@
 ucd = ~/text/ucd
 types = ~/text/types
 
-test bidi_classes_and_brackets = fun () -> () with [/ctrl/Err].
+test bidi_classes_and_brackets = fun -> () with [/ctrl/Err].
     /testing/expect. ucd/bidiClass 'A' == .l
     /testing/expect. ucd/bidiClass 0x05D0 == .r ;; Hebrew Alef
     /testing/expect. ucd/bidiClass 0x0627 == .al ;; Arabic Alef
@@ -25,7 +25,7 @@ test bidi_classes_and_brackets = fun () -> () with [/ctrl/Err].
     /testing/expect. ucd/bidiIsMirrored '<'
     /testing/expect. ucd/bidiMirroringGlyph '<' == U32 '>'
 
-test linebreak_and_scripts = fun () -> () with [/ctrl/Err].
+test linebreak_and_scripts = fun -> () with [/ctrl/Err].
     /testing/expect. ucd/lineBreakClass ' ' == .sp
     /testing/expect. ucd/lineBreakClass '\n' == .lf
     /testing/expect. ucd/lineBreakClass '\r' == .cr
@@ -48,7 +48,7 @@ test linebreak_and_scripts = fun () -> () with [/ctrl/Err].
     /testing/expect. ucd/scriptHasExtension 0x0640 types/Script.arabic
     /testing/expect. ucd/scriptHasExtension 0x0640 types/Script.syriac
 
-test arabic_and_indic_properties = fun () -> () with [/ctrl/Err].
+test arabic_and_indic_properties = fun -> () with [/ctrl/Err].
     /testing/expect. ucd/joiningType 0x0628 == .dual_joining ;; Beh
     /testing/expect. ucd/joiningType 0x0627 == .right_joining ;; Alef
     /testing/expect. ucd/joiningType 0x0640 == .join_causing ;; Tatweel

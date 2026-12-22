@@ -52,7 +52,7 @@ public label = fun
             .text_align = desc.text_align
             .overflow_wrap = desc.overflow_wrap
             .direction = desc.direction
-        }. fun ().
+        } fun.
             core/text text { .wrap = desc.wrap, .text_align = desc.text_align, .overflow_wrap = desc.overflow_wrap, .direction = desc.direction }
     core/text text {
         .id = desc.id
@@ -68,7 +68,7 @@ public label = fun
 ;;; Open a rich BiDi inline paragraph container (`core/flow`).
 public richText = fun
     desc_in: core/BoxDesc
-    body: fun () -> $O with [core/Ui, ...$Rest]
+    body: fun -> $O with [core/Ui, ...$Rest]
 -> O with [core/Ui, ...Rest].
     core/flow desc_in body
 
@@ -151,7 +151,7 @@ public button = fun
         .selected = desc.selected
         .disabled = desc.disabled
         .cursor = if desc.disabled. .not_allowed else .pointer
-    }. fun ().
+    } fun.
         core/text text { .wrap = false }
 
     when not desc.disabled and inter.focused.
@@ -272,12 +272,12 @@ public checkbox = fun
             .justify = .center
             .align_items = .center
             .selected = is_checked
-        }. fun ().
+        } fun.
             when is_checked.
                 core/box {
                     .sizing = core/fixed2 8.0 8.0
                     .style = { .bg = core/hex 0xFFFFFF, .corner_radii = core/radiiAll 2.0 }
-                }. fun (). ()
+                } fun. ()
         when text.len > 0.
             core/text text { .wrap = false }
 
@@ -324,11 +324,11 @@ public toggle = fun
             .justify = if is_on. .end else .start
             .align_items = .center
             .selected = is_on
-        }. fun ().
+        } fun.
             core/box {
                 .sizing = core/fixed2 14.0 14.0
                 .style = { .bg = core/hex 0xFFFFFF, .corner_radii = core/radiiAll 999.0 }
-            }. fun (). ()
+            } fun. ()
         when text.len > 0.
             core/text text { .wrap = false }
 
@@ -375,12 +375,12 @@ public radio = fun
             .justify = .center
             .align_items = .center
             .selected = is_sel
-        }. fun ().
+        } fun.
             when is_sel.
                 core/box {
                     .sizing = core/fixed2 8.0 8.0
                     .style = { .bg = core/hex 0xFFFFFF, .corner_radii = core/radiiAll 999.0 }
-                }. fun (). ()
+                } fun. ()
         when text.len > 0.
             core/text text { .wrap = false }
 
@@ -447,11 +447,11 @@ public slider = fun
             .layout = .row
             .align_items = .center
             .clip = { .clip_x = true, .clip_y = true }
-        }. fun ().
+        } fun.
             core/box {
                 .class = core/class_progress_fill
                 .sizing = core/sizing (core/percent norm_val) (core/grow ())
-            }. fun (). ()
+            } fun. ()
 
         ;; Position thumb along the track; clip to enclosing container while keeping thumb within bounds.
         thumb_sz: F32 = 14.0
@@ -474,7 +474,7 @@ public slider = fun
                 .clip_to = .attached_parent
                 .z_index = 1
             }
-        }. fun (). ()
+        } fun. ()
 
     changed = local false
     unless desc.disabled or degenerate.
@@ -545,12 +545,12 @@ public progressBar = fun
         .sizing = desc.sizing
         .layout = .row
         .clip = { .clip_x = true, .clip_y = true }
-    }. fun ().
+    } fun.
         core/box {
             .class = core/class_progress_fill
             .style = desc.fill_style
             .sizing = core/sizing (core/percent f) (core/grow ())
-        }. fun (). ()
+        } fun. ()
 
 ;;; Render a thin horizontal (`vertical = false`) or vertical (`vertical = true`) divider line.
 public divider = fun vertical: Bool -> () with [core/Ui].
@@ -559,4 +559,4 @@ public divider = fun vertical: Bool -> () with [core/Ui].
     core/box {
         .class = core/class_divider
         .sizing = sz
-    }. fun (). ()
+    } fun. ()

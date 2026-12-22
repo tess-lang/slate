@@ -9,7 +9,7 @@ default_font = ~/font/default_font
 
 private test_heap = shared (array 524288 U8) undefined
 
-private withHeap = fun body: fun () -> () with [
+private withHeap = fun body: fun -> () with [
     /mem/Alloc 'Shared
     /mem/ReadWrite 'Shared
     /ctrl/Err
@@ -19,8 +19,8 @@ private withHeap = fun body: fun () -> () with [
         /testing/expect. fl.initSlice test_heap[0 ..< 524288]
         fl.run body
 
-test arabic_joining_masks = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test arabic_joining_masks = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         ;; "سلام" = Seen(D) + Lam(D) + Alef(R) + Meem(D):
         ;; Seen -> init, Lam -> medi, Alef -> fina, Meem -> isol!
         sb = local (buf/ShapeBuffer 'Shared).init .rtl
@@ -43,15 +43,15 @@ test arabic_joining_masks = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err
         /testing/expect. sl2[0].mask band arabic/mask_init != 0
         /testing/expect. sl2[2].mask band arabic/mask_fina != 0
 
-test text_shaper_effect_with_registry = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test text_shaper_effect_with_registry = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         st = local (default_font/DefaultFontStorage 'Shared).build ()
         defer st.deinit ()
         reg = local (shaper/FontRegistry 'Shared 'Shared).empty
         defer reg.deinit ()
         fid = reg.registerBaked (st.asBakedFont ())
 
-        reg.run. fun ().
+        reg.run fun.
             m = types/TextShaper.fontMetrics fid 16.0
             /testing/expect. m.ascent == 14.0
             out = local (/mem/ArrayList 'Shared types/ShapedGlyph).empty
@@ -69,11 +69,11 @@ test text_shaper_effect_with_registry = fun () -> () with [/mem/ReadWrite 'Share
             types/shapeRunInto { .font_id = missing_id, .font_size = 16.0 } "Hi" 0 @out
             /testing/expectEqual (USize 2) (out.len ())
 
-test vietnamese_multi_mark_nfc_recomposition = fun () -> () with [
+test vietnamese_multi_mark_nfc_recomposition = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         ;; `a` + dot below (U+0323, CCC=220) + circumflex (U+0302, CCC=230):
         ;; `a + U+0323` -> `ạ` (U+1EA1) and `ạ + U+0302` -> `ậ` (U+1EAD) when the font supports U+1EAD!
         sans = local ~/font/bundled/parseSansRegular () orelse /ctrl/fail 'InvalidFont "bundled sans"
@@ -101,11 +101,11 @@ private makeSingleGlyphBaked = fun
         .pixels = pixels
     }
 
-test font_fallback_cluster_atomic_han_unification_and_emoji_routing = fun () -> () with [
+test font_fallback_cluster_atomic_han_unification_and_emoji_routing = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         ;; Build 4 disjoint baked fonts: Latin (A, B, ' '), JP Han (U+76F4), SC Han (U+76F4),
         ;; Outline Symbol (U+2764), and Emoji (U+2764, U+1F680).
         px = local [U8 255] ** 64
@@ -192,7 +192,7 @@ test font_fallback_cluster_atomic_han_unification_and_emoji_routing = fun () -> 
         ;; Single-line BiDi editor layout splits mixed Latin+Emoji into distinct VisualRuns with each FontId.
         line = local (~/core/SingleLineLayout 'Shared).empty
         defer line.deinit ()
-        reg.run. fun ().
+        reg.run fun.
             ~/core/inline/layoutSingleLine mixed ~/core/TextStyle{ .font_id = f_lat, .font_size = 16.0 } .ltr @line
         rsl = line.runs.slice ()
         /testing/expectEqual (USize 3) rsl.len

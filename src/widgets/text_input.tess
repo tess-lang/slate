@@ -495,7 +495,7 @@ public textInput = fun
                 .clip_to = .attached_parent
                 .z_index = 1
             }
-        }. fun (). ()
+        } fun. ()
         si <- si + 1
 
     ;; Emit text content (or password mask / placeholder) aligned identically to caret and hit-testing.
@@ -504,9 +504,9 @@ public textInput = fun
         .layout = .row_ltr
         .justify = if align_right. .end else .start
         .align_items = .center
-    }. fun ().
+    } fun.
         if disp_sl.len > 0.
-            core/withDirection dir_pref. fun ().
+            core/withDirection dir_pref fun.
                 core/text disp_sl { .wrap = false }
         else
             core/text desc.placeholder { .class = core/class_caption, .wrap = false }
@@ -528,7 +528,7 @@ public textInput = fun
                 .clip_to = .attached_parent
                 .z_index = 2
             }
-        }. fun (). ()
+        } fun. ()
 
     core/writeState TextInputState id st
 

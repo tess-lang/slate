@@ -56,7 +56,7 @@ public tooltip = fun
             .pointer_mode = .passthrough
             .collision = .flip_and_clamp
             .z_index = desc.z_index
-        }. fun ().
+        } fun.
             core/text text { .wrap = true }
     visible
 
@@ -97,7 +97,7 @@ public popover = fun
     anchor_id: core/ElementId
     open: ptr $Ro Bool
     desc: PopoverDesc
-    body: fun () -> $O with [core/Ui, ...$Rest]
+    body: fun -> $O with [core/Ui, ...$Rest]
 -> Bool with [core/Ui, /mem/ReadWrite Ro, ...Rest].
     pop_id = match desc.id_raw.
         val rid => rid
@@ -216,7 +216,7 @@ public dropdown = fun
         .focusable = true
         .disabled = desc.disabled
         .cursor = if desc.disabled. .not_allowed else .pointer
-    }. fun ().
+    } fun.
         core/text items[cur_sel] { .wrap = false }
         core/text "v" { .class = core/class_caption, .wrap = false }
 
@@ -347,7 +347,7 @@ public dropdown = fun
                         .focusable = true
                         .selected = is_hl
                         .cursor = .pointer
-                    }. fun ().
+                    } fun.
                         core/text items[idx] { .wrap = false }
                     when item_inter.clicked.
                         when idx != cur_sel.
@@ -400,7 +400,7 @@ private ModalState = struct {
 public modal = fun
     open: ptr $Ro Bool
     desc: ModalDesc
-    body: fun () -> $O with [core/Ui, ...$Rest]
+    body: fun -> $O with [core/Ui, ...$Rest]
 -> Bool with [core/Ui, /mem/ReadWrite Ro, ...Rest].
     modal_id = match desc.id_raw.
         val rid => rid

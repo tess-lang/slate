@@ -112,6 +112,7 @@ private runNativeDriver = fun
 private testConformance = fun ctx: ptr $R (/build/BuildCtx R) -> ()
     with (/build/NativeBuildEffects R).
         ctx.log "Running official Unicode 18.0.0 Bidi & LineBreak conformance suites"
+        ucd_gen/ensureConformanceFiles ctx
         cache_dir = local (/mem/ArrayList R U8).empty
         defer cache_dir.deinit ()
         cache_dir.appendSlice (ctx.cacheDir ())

@@ -73,6 +73,13 @@ jobs:
           tess build test-native
           tess build test-wasm
 
+      - name: Cache Unicode 18.0.0 conformance files (Linux x86_64)
+        if: matrix.target == 'linux-x86_64'
+        uses: actions/cache@v4
+        with:
+          path: slate/.tess-cache/ucd
+          key: slate-ucd-18.0.0
+
       - name: Unicode 18.0.0 conformance & HarfBuzz differential oracle (Linux x86_64)
         if: matrix.target == 'linux-x86_64'
         shell: bash

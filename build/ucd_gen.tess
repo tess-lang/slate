@@ -676,6 +676,23 @@ private lookupScriptByShort = fun
         i <- i + 1
     0
 
+;;; Ensure official Unicode 18.0.0 conformance test files are cached under `.tess-cache/ucd/18.0.0/`.
+public ensureConformanceFiles = fun ctx: ptr $R (/build/BuildCtx R) -> ()
+    with (/build/NativeBuildEffects R).
+        cache_dir = local (/mem/ArrayList R U8).empty
+        defer cache_dir.deinit ()
+        cache_dir.appendSlice (ctx.cacheDir ())
+        cache_dir.appendSlice "/ucd/"
+        cache_dir.appendSlice ucd_version
+        /fs/mkdir R (cache_dir.slice ())
+
+        p_bt = local ensureUcdFile ctx (cache_dir.slice ()) "BidiTest.txt" "BidiTest.txt"
+        defer p_bt.deinit ()
+        p_bct = local ensureUcdFile ctx (cache_dir.slice ()) "BidiCharacterTest.txt" "BidiCharacterTest.txt"
+        defer p_bct.deinit ()
+        p_lbt = local ensureUcdFile ctx (cache_dir.slice ()) "auxiliary/LineBreakTest.txt" "LineBreakTest.txt"
+        defer p_lbt.deinit ()
+
 ;;; Download missing Unicode 18.0.0 UCD files and regenerate `src/text/ucd_data/*.bin`.
 public generateSlateUcd = fun ctx: ptr $R (/build/BuildCtx R) -> ()
     with (/build/NativeBuildEffects R).

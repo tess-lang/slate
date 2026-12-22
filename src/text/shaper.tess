@@ -1,11 +1,14 @@
-;;; Unified pure-Tess OpenType shaping pipeline, `FontRegistry`, and `effect TextShaper`
-;;; handler (`~/text/shaper`).
+;;; Unified pure-Tess OpenType shaping pipeline, `FontRegistry`, font fallback chains,
+;;; color glyph atlas rasterization, and `effect TextShaper` handler.
 
 types = ~/text/types
+ucd = ~/text/ucd
 script_mod = ~/text/script
 ttf = ~/font/ttf
 baked = ~/font/baked
 raster = ~/font/raster
+cbdt = ~/font/cbdt
+colr = ~/font/colr
 atlas_mod = ~/font/atlas
 ot = ~/text/ot_tables
 buf = ~/text/buffer
@@ -286,18 +289,321 @@ public ResolvedAtlasGlyph = struct {
     .px_scale: F32 = 1.0
 }
 
-;;; Registered font entry storing either a borrowed TrueType/OpenType face or baked bitmap/SDF font.
+;;; Per-font fallback classification metadata stored alongside registered faces.
+public FontEntryMeta = struct {
+    ;;; `true` when this face is a color or emoji presentation font (auto-detected from `COLR`/`CBDT`).
+    .is_emoji: Bool = false
+    ;;; Optional OpenType language affinity (for example `JAN `, `ZHS `, `ZHT `, `ZHH `, `KOR `).
+    .language: types/OtTag = types/OtTag.none
+}
+
+private PerFontFallbackLink = struct {
+    .primary: types/FontId = types/FontId.default
+    .fallback: types/FontId = types/FontId.default
+}
+
+private ScriptFallbackLink = struct {
+    .script: types/Script = types/Script.unknown
+    .fallback: types/FontId = types/FontId.default
+}
+
+private LangFallbackLink = struct {
+    .language: types/OtTag = types/OtTag.none
+    .fallback: types/FontId = types/FontId.default
+}
+
+private isRegionalIndicator = fun cp: U32 -> Bool.
+    cp >= 0x1F1E6 and cp <= 0x1F1FF
+
+private isSkinToneModifier = fun cp: U32 -> Bool.
+    cp >= 0x1F3FB and cp <= 0x1F3FF
+
+private isEmojiTagChar = fun cp: U32 -> Bool.
+    cp >= 0xE0020 and cp <= 0xE007F
+
+;;; Return `true` when `cp` defaults to emoji presentation (UTS #51 `Emoji_Presentation = Yes`).
+private isDefaultEmojiPresentation = fun cp: U32 -> Bool.
+    when cp >= 0x1F000. return ucd/isExtendedPictographic cp
+    when cp == 0x231A or cp == 0x231B. return true
+    when cp >= 0x23E9 and cp <= 0x23EC. return true
+    when cp == 0x23F0 or cp == 0x23F3. return true
+    when cp == 0x25FD or cp == 0x25FE. return true
+    when cp == 0x2614 or cp == 0x2615. return true
+    when cp >= 0x2648 and cp <= 0x2653. return true
+    when cp == 0x267F or cp == 0x2693 or cp == 0x26A1. return true
+    when cp == 0x26AA or cp == 0x26AB or cp == 0x26BD or cp == 0x26BE. return true
+    when cp == 0x26C4 or cp == 0x26C5 or cp == 0x26CE or cp == 0x26D4. return true
+    when cp == 0x26EA or cp == 0x26F2 or cp == 0x26F3 or cp == 0x26F5. return true
+    when cp == 0x26FA or cp == 0x26FD or cp == 0x2705. return true
+    when cp == 0x270A or cp == 0x270B or cp == 0x2728. return true
+    when cp == 0x274C or cp == 0x274E. return true
+    when cp >= 0x2753 and cp <= 0x2755. return true
+    when cp == 0x2757. return true
+    when cp >= 0x2795 and cp <= 0x2797. return true
+    when cp == 0x27B0 or cp == 0x27BF. return true
+    when cp == 0x2B1B or cp == 0x2B1C or cp == 0x2B50 or cp == 0x2B55. return true
+    false
+
+private FontCluster = struct {
+    .start: USize = 0
+    .end: USize = 0
+    .has_fe0e: Bool = false
+    .has_fe0f: Bool = false
+    .has_emoji: Bool = false
+    .is_ignorable_or_space: Bool = false
+}
+
+;;; Scan one cluster-atomic fallback unit (base + marks + variation selectors + skin-tone + RI pairs + ZWJ chains).
+private nextFontCluster = fun text: ptr $Rt slice U8, start: USize -> FontCluster
+    with [/mem/Read Rt].
+        when start >= text.len. return FontCluster{ .start = start, .end = start }
+        d0 = match /unicode/decodeUtf8 text start.
+            val dec => dec
+            null => return FontCluster{ .start = start, .end = start + 1 }
+        cp0 = d0.cp
+        pos = local start + USize d0.len
+        has_fe0e = local cp0 == 0xFE0E
+        has_fe0f = local cp0 == 0xFE0F
+        has_emoji = local isDefaultEmojiPresentation cp0
+
+        ;; Pair Regional Indicator flags (e.g. U+1F1FA U+1F1F8) into a single cluster.
+        when isRegionalIndicator cp0 and pos < text.len.
+            when /unicode/decodeUtf8 text pos is val d1, isRegionalIndicator d1.cp.
+                pos <- pos + USize d1.len
+                has_emoji <- true
+
+        while pos < text.len.
+            d = /unicode/decodeUtf8 text pos orelse break
+            cp = d.cp
+            if cp == 0xFE0E.
+                has_fe0e <- true
+                pos <- pos + USize d.len
+            else if cp == 0xFE0F.
+                has_fe0f <- true
+                pos <- pos + USize d.len
+            else if norm/isVariationSelector cp.
+                pos <- pos + USize d.len
+            else if isSkinToneModifier cp or cp == 0x20E3 or isEmojiTagChar cp.
+                has_emoji <- true
+                pos <- pos + USize d.len
+            else if /unicode/combiningClass cp > 0.
+                pos <- pos + USize d.len
+            else if cp == 0x200D.
+                pos <- pos + USize d.len
+                when pos < text.len.
+                    when /unicode/decodeUtf8 text pos is val d_next.
+                        pos <- pos + USize d_next.len
+                        when isDefaultEmojiPresentation d_next.cp or ucd/isExtendedPictographic d_next.cp.
+                            has_emoji <- true
+            else
+                break
+
+        single_cp = pos == start + USize d0.len
+        is_ign_or_sp = single_cp and (cp0 <= 0x20 or cp0 == 0x7F or norm/isDefaultIgnorableForHide cp0)
+        FontCluster{
+            .start = start
+            .end = pos
+            .has_fe0e = has_fe0e
+            .has_fe0f = has_fe0f
+            .has_emoji = has_emoji
+            .is_ignorable_or_space = is_ign_or_sp
+        }
+
+;;; Return `true` when `face` covers every non-ignorable codepoint (and any UVS pair) in `text[cl.start ..< cl.end]`.
+private faceCoversCluster = fun
+    face: ptr $Rf (ttf/FontFace $Rface)
+    text: ptr $Rt slice U8
+    cl: FontCluster
+-> Bool with [/mem/Read Rf, /mem/Read Rface, /mem/Read Rt].
+    pos = local cl.start
+    while pos < cl.end.
+        d = match /unicode/decodeUtf8 text pos.
+            val dec => dec
+            null => do
+                pos <- pos + 1
+                continue
+        cp = d.cp
+        pos <- pos + USize d.len
+        when norm/isDefaultIgnorableForHide cp. continue
+
+        ;; Check for an immediately following Unicode Variation Selector.
+        when pos < cl.end.
+            when /unicode/decodeUtf8 text pos is val dv, norm/isVariationSelector dv.cp.
+                when face.variationGlyphIndex cp dv.cp is val vgid, vgid != 0.
+                    pos <- pos + USize dv.len
+                    continue
+                when dv.cp == 0xFE0E or dv.cp == 0xFE0F.
+                    pos <- pos + USize dv.len
+
+        when face.glyphIndex cp == 0. return false
+    true
+
+;;; Return `true` when baked font `bf` covers every non-ignorable codepoint in `text[cl.start ..< cl.end]`.
+private bakedCoversCluster = fun
+    bf: ptr $Rb (baked/BakedFont $Rface)
+    text: ptr $Rt slice U8
+    cl: FontCluster
+-> Bool with [/mem/Read Rb, /mem/Read Rface, /mem/Read Rt].
+    pos = local cl.start
+    while pos < cl.end.
+        d = match /unicode/decodeUtf8 text pos.
+            val dec => dec
+            null => do
+                pos <- pos + 1
+                continue
+        cp = d.cp
+        pos <- pos + USize d.len
+        when norm/isDefaultIgnorableForHide cp. continue
+        when bf.lookupGlyph cp == null. return false
+    true
+
+;;; Rasterize or look up one TTF/OTF glyph (routing `COLR` / `CBDT` into `rgba_atlas` and outlines into `r8_atlas`).
+private ensureTtfGlyphInAtlases = fun
+    R: Region
+    face: ptr $Rf (ttf/FontFace $Rface)
+    r8_atlas: ptr $Ra1 (atlas_mod/GlyphAtlas R)
+    rgba_atlas: ptr $Ra2 (atlas_mod/GlyphAtlas R)
+    eff_fid: U32
+    glyph_id: U32
+    font_size: F32
+    sf: F32
+    sub_b: U8
+    fg_color: array 4 F32
+-> opt ResolvedAtlasGlyph with [
+    /mem/Read Rf
+    /mem/Read Rface
+    /mem/ReadWrite Ra1
+    /mem/ReadWrite Ra2
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    px_q4_f = /math/clamp (/math/round (font_size * sf * 4.0)) 4.0 4096.0
+    px_q4 = /instr/floatToIntSat U16 px_q4_f
+    target_px = /refl/convert F32 px_q4 * 0.25
+
+    has_colr = match face.colrSlice ().
+        val c => colr/hasColrGlyph c glyph_id
+        null => false
+    has_cbdt = not has_colr and match face.cblcSlice ().
+        val c => cbdt/hasCbdtGlyph c glyph_id
+        null => false
+
+    when has_colr or has_cbdt.
+        color_sub = if has_colr. sub_b else U8 0
+        key = atlas_mod/GlyphKey{
+            .font_id = eff_fid
+            .glyph_id = glyph_id
+            .px_size_q4 = px_q4
+            .subpixel_bin = color_sub
+        }
+        entry = match rgba_atlas.get key.
+            val e => e
+            null => do
+                cg_opt = if has_colr.
+                    colr/rasterizeColrGlyph R face glyph_id target_px (/refl/convert F32 color_sub * 0.25) fg_color
+                else
+                    match face.cblcSlice ().
+                        val cblc_sl => match face.cbdtSlice ().
+                            val cbdt_sl => cbdt/rasterizeCbdtGlyph R cblc_sl cbdt_sl glyph_id target_px
+                            null => null
+                        null => null
+                match cg_opt.
+                    val cgv => do
+                        cgl = local cgv
+                        defer cgl.deinit ()
+                        rgba_atlas.insertColorBitmap key cgl.width cgl.height cgl.bearing_x cgl.bearing_y (cgl.pixels.slice ()) orelse return null
+                    null => do
+                        empty_px = /mem/emptySlice 'Constant U8
+                        rgba_atlas.insertColorBitmap key 0 0 0 0 empty_px orelse return null
+        return ResolvedAtlasGlyph{
+            .entry = entry
+            .uv = rgba_atlas.uvRect entry
+            .px_scale = 1.0 / sf
+        }
+
+    key = atlas_mod/GlyphKey{
+        .font_id = eff_fid
+        .glyph_id = glyph_id
+        .px_size_q4 = px_q4
+        .subpixel_bin = sub_b
+    }
+    entry = match r8_atlas.get key.
+        val e => e
+        null => do
+            sub_x = /refl/convert F32 sub_b * 0.25
+            rg = local raster/rasterizeGlyph R face glyph_id target_px sub_x
+            defer rg.deinit ()
+            r8_atlas.insertGlyph key @rg orelse return null
+    ResolvedAtlasGlyph{
+        .entry = entry
+        .uv = r8_atlas.uvRect entry
+        .px_scale = 1.0 / sf
+    }
+
+;;; Rasterize or look up one monochrome TTF/OTF glyph into `atlas`.
+private ensureTtfGlyphInR8 = fun
+    R: Region
+    face: ptr $Rf (ttf/FontFace $Rface)
+    atlas: ptr $Ra (atlas_mod/GlyphAtlas R)
+    eff_fid: U32
+    glyph_id: U32
+    font_size: F32
+    sf: F32
+    sub_b: U8
+-> opt ResolvedAtlasGlyph with [
+    /mem/Read Rf
+    /mem/Read Rface
+    /mem/ReadWrite Ra
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    px_q4_f = /math/clamp (/math/round (font_size * sf * 4.0)) 4.0 4096.0
+    px_q4 = /instr/floatToIntSat U16 px_q4_f
+    key = atlas_mod/GlyphKey{
+        .font_id = eff_fid
+        .glyph_id = glyph_id
+        .px_size_q4 = px_q4
+        .subpixel_bin = sub_b
+    }
+    entry = match atlas.get key.
+        val e => e
+        null => do
+            sub_x = /refl/convert F32 sub_b * 0.25
+            rg = local raster/rasterizeGlyph R face glyph_id (/refl/convert F32 px_q4 * 0.25) sub_x
+            defer rg.deinit ()
+            atlas.insertGlyph key @rg orelse return null
+    ResolvedAtlasGlyph{
+        .entry = entry
+        .uv = atlas.uvRect entry
+        .px_scale = 1.0 / sf
+    }
+
+;;; Registered font entry storing a runtime TTF/OTF face, zero-copy embedded face, or baked atlas.
 public RegisteredFont = fun Rsrc: Region -> Type. union [/attr/tagged] {
-    ;;; TrueType / OpenType font face.
+    ;;; Borrowed runtime TrueType / OpenType font face.
     .ttf: ttf/FontFace Rsrc
+    ;;; Zero-copy compile-time embedded TrueType / OpenType font face.
+    .ttf_const: ttf/FontFace 'Constant
     ;;; Baked bitmap or SDF font atlas.
     .baked: baked/BakedFont Rsrc
 }
 
-;;; Registry mapping `FontId` handles to loaded font faces and discharging `effect TextShaper`.
+;;; Registry mapping `FontId` handles to loaded font faces, fallback chains, and `effect TextShaper`.
 public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
     ;;; Registered fonts indexed by `FontId.raw ()`.
     .fonts: /mem/ArrayList R (RegisteredFont Rsrc) = (/mem/ArrayList R (RegisteredFont Rsrc)).empty
+    ;;; Per-font fallback classification metadata parallel to `fonts`.
+    .metas: /mem/ArrayList R FontEntryMeta = (/mem/ArrayList R FontEntryMeta).empty
+    ;;; Explicit per-primary fallback links tried before global fallbacks.
+    .per_font_fallbacks: /mem/ArrayList R PerFontFallbackLink = (/mem/ArrayList R PerFontFallbackLink).empty
+    ;;; Script-specific fallback links (for example `.arabic`, `.devanagari`, `.han`).
+    .script_fallbacks: /mem/ArrayList R ScriptFallbackLink = (/mem/ArrayList R ScriptFallbackLink).empty
+    ;;; Language-specific fallback links (used for Han Unification `JAN `/`ZHS `/`ZHT `/`ZHH `/`KOR `).
+    .lang_fallbacks: /mem/ArrayList R LangFallbackLink = (/mem/ArrayList R LangFallbackLink).empty
+    ;;; Global fallback fonts tried in registration order after script and per-font lists.
+    .global_fallbacks: /mem/ArrayList R types/FontId = (/mem/ArrayList R types/FontId).empty
 } with
     ;;; Empty font registry.
     empty = Self{}
@@ -305,12 +611,34 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
     ;;; Release registry table memory (does not free borrowed font bytes in `Rsrc`).
     deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
         self.fonts.deinit ()
+        self.metas.deinit ()
+        self.per_font_fallbacks.deinit ()
+        self.script_fallbacks.deinit ()
+        self.lang_fallbacks.deinit ()
+        self.global_fallbacks.deinit ()
+
+    ;;; Return the number of registered font faces.
+    fontCount = fun self: ptr $Rs Self -> USize with [/mem/Read Rs, /mem/Read R].
+        self.fonts.len ()
 
     ;;; Register a parsed TrueType/OpenType `FontFace` and return its assigned `FontId`.
     registerTtf = fun self: ptr $Rs Self, face: ttf/FontFace Rsrc -> types/FontId
         with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            lf = local face
+            is_col = lf.isColorFont ()
             id = types/FontId (/instr/castWrap U32 (self.fonts.len ()))
-            self.fonts.append (RegisteredFont Rsrc){ .ttf = face }
+            self.fonts.append (RegisteredFont Rsrc){ .ttf = lf }
+            self.metas.append FontEntryMeta{ .is_emoji = is_col }
+            id
+
+    ;;; Register a zero-copy `'Constant` TrueType/OpenType `FontFace` and return its assigned `FontId`.
+    registerStaticTtf = fun self: ptr $Rs Self, face: ttf/FontFace 'Constant -> types/FontId
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            lf = local face
+            is_col = lf.isColorFont ()
+            id = types/FontId (/instr/castWrap U32 (self.fonts.len ()))
+            self.fonts.append (RegisteredFont Rsrc){ .ttf_const = lf }
+            self.metas.append FontEntryMeta{ .is_emoji = is_col }
             id
 
     ;;; Register a `BakedFont` and return its assigned `FontId`.
@@ -318,7 +646,57 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
         with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             id = types/FontId (/instr/castWrap U32 (self.fonts.len ()))
             self.fonts.append (RegisteredFont Rsrc){ .baked = bf }
+            self.metas.append FontEntryMeta{}
             id
+
+    ;;; Update fallback classification metadata (`is_emoji`, `language`) for `font_id`.
+    setFontMeta = fun self: ptr $Rs Self, font_id: types/FontId, meta: FontEntryMeta -> ()
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R].
+            idx = USize (font_id.raw ())
+            when idx < self.metas.len ().
+                (self.metas.slice ())[idx] <- meta
+
+    ;;; Append a per-font fallback `fallback` tried when `primary` lacks coverage for a cluster.
+    addFallback = fun self: ptr $Rs Self, primary: types/FontId, fallback: types/FontId -> ()
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            when primary == fallback. return
+            sl = self.per_font_fallbacks.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].primary == primary and sl[i].fallback == fallback. return
+                i <- i + 1
+            self.per_font_fallbacks.append PerFontFallbackLink{ .primary = primary, .fallback = fallback }
+
+    ;;; Register `fallback` for Unicode `script` (for example `Script.arabic` or `Script.han`).
+    addScriptFallback = fun self: ptr $Rs Self, script: types/Script, fallback: types/FontId -> ()
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            sl = self.script_fallbacks.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].script == script and sl[i].fallback == fallback. return
+                i <- i + 1
+            self.script_fallbacks.append ScriptFallbackLink{ .script = script, .fallback = fallback }
+
+    ;;; Register `fallback` for OpenType language tag `language` (for example `JAN `, `ZHS `, `ZHT `, `ZHH `, `KOR `).
+    addLanguageFallback = fun self: ptr $Rs Self, language: types/OtTag, fallback: types/FontId -> ()
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            when language == types/OtTag.none. return
+            sl = self.lang_fallbacks.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].language == language and sl[i].fallback == fallback. return
+                i <- i + 1
+            self.lang_fallbacks.append LangFallbackLink{ .language = language, .fallback = fallback }
+
+    ;;; Append `fallback` to the global fallback chain tried across all primary fonts.
+    addGlobalFallback = fun self: ptr $Rs Self, fallback: types/FontId -> ()
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            sl = self.global_fallbacks.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i] == fallback. return
+                i <- i + 1
+            self.global_fallbacks.append fallback
 
     ;;; Resolve an index in `fonts`, falling back cleanly to `FontId.default` (`0`) if out of range.
     private resolveFontIndex = fun self: ptr $Rs Self, font_id: types/FontId -> opt USize
@@ -328,6 +706,165 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
             idx = USize (font_id.raw ())
             if idx < n. idx else USize 0
 
+    ;;; Return `true` when registered font `idx` covers all non-ignorable codepoints in `cl`.
+    private fontCoversCluster = fun
+        self: ptr $Rs Self
+        idx: USize
+        text: ptr $Rt slice U8
+        cl: FontCluster
+    -> Bool with [/mem/Read Rs, /mem/Read R, /mem/Read Rsrc, /mem/Read Rt].
+        sl = self.fonts.slice ()
+        when idx >= sl.len. return false
+        match sl[idx].
+            .ttf f => do
+                lf = local f
+                faceCoversCluster @lf text cl
+            .ttf_const f => do
+                lf = local f
+                faceCoversCluster @lf text cl
+            .baked b => do
+                lb = local b
+                bakedCoversCluster @lb text cl
+
+    ;;; Return `true` when candidate `idx` matches emoji/text presentation preference and covers `cl`.
+    private candidateMatches = fun
+        self: ptr $Rs Self
+        idx: USize
+        text: ptr $Rt slice U8
+        cl: FontCluster
+        want_emoji: Bool
+        strict_pass: Bool
+    -> Bool with [/mem/Read Rs, /mem/Read R, /mem/Read Rsrc, /mem/Read Rt].
+        when idx >= self.fonts.len (). return false
+        when strict_pass.
+            is_em = if idx < self.metas.len (). (self.metas.slice ())[idx].is_emoji else false
+            when want_emoji and not is_em. return false
+            when not want_emoji and is_em. return false
+        self.fontCoversCluster idx text cl
+
+    ;;; Choose the best registered `FontId` for one cluster `cl`, returning `primary_font` if none match.
+    private chooseFontForCluster = fun
+        self: ptr $Rs Self
+        primary_font: types/FontId
+        primary_idx: USize
+        script: types/Script
+        language: types/OtTag
+        text: ptr $Rt slice U8
+        cl: FontCluster
+    -> types/FontId with [/mem/Read Rs, /mem/Read R, /mem/Read Rsrc, /mem/Read Rt].
+        want_emoji = not cl.has_fe0e and (cl.has_fe0f or cl.has_emoji)
+        han_lang_first = script == types/Script.han and language != types/OtTag.none
+        primary_matches_lang = primary_idx < self.metas.len () and (self.metas.slice ())[primary_idx].language == language
+
+        pass = local U8 0
+        while pass < 2.
+            strict = pass == 0
+
+            ;; For Han Unification with an explicit language tag, honor language-specific CJK faces first
+            ;; unless the caller's primary font already carries that exact language affinity.
+            when han_lang_first and not primary_matches_lang.
+                lsl = self.lang_fallbacks.slice ()
+                li = local USize 0
+                while li < lsl.len.
+                    when lsl[li].language == language.
+                        cidx = USize (lsl[li].fallback.raw ())
+                        when self.candidateMatches cidx text cl want_emoji strict.
+                            return lsl[li].fallback
+                    li <- li + 1
+
+            ;; Primary font check (skipped on strict pass if emoji presentation is requested and primary is non-emoji).
+            when self.candidateMatches primary_idx text cl want_emoji strict.
+                return types/FontId (/instr/castWrap U32 primary_idx)
+
+            ;; Language fallback chain.
+            when language != types/OtTag.none.
+                lsl = self.lang_fallbacks.slice ()
+                li = local USize 0
+                while li < lsl.len.
+                    when lsl[li].language == language.
+                        cidx = USize (lsl[li].fallback.raw ())
+                        when self.candidateMatches cidx text cl want_emoji strict.
+                            return lsl[li].fallback
+                    li <- li + 1
+
+            ;; Script fallback chain.
+            ssl = self.script_fallbacks.slice ()
+            si = local USize 0
+            while si < ssl.len.
+                when ssl[si].script == script.
+                    cidx = USize (ssl[si].fallback.raw ())
+                    when self.candidateMatches cidx text cl want_emoji strict.
+                        return ssl[si].fallback
+                si <- si + 1
+
+            ;; Per-font fallback chain.
+            psl = self.per_font_fallbacks.slice ()
+            pi = local USize 0
+            while pi < psl.len.
+                when psl[pi].primary == primary_font.
+                    cidx = USize (psl[pi].fallback.raw ())
+                    when self.candidateMatches cidx text cl want_emoji strict.
+                        return psl[pi].fallback
+                pi <- pi + 1
+
+            ;; Global fallback chain.
+            gsl = self.global_fallbacks.slice ()
+            gi = local USize 0
+            while gi < gsl.len.
+                cidx = USize (gsl[gi].raw ())
+                when self.candidateMatches cidx text cl want_emoji strict.
+                    return gsl[gi]
+                gi <- gi + 1
+
+            pass <- pass + 1
+
+        primary_font
+
+    ;;; Resolve the maximal cluster-atomic prefix of `text` handled by one concrete `FontId`.
+    resolveFontRun = fun
+        self: ptr $Rs Self
+        primary_font: types/FontId
+        script: types/Script
+        language: types/OtTag
+        text: ptr $Rt slice U8
+    -> types/FontRunSpan with [/mem/Read Rs, /mem/Read R, /mem/Read Rsrc, /mem/Read Rt].
+        when text.len == 0.
+            return types/FontRunSpan{ .font_id = primary_font, .byte_len = 0 }
+        when self.fonts.len () <= 1.
+            return types/FontRunSpan{
+                .font_id = primary_font
+                .byte_len = /instr/castWrap U32 text.len
+            }
+        primary_idx = self.resolveFontIndex primary_font orelse
+            return types/FontRunSpan{ .font_id = primary_font, .byte_len = /instr/castWrap U32 text.len }
+        eff_primary = types/FontId (/instr/castWrap U32 primary_idx)
+
+        cl0 = nextFontCluster text 0
+        active_font = if cl0.is_ignorable_or_space.
+            eff_primary
+        else
+            self.chooseFontForCluster eff_primary primary_idx script language text cl0
+        active_idx = USize (active_font.raw ())
+        active_is_emoji = active_idx < self.metas.len () and (self.metas.slice ())[active_idx].is_emoji
+
+        pos = local cl0.end
+        while pos < text.len.
+            cl = nextFontCluster text pos
+            when cl.end <= pos. break
+            if cl.is_ignorable_or_space.
+                ;; Do not let emoji fonts swallow trailing ASCII spaces (preserve normal UI space advance).
+                when active_is_emoji. break
+                pos <- cl.end
+            else
+                fid = self.chooseFontForCluster eff_primary primary_idx script language text cl
+                when fid != active_font. break
+                pos <- cl.end
+
+        types/FontRunSpan{
+            .font_id = active_font
+            .byte_len = /instr/castWrap U32 pos
+        }
+
     ;;; Query scaled `FontMetrics` for `(font_id, font_size)`.
     metrics = fun self: ptr $Rs Self, font_id: types/FontId, font_size: F32 -> types/FontMetrics
         with [/mem/Read Rs, /mem/Read R].
@@ -335,6 +872,9 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
             sl = self.fonts.slice ()
             match sl[idx].
                 .ttf f => do
+                    lf = local f
+                    lf.metricsAt font_size
+                .ttf_const f => do
                     lf = local f
                     lf.metricsAt font_size
                 .baked b => do
@@ -350,6 +890,7 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
         sl = self.fonts.slice ()
         match sl[idx].
             .ttf _ => false
+            .ttf_const _ => false
             .baked _ => true
 
     ;;; Return `true` when `font_id` refers to a baked SDF font atlas.
@@ -361,7 +902,59 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
         sl = self.fonts.slice ()
         match sl[idx].
             .ttf _ => false
+            .ttf_const _ => false
             .baked b => b.is_sdf
+
+    ;;; Return `true` when `font_id` contains `COLR`/`CPAL` or `CBLC`/`CBDT` color glyph tables.
+    isColorFont = fun self: ptr $Rs Self, font_id: types/FontId -> Bool with [
+        /mem/Read Rs
+        /mem/Read R
+    ].
+        idx = self.resolveFontIndex font_id orelse return false
+        sl = self.fonts.slice ()
+        match sl[idx].
+            .ttf f => do
+                lf = local f
+                lf.isColorFont ()
+            .ttf_const f => do
+                lf = local f
+                lf.isColorFont ()
+            .baked _ => false
+
+    ;;; Look up or lazily rasterize `(font_id, glyph_id)` into either `r8_atlas` (monochrome/SDF)
+    ;;; or `rgba_atlas` (`COLR` v0/v1 and `CBDT`/`CBLC` premultiplied `RGBA8` color glyphs).
+    ensureGlyphInAtlasesSubpixel = fun
+        self: ptr $Rs Self
+        r8_atlas: ptr $Ra1 (atlas_mod/GlyphAtlas R)
+        rgba_atlas: ptr $Ra2 (atlas_mod/GlyphAtlas R)
+        font_id: types/FontId
+        glyph_id: U32
+        font_size: F32
+        scale_factor: F32
+        subpixel_bin: U8
+        fg_color: array 4 F32
+    -> opt ResolvedAtlasGlyph with [
+        /mem/Read Rs
+        /mem/ReadWrite Ra1
+        /mem/ReadWrite Ra2
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /mem/Read Rsrc
+        /ctrl/Err
+    ].
+        idx = self.resolveFontIndex font_id orelse return null
+        sl = self.fonts.slice ()
+        eff_fid = /instr/castWrap U32 idx
+        sf = if scale_factor > 0.0. scale_factor else 1.0
+        sub_b = subpixel_bin band 3
+        match sl[idx].
+            .ttf f => do
+                lf = local f
+                ensureTtfGlyphInAtlases R @lf r8_atlas rgba_atlas eff_fid glyph_id font_size sf sub_b fg_color
+            .ttf_const f => do
+                lf = local f
+                ensureTtfGlyphInAtlases R @lf r8_atlas rgba_atlas eff_fid glyph_id font_size sf sub_b fg_color
+            .baked _ => self.ensureGlyphInAtlasSubpixel r8_atlas font_id glyph_id font_size scale_factor subpixel_bin
 
     ;;; Look up or lazily rasterize/insert `(font_id, glyph_id)` into `atlas` with quarter-pixel
     ;;; horizontal `subpixel_bin` (`0..=3`), returning UVs and logical-pixel scale.
@@ -388,27 +981,11 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
         sub_b = subpixel_bin band 3
         match sl[idx].
             .ttf f => do
-                px_q4_f = /math/clamp (/math/round (font_size * sf * 4.0)) 4.0 4096.0
-                px_q4 = /instr/floatToIntSat U16 px_q4_f
-                key = atlas_mod/GlyphKey{
-                    .font_id = eff_fid
-                    .glyph_id = glyph_id
-                    .px_size_q4 = px_q4
-                    .subpixel_bin = sub_b
-                }
-                entry = match atlas.get key.
-                    val e => e
-                    null => do
-                        lf = local f
-                        sub_x = /refl/convert F32 sub_b * 0.25
-                        rg = local raster/rasterizeGlyph R @lf glyph_id (/refl/convert F32 px_q4 * 0.25) sub_x
-                        defer rg.deinit ()
-                        atlas.insertGlyph key @rg orelse return null
-                ResolvedAtlasGlyph{
-                    .entry = entry
-                    .uv = atlas.uvRect entry
-                    .px_scale = 1.0 / sf
-                }
+                lf = local f
+                ensureTtfGlyphInR8 R @lf atlas eff_fid glyph_id font_size sf sub_b
+            .ttf_const f => do
+                lf = local f
+                ensureTtfGlyphInR8 R @lf atlas eff_fid glyph_id font_size sf sub_b
             .baked b => do
                 px_scale = if b.base_size > 0.0. font_size / b.base_size else 1.0
                 key = atlas_mod/GlyphKey{
@@ -474,6 +1051,7 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
     -> O with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /mem/Read Rsrc, /ctrl/Err, ...Rest].
         do body () where
             types/TextShaper.fontMetrics fid fsz => self.metrics fid fsz
+            types/TextShaper.resolveFontRun fid sc lang text => self.resolveFontRun fid sc lang text
             types/TextShaper.shapeRun req text cluster_base out => do
                 idx = self.resolveFontIndex req.font_id orelse return 0
                 sl = self.fonts.slice ()
@@ -481,6 +1059,9 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
                 defer tmp.deinit ()
                 match sl[idx].
                     .ttf f => do
+                        lf = local f
+                        shapeFaceScaled R @lf req text cluster_base @tmp
+                    .ttf_const f => do
                         lf = local f
                         shapeFaceScaled R @lf req text cluster_base @tmp
                     .baked b => do

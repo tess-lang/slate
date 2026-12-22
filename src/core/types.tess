@@ -15,6 +15,10 @@ public FontId = text_types/FontId
 public FontMetrics = text_types/FontMetrics
 ;;; Re-exported 4-byte OpenType tag.
 public OtTag = text_types/OtTag
+;;; Re-exported 4-byte OpenType tag constructor.
+public otTag = text_types/otTag
+;;; Re-exported BCP-47 to OpenType language tag helper.
+public otLanguageFromBcp47 = text_types/otLanguageFromBcp47
 ;;; Re-exported Unicode script identifier.
 public Script = text_types/Script
 ;;; Re-exported shaped glyph safety flags.
@@ -23,6 +27,8 @@ public GlyphFlags = text_types/GlyphFlags
 public ShapedGlyph = text_types/ShapedGlyph
 ;;; Re-exported homogeneous shaping run request.
 public ShapeRunRequest = text_types/ShapeRunRequest
+;;; Re-exported resolved font-fallback run span.
+public FontRunSpan = text_types/FontRunSpan
 ;;; Re-exported pluggable text shaping effect.
 public TextShaper = text_types/TextShaper
 
@@ -997,6 +1003,8 @@ public SpanDesc = struct {
     .wrap: Bool = true
     ;;; Overflow wrapping fallback policy.
     .overflow_wrap: OverflowWrap = .normal
+    ;;; Optional explicit BiDi paragraph base direction for standalone text (`null` defaults to `.auto`).
+    .direction: opt Direction = null
     ;;; Explicit BiDi isolate/override wrapping inside `.inline_flow`.
     .bidi_mode: InlineBidiMode = .normal
     ;;; Mark this span as interactive (registers every visual fragment for hit-testing).

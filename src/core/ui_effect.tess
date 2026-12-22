@@ -77,6 +77,13 @@ public Ui = effect.
     writeStateRaw : fun id: t/ElementId, type_hash: U64, src: ptr $Rs slice U8 -> () with [/mem/Read Rs]
     ;;; Query scaled typographic vertical metrics for `(font_id, font_size)` via the active `TextShaper`.
     fontMetrics : fun font_id: t/FontId, font_size: F32 -> t/FontMetrics
+    ;;; Resolve the maximal cluster-atomic prefix of `text` handled by one concrete `FontId`.
+    resolveFontRun : fun
+        primary_font: t/FontId
+        script: t/Script
+        language: t/OtTag
+        text: ptr $Rt slice U8
+    -> t/FontRunSpan with [/mem/Read Rt]
     ;;; Shape `text` (whose byte offsets begin at `cluster_base`) into caller-owned `out` storage
     ;;; via the active `TextShaper`, returning the total glyph count produced.
     shapeRun : fun
@@ -498,6 +505,7 @@ public UiContext = fun R: Region -> Type. newtype struct {
 
             dir_pref = desc.direction orelse self.topDirection ()
             resolved_dir: t/ResolvedDirection = if dir_pref == .rtl. .rtl else .ltr
+            para_dir_pref: t/Direction = desc.direction orelse .auto
 
             is_floating = desc.floating != null
             parent_is_flow = not is_floating and (self.arena.nodes.slice ())[USize parent_idx].layout == .inline_flow
@@ -509,7 +517,8 @@ public UiContext = fun R: Region -> Type. newtype struct {
                 para_idx <- /instr/castWrap U32 (self.arena.inline_paras.len ())
                 self.arena.inline_paras.append arena_mod/InlineParagraph{
                     .owner_node = node_idx
-                    .dir_pref = dir_pref
+                    .layout_dir = resolved_dir
+                    .dir_pref = para_dir_pref
                     .resolved_dir = resolved_dir
                     .text_align = desc.text_align
                     .line_gap = desc.line_gap
@@ -675,12 +684,16 @@ public UiContext = fun R: Region -> Type. newtype struct {
         alloc = self.arena.allocNode ()
         node_idx = alloc.idx
         para_idx = /instr/castWrap U32 (self.arena.inline_paras.len ())
-        dir_pref = self.topDirection ()
-        resolved_dir: t/ResolvedDirection = if dir_pref == .rtl. .rtl else .ltr
+        inherited_dir = self.topDirection ()
+        layout_dir: t/ResolvedDirection = match desc.direction.
+            val d => if d == .rtl. .rtl else if d == .ltr. .ltr else if inherited_dir == .rtl. .rtl else .ltr
+            null => if inherited_dir == .rtl. .rtl else .ltr
+        para_dir_pref: t/Direction = desc.direction orelse .auto
         self.arena.inline_paras.append arena_mod/InlineParagraph{
             .owner_node = node_idx
-            .dir_pref = dir_pref
-            .resolved_dir = resolved_dir
+            .layout_dir = layout_dir
+            .dir_pref = para_dir_pref
+            .resolved_dir = layout_dir
             .text_align = desc.text_align
             .wrap = desc.wrap
             .overflow_wrap = desc.overflow_wrap
@@ -709,8 +722,8 @@ public UiContext = fun R: Region -> Type. newtype struct {
         nd.text_align <- desc.text_align
         nd.overflow_wrap <- desc.overflow_wrap
         nd.text_wrap <- desc.wrap
-        nd.direction <- resolved_dir
-        nd.dir_pref <- dir_pref
+        nd.direction <- layout_dir
+        nd.dir_pref <- para_dir_pref
         nd.interactive <- desc.interactive
         nd.focusable <- desc.focusable
         nd.cursor <- desc.cursor
@@ -879,6 +892,8 @@ public UiContext = fun R: Region -> Type. newtype struct {
             Ui.writeStateRaw id th src => self.store.writeSlotRaw id th src self.frame_index
             Ui.fontMetrics font_id font_size =>
                 t/TextShaper.fontMetrics font_id font_size
+            Ui.resolveFontRun primary_font script language text =>
+                t/TextShaper.resolveFontRun primary_font script language text
             Ui.shapeRun req text cluster_base out =>
                 t/TextShaper.shapeRun req text cluster_base out
 
@@ -1127,6 +1142,13 @@ public withTextStyle = fun
     defer Ui.popTextStyle ()
     body ()
 
+;;; Run `body` with an overridden OpenType language tag (such as `otTag "JAN "` or `otLanguageFromBcp47 "zh-Hans"`).
+public withLanguage = fun
+    language: t/OtTag
+    body: fun () -> $O with [Ui, ...$Rest]
+-> O with [Ui, ...Rest].
+    withTextStyle t/TextStylePatch{ .language = language } body
+
 ;;; Compile-time check ensuring persistent widget state slots only accept region-free POD value types.
 private isPodStateType = fun T: Type -> Bool.
     match /refl/typeInfo T.
@@ -1185,5 +1207,7 @@ public layoutSingleLineUi = fun
     where
         t/TextShaper.fontMetrics font_id font_size =>
             Ui.fontMetrics font_id font_size
+        t/TextShaper.resolveFontRun primary_font script language run_text =>
+            Ui.resolveFontRun primary_font script language run_text
         t/TextShaper.shapeRun req run_text cluster_base dst =>
             Ui.shapeRun req run_text cluster_base dst

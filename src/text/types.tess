@@ -517,6 +517,40 @@ public OtTag = newtype U32 with
 public otTag = fun s: ptr $R slice U8 -> OtTag with [/mem/Read R].
     OtTag.fromSlice s
 
+private asciiLower = fun b: U8 -> U8.
+    if b >= 'A' and b <= 'Z'. b + 32 else b
+
+private eqlAsciiNoCase = fun a: ptr $Ra slice U8, b: ptr 'Constant slice U8 -> Bool
+    with [/mem/Read Ra].
+        when a.len != b.len. return false
+        i = local USize 0
+        while i < a.len.
+            when asciiLower a[i] != asciiLower b[i]. return false
+            i <- i + 1
+        true
+
+;;; Map common BCP-47 language tags (such as `"ja"`, `"zh-Hans"`, `"zh-Hant"`, `"zh-HK"`, `"ko"`,
+;;; `"ar"`, `"he"`, `"hi"`, `"th"`, `"vi"`) to OpenType 4-byte language system tags (`locl` & Han routing).
+public otLanguageFromBcp47 = fun bcp47: ptr $R slice U8 -> OtTag with [/mem/Read R].
+    when eqlAsciiNoCase bcp47 "ja" or eqlAsciiNoCase bcp47 "ja-jp". return otTag "JAN "
+    when eqlAsciiNoCase bcp47 "zh-hans" or eqlAsciiNoCase bcp47 "zh-cn". return otTag "ZHS "
+    when eqlAsciiNoCase bcp47 "zh-sg" or eqlAsciiNoCase bcp47 "zh". return otTag "ZHS "
+    when eqlAsciiNoCase bcp47 "zh-hk" or eqlAsciiNoCase bcp47 "zh-mo". return otTag "ZHH "
+    when eqlAsciiNoCase bcp47 "zh-hant" or eqlAsciiNoCase bcp47 "zh-tw". return otTag "ZHT "
+    when eqlAsciiNoCase bcp47 "ko" or eqlAsciiNoCase bcp47 "ko-kr". return otTag "KOR "
+    when eqlAsciiNoCase bcp47 "ar". return otTag "ARA "
+    when eqlAsciiNoCase bcp47 "he" or eqlAsciiNoCase bcp47 "iw". return otTag "IWR "
+    when eqlAsciiNoCase bcp47 "hi". return otTag "HIN "
+    when eqlAsciiNoCase bcp47 "bn". return otTag "BEN "
+    when eqlAsciiNoCase bcp47 "ta". return otTag "TAM "
+    when eqlAsciiNoCase bcp47 "te". return otTag "TEL "
+    when eqlAsciiNoCase bcp47 "th". return otTag "THA "
+    when eqlAsciiNoCase bcp47 "vi". return otTag "VIT "
+    when eqlAsciiNoCase bcp47 "ru". return otTag "RUS "
+    when eqlAsciiNoCase bcp47 "el". return otTag "ELL "
+    when eqlAsciiNoCase bcp47 "en" or eqlAsciiNoCase bcp47 "en-us". return otTag "ENG "
+    OtTag.none
+
 ;;; User-specified OpenType feature override applied to a byte range of a shaping run.
 public OtFeature = struct {
     ;;; 4-byte OpenType feature tag (for example `liga`, `kern`, `smcp`).
@@ -608,10 +642,26 @@ public ShapeRunRequest = struct {
     .end_of_line: Bool = true
 }
 
+;;; Resolved homogeneous font-fallback run span covering a prefix of a script/BiDi run.
+public FontRunSpan = struct {
+    ;;; Resolved `FontId` selected to shape this prefix.
+    .font_id: FontId = FontId.default
+    ;;; Non-zero UTF-8 byte length covered by `font_id` (bounded by input `text.len`).
+    .byte_len: U32 = 0
+}
+
 ;;; Pluggable shaping provider decoupling Slate's layout core from font and OpenType internals.
 public TextShaper = effect.
     ;;; Query scaled typographic vertical metrics for `(font_id, font_size)`.
     fontMetrics : fun font_id: FontId, font_size: F32 -> FontMetrics
+    ;;; Resolve the maximal cluster-atomic prefix of `text` that should be shaped with a single
+    ;;; concrete `FontId` (walking primary, language, script, per-font, and global fallback chains).
+    resolveFontRun : fun
+        primary_font: FontId
+        script: Script
+        language: OtTag
+        text: ptr $Rt slice U8
+    -> FontRunSpan with [/mem/Read Rt]
     ;;; Shape `text` (whose byte offsets begin at `cluster_base`) into caller-owned `out` slice,
     ;;; returning the total glyph count produced (caller grows `out` and retries if return > `out.len`).
     shapeRun : fun

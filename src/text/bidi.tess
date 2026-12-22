@@ -117,12 +117,12 @@ private strongDirOf = fun bc: types/BidiClass -> types/BidiClass.
     else if bc == .r or bc == .en or bc == .an. .r
     else .on
 
-private firstStrongLevel = fun
+private firstStrongLevelOpt = fun
     classes: ptr $Rc slice types/BidiClass
     start: USize
     end: USize
     stop_on_pdi: Bool
--> U8 with [/mem/Read Rc].
+-> opt U8 with [/mem/Read Rc].
     depth = local USize 0
     i = local start
     while i < end.
@@ -133,12 +133,20 @@ private firstStrongLevel = fun
             if depth > 0.
                 depth <- depth - 1
             else when stop_on_pdi.
-                return 0
+                return null
         else when depth == 0.
             when c == .l. return 0
             when c == .r or c == .al. return 1
         i <- i + 1
-    0
+    null
+
+private firstStrongLevel = fun
+    classes: ptr $Rc slice types/BidiClass
+    start: USize
+    end: USize
+    stop_on_pdi: Bool
+-> U8 with [/mem/Read Rc].
+    firstStrongLevelOpt classes start end stop_on_pdi orelse 0
 
 private sortBracketPairs = fun buf: ptr $R slice BracketPair -> () with [/mem/ReadWrite R].
     n = buf.len
@@ -608,11 +616,13 @@ public resolveClasses = fun
 
     out
 
-;;; Decode UTF-8 paragraph `text` and resolve UAX #9 embedding levels across all codepoints.
-public resolveParagraph = fun
+;;; Decode UTF-8 paragraph `text` and resolve UAX #9 embedding levels across all codepoints,
+;;; falling back to `fallback_dir` when `base_dir == .auto` and `text` contains no strong characters.
+public resolveParagraphWithFallback = fun
     R: Region
     text: ptr $Rt slice U8
     base_dir: types/Direction
+    fallback_dir: types/ResolvedDirection
 -> BidiParagraph R with [/mem/Read Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     cps = local (/mem/ArrayList R U32).empty
     defer cps.deinit ()
@@ -635,11 +645,26 @@ public resolveParagraph = fun
                 pos <- pos + 1
     offsets.append text.len
 
-    para = local resolveClasses R (classes.slice ()) (cps.slice ()) base_dir
+    eff_dir: types/Direction = if base_dir == .auto.
+        match firstStrongLevelOpt (classes.slice ()) 0 (classes.len ()) false.
+            val lvl => if lvl band 1 == 0. .ltr else .rtl
+            null => if fallback_dir == .rtl. .rtl else .ltr
+    else
+        base_dir
+
+    para = local resolveClasses R (classes.slice ()) (cps.slice ()) eff_dir
     unwind defer para.deinit ()
     para.byte_offsets.ensureCapacity (offsets.len ())
     para.byte_offsets.appendSlice (offsets.slice ())
     para
+
+;;; Decode UTF-8 paragraph `text` and resolve UAX #9 embedding levels across all codepoints.
+public resolveParagraph = fun
+    R: Region
+    text: ptr $Rt slice U8
+    base_dir: types/Direction
+-> BidiParagraph R with [/mem/Read Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    resolveParagraphWithFallback R text base_dir .ltr
 
 ;;; Apply UAX #9 Rule L1 to `[line_start, line_end)`, writing line-adjusted levels into `out_levels`.
 public resolveLineLevels = fun

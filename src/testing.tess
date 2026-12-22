@@ -49,6 +49,8 @@ public MonospaceShaper = newtype struct {
     -> O with [/mem/ReadWrite Rs, ...Rest].
         do body () where
             t/TextShaper.fontMetrics _ fsz => self.metrics fsz
+            t/TextShaper.resolveFontRun fid _ _ text =>
+                t/FontRunSpan{ .font_id = fid, .byte_len = /instr/castWrap U32 text.len }
             t/TextShaper.shapeRun req text cluster_base out => do
                 self.shape_calls <- self.shape_calls + 1
                 scale = req.font_size / 16.0

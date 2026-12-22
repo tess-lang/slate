@@ -142,9 +142,10 @@ private formatGlyphs = fun
             appendI64 out (I64 g.y_advance)
         i <- i + 1
 
-private shapeWithHb = fun
+private shapeWithHbFace = fun
     hb: ptr $Rh HbApi
     font_bytes: ptr 'C slice U8
+    face_index: U32
     upem: U16
     sc: types/Script
     dir: types/ResolvedDirection
@@ -161,7 +162,7 @@ private shapeWithHb = fun
     raw_ptr = /unsafe/eraseAction. /refl/bitCast (ptr 'C Opaque) font_bytes.ptr
     blob = hb.blob_create raw_ptr (/instr/castWrap U32 font_bytes.len) 1 null null orelse /ctrl/fail 'HbErr "hb_blob_create failed"
     defer hb.blob_destroy blob
-    face = hb.face_create blob 0 orelse /ctrl/fail 'HbErr "hb_face_create failed"
+    face = hb.face_create blob face_index orelse /ctrl/fail 'HbErr "hb_face_create failed"
     defer hb.face_destroy face
     font = hb.font_create face orelse /ctrl/fail 'HbErr "hb_font_create failed"
     defer hb.font_destroy font
@@ -211,9 +212,10 @@ private OracleCase = struct {
     .text: ptr 'Constant slice U8
 }
 
-private runFontSuite = fun
+private runFontSuiteFace = fun
     hb: ptr $Rh HbApi
     font_path: ptr 'Constant slice U8
+    face_index: U32
     sc: types/Script
     dir: types/ResolvedDirection
     cases: ptr $Rc slice OracleCase
@@ -233,11 +235,11 @@ private runFontSuite = fun
     unless /fs/exists 'C font_path. return
     bytes = /fs/readFile 'C font_path
     defer when bytes.len > 0. /mem/free bytes
-    face_val = (ttf/FontFace 'C).parse bytes 0 orelse /ctrl/fail 'FontParse "failed to parse system font"
+    face_val = (ttf/FontFace 'C).parse bytes face_index orelse /ctrl/fail 'FontParse "failed to parse system font"
     face = local face_val
 
-    ;; Also smoke-test rasterizing the first non-zero glyph in this real font.
-    when face.num_glyphs > 3.
+    ;; Also smoke-test rasterizing the first non-zero glyph in non-color fonts.
+    when not face.isColorFont () and face.num_glyphs > 3.
         rg = local raster/rasterizeGlyph 'C @face 3 24.0 0.0
         rg.deinit ()
 
@@ -251,7 +253,7 @@ private runFontSuite = fun
         c = cases[ci]
         hb_out.clear ()
         sl_out.clear ()
-        shapeWithHb hb bytes face.units_per_em sc dir c.text @hb_out
+        shapeWithHbFace hb bytes face_index face.units_per_em sc dir c.text @hb_out
         req = types/ShapeRunRequest{ .script = sc, .direction = dir }
         shaper/shapeFaceUnits 'C @face req c.text 0 @sl_out
 
@@ -288,6 +290,27 @@ private runFontSuite = fun
             /io/stderr.println (msg.slice ())
         ci <- ci + 1
 
+private runFontSuite = fun
+    hb: ptr $Rh HbApi
+    font_path: ptr 'Constant slice U8
+    sc: types/Script
+    dir: types/ResolvedDirection
+    cases: ptr $Rc slice OracleCase
+    total_cases: ptr $Rt USize
+    total_fails: ptr $Tf USize
+-> () with [
+    /mem/Read Rh
+    /mem/Read Rc
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Tf
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /fs/FsRead 'C
+    /host/Interop
+    /ctrl/Err
+].
+    runFontSuiteFace hb font_path 0 sc dir cases total_cases total_fails
+
 private includePoint = fun
     x: F32
     y: F32
@@ -315,9 +338,10 @@ private includePoint = fun
         when y < min_y.*. min_y.* <- y
         when y > max_y.*. max_y.* <- y
 
-private verifyCffOutlinesWithHb = fun
+private verifyCffOutlinesFace = fun
     hb: ptr $Rh HbApi
     font_path: ptr 'Constant slice U8
+    face_index: U32
     total_cases: ptr $Rt USize
     total_fails: ptr $Tf USize
 -> () with [
@@ -333,7 +357,7 @@ private verifyCffOutlinesWithHb = fun
     unless /fs/exists 'C font_path. return
     bytes = /fs/readFile 'C font_path
     defer when bytes.len > 0. /mem/free bytes
-    face_val = (ttf/FontFace 'C).parse bytes 0 orelse /ctrl/fail 'FontParse "failed to parse CFF OTF font"
+    face_val = (ttf/FontFace 'C).parse bytes face_index orelse /ctrl/fail 'FontParse "failed to parse CFF OTF font"
     face = local face_val
     unless face.cff_table.valid.
         /ctrl/fail 'CffExpected "expected OTF font to parse CFF outlines"
@@ -341,7 +365,7 @@ private verifyCffOutlinesWithHb = fun
     raw_ptr = /unsafe/eraseAction. /refl/bitCast (ptr 'C Opaque) bytes.ptr
     blob = hb.blob_create raw_ptr (/instr/castWrap U32 bytes.len) 1 null null orelse /ctrl/fail 'HbErr "hb_blob_create failed"
     defer hb.blob_destroy blob
-    hface = hb.face_create blob 0 orelse /ctrl/fail 'HbErr "hb_face_create failed"
+    hface = hb.face_create blob face_index orelse /ctrl/fail 'HbErr "hb_face_create failed"
     defer hb.face_destroy hface
     hfont = hb.font_create hface orelse /ctrl/fail 'HbErr "hb_font_create failed"
     defer hb.font_destroy hfont
@@ -445,6 +469,66 @@ private verifyCffOutlinesWithHb = fun
                 msg.append ')'
                 /io/stderr.println (msg.slice ())
         gi <- gi + 1
+
+private verifyCffOutlinesWithHb = fun
+    hb: ptr $Rh HbApi
+    font_path: ptr 'Constant slice U8
+    total_cases: ptr $Rt USize
+    total_fails: ptr $Tf USize
+-> () with [
+    /mem/Read Rh
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Tf
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /fs/FsRead 'C
+    /host/Interop
+    /ctrl/Err
+].
+    verifyCffOutlinesFace hb font_path 0 total_cases total_fails
+
+private verifyColorEmojiCbdt = fun
+    font_path: ptr 'Constant slice U8
+    total_cases: ptr $Rt USize
+    total_fails: ptr $Tf USize
+-> () with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Tf
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /fs/FsRead 'C
+    /host/Interop
+    /ctrl/Err
+].
+    unless /fs/exists 'C font_path. return
+    bytes = /fs/readFile 'C font_path
+    defer when bytes.len > 0. /mem/free bytes
+    face = local (ttf/FontFace 'C).parse bytes 0 orelse /ctrl/fail 'FontParse "failed to parse NotoColorEmoji.ttf"
+    cblc = face.cblcSlice () orelse /ctrl/fail 'MissingCblc "missing CBLC"
+    cbdt = face.cbdtSlice () orelse /ctrl/fail 'MissingCbdt "missing CBDT"
+    cps = local [U32 0x1F680, 0x1F600, 0x1F44B, 0x2764]
+    i = local USize 0
+    while i < 4.
+        gid = face.glyphIndex cps[i]
+        total_cases.* <- total_cases.* + 1
+        ok = local false
+        when gid != 0 and ~/font/cbdt/hasCbdtGlyph cblc gid.
+            when ~/font/cbdt/rasterizeCbdtGlyph 'C cblc cbdt gid 24.0 is val cg_val.
+                cg = local cg_val
+                defer cg.deinit ()
+                non_zero_alpha = local false
+                psl = cg.pixels.slice ()
+                pi = local USize 3
+                while pi < psl.len.
+                    when psl[pi] > 0.
+                        non_zero_alpha <- true
+                        break
+                    pi <- pi + 4
+                ok <- cg.width > 0 and cg.height > 0 and non_zero_alpha
+        unless ok.
+            total_fails.* <- total_fails.* + 1
+            /io/stderr.println "CBDT COLOR EMOJI RASTER FAIL"
+        i <- i + 1
 
 public main = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
     /c/c_allocator.run. fun ().
@@ -565,6 +649,26 @@ public main = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
             verifyCffOutlinesWithHb @hb "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Regular.otf" @cases_n @fails_n
             verifyCffOutlinesWithHb @hb "/usr/share/fonts/opentype/urw-base35/C059-Roman.otf" @cases_n @fails_n
             verifyCffOutlinesWithHb @hb "/usr/share/fonts/opentype/font-awesome/FontAwesome.otf" @cases_n @fails_n
+
+            ;; Real Pan-CJK CID-CFF `.ttc` faces (JP=0, SC=2) and Noto Color Emoji `GSUB` `ccmp` + `CBDT` PNG decoding.
+            cjk_cases = local [
+                OracleCase{ .label = "cjk_han_unification", .text = "\u{76F4}\u{9AA8}\u{6D77}\u{4E16}\u{754C}" }
+                OracleCase{ .label = "cjk_hiragana_katakana", .text = "\u{3053}\u{3093}\u{306B}\u{3061}\u{306F}\u{30AB}\u{30BF}\u{30AB}\u{30CA}" }
+            ]
+            runFontSuiteFace @hb "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc" 0 types/Script.han .ltr cjk_cases[0 ..< 2] @cases_n @fails_n
+            runFontSuiteFace @hb "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc" 2 types/Script.han .ltr cjk_cases[0 ..< 1] @cases_n @fails_n
+            verifyCffOutlinesFace @hb "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc" 0 @cases_n @fails_n
+            verifyCffOutlinesFace @hb "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc" 2 @cases_n @fails_n
+
+            emoji_cases = local [
+                OracleCase{ .label = "emoji_rocket", .text = "\u{1F680}" }
+                OracleCase{ .label = "emoji_heart_fe0f", .text = "\u{2764}\u{FE0F}" }
+                OracleCase{ .label = "emoji_flag_us", .text = "\u{1F1FA}\u{1F1F8}" }
+                OracleCase{ .label = "emoji_wave_skin_tone", .text = "\u{1F44B}\u{1F3FD}" }
+                OracleCase{ .label = "emoji_family_zwj", .text = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}" }
+            ]
+            runFontSuiteFace @hb "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf" 0 types/Script.common .ltr emoji_cases[0 ..< 5] @cases_n @fails_n
+            verifyColorEmojiCbdt "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf" @cases_n @fails_n
 
             summary = local (/mem/ArrayList 'C U8).empty
             defer summary.deinit ()

@@ -224,3 +224,58 @@ test bidi_single_line_caret_ligature_split_and_disjoint_selection = fun () -> ()
         x1 = (core/caretXForByte @line mixed b0).x
         x2 = (core/caretXForByte @line mixed b1).x
         /testing/expect. x1 > x0 and x2 > x1
+
+test rtl_layout_direction_keeps_latin_punctuation_trailing = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        h = local (test_drv/TestHarness 'Shared).init 400.0 300.0
+        defer h.deinit ()
+
+        ;; In RTL UI layout mode, a Latin label with trailing ':' must keep ':' at the visual RIGHT
+        ;; (UAX #9 P2/P3 first strong char -> LTR paragraph level 0) while still right-aligning via layout_dir.
+        h.step. fun ().
+            core/withDirection .rtl. fun ().
+                core/col { .sizing = core/growW () }. fun ().
+                    core/flow { .sizing = core/growW (), .text_align = .start }. fun ().
+                        core/text "Keyboard-Navigable Dropdown:" {}
+                    core/flow { .sizing = core/growW (), .text_align = .start }. fun ().
+                        core/text "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}:" {}
+                    core/flow { .sizing = core/growW (), .text_align = .start }. fun ().
+                        core/text "16:9" {}
+                    core/flow { .sizing = core/growW (), .text_align = .start, .direction = .rtl }. fun ().
+                        core/text "Keyboard-Navigable Dropdown:" {}
+
+        lines = h.ctx.lineBoxes ()
+        vruns = h.ctx.visualRuns ()
+        glyphs = h.ctx.shapedGlyphs ()
+        /testing/expectEqual (USize 4) lines.len
+
+        ;; Line 0: Latin label in RTL UI -> right-aligned (x_offset > 50) AND ':' is visually LAST (LTR).
+        l0 = lines[0]
+        /testing/expect. l0.x_offset > 50.0
+        r0 = vruns[USize l0.run_start]
+        /testing/expectEqual (U8 0) r0.bidi_level
+        last_g0 = glyphs[USize r0.glyph_start + USize r0.glyph_count - 1]
+        /testing/expectEqual (U32 ':') last_g0.glyph_id
+
+        ;; Line 1: Arabic label in RTL UI -> right-aligned AND ':' is visually FIRST (RTL level 1).
+        l1 = lines[1]
+        /testing/expect. l1.x_offset > 50.0
+        r1 = vruns[USize l1.run_start]
+        /testing/expectEqual (U8 1) r1.bidi_level
+        first_g1 = glyphs[USize r1.glyph_start]
+        /testing/expectEqual (U32 ':') first_g1.glyph_id
+
+        ;; Line 2: Pure-neutral/digits "16:9" in RTL UI tie-breaks paragraph base direction to layout_dir (.rtl).
+        l2 = lines[2]
+        /testing/expect. l2.x_offset > 50.0
+        /testing/expectEqual (U8 1) (h.ctx.arena.inline_paras.slice ())[2].para_level
+
+        ;; Line 3: Explicit `.direction = .rtl` override forces RTL paragraph base direction even on Latin text.
+        l3 = lines[3]
+        /testing/expectEqual (U8 1) (h.ctx.arena.inline_paras.slice ())[3].para_level
+        first_run3 = vruns[USize l3.run_start]
+        first_g3 = glyphs[USize first_run3.glyph_start]
+        /testing/expectEqual (U32 ':') first_g3.glyph_id

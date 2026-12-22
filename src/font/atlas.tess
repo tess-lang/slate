@@ -53,6 +53,8 @@ public AtlasEntry = struct {
     .bearing_y: I32 = 0
     ;;; True when the entry stores SDF distances rather than coverage alpha.
     .is_sdf: Bool = false
+    ;;; True when the entry stores premultiplied `RGBA8` color glyph pixels (in an `initRgba` atlas).
+    .is_color: Bool = false
 }
 
 private SkylineNode = struct {
@@ -69,7 +71,9 @@ public GlyphAtlas = fun R: Region -> Type. newtype struct {
     .height: U32 = 512
     ;;; Maximum allowed dimension in pixels before atlas reset.
     .max_size: U32 = 2048
-    ;;; Row-major `R8` pixel data (`width * height` bytes).
+    ;;; Bytes per pixel (`1` for `R8_UNORM` alpha/SDF atlas, `4` for premultiplied `RGBA8_UNORM` color atlas).
+    .bytes_per_pixel: U32 = 1
+    ;;; Row-major pixel data (`width * height * bytes_per_pixel` bytes).
     .pixels: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
     ;;; Active bottom-left skyline contour segments.
     .skyline: /mem/ArrayList R SkylineNode = (/mem/ArrayList R SkylineNode).empty
@@ -80,30 +84,45 @@ public GlyphAtlas = fun R: Region -> Type. newtype struct {
     ;;; Incremented whenever the atlas resizes or clears so GPU backends recreate textures.
     .generation: U32 = 1
 } with
-    ;;; Allocate a new `GlyphAtlas` with dimensions `initial_size x initial_size` and upper bound `max_size`.
-    init = fun initial_size: U32, max_size: U32 -> Self with [
+    ;;; Allocate a new `GlyphAtlas` with dimensions `initial_size x initial_size`, upper bound `max_size`,
+    ;;; and `bpp` bytes per pixel (`1` for `R8`, `4` for `RGBA8`).
+    initWithBpp = fun initial_size: U32, max_size: U32, bpp: U32 -> Self with [
         /mem/ReadWrite R
         /mem/Alloc R
         /ctrl/Err
     ].
         sz = /math/max (U32 64) initial_size
         msz = /math/max sz max_size
+        eff_bpp = if bpp == 4. U32 4 else U32 1
         a = local Self{
             .width = sz
             .height = sz
             .max_size = msz
+            .bytes_per_pixel = eff_bpp
             .generation = 1
         }
         unwind defer a.deinit ()
-        total = USize sz * USize sz
-        a.pixels.ensureCapacity total
-        i = local USize 0
-        while i < total.
-            a.pixels.append 0
-            i <- i + 1
+        total = USize sz * USize sz * USize eff_bpp
+        a.pixels.resizeFill total 0
         a.skyline.append SkylineNode{ .x = 1, .y = 1, .w = sz - 2 }
         a.dirty_rect <- RectU32{ .x = 0, .y = 0, .w = sz, .h = sz }
         a
+
+    ;;; Allocate a new single-channel `R8` `GlyphAtlas` with dimensions `initial_size x initial_size`.
+    init = fun initial_size: U32, max_size: U32 -> Self with [
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        initWithBpp initial_size max_size 1
+
+    ;;; Allocate a new premultiplied `RGBA8` `GlyphAtlas` for color glyphs (`COLR`/`CPAL` and `CBDT`/`CBLC`).
+    initRgba = fun initial_size: U32, max_size: U32 -> Self with [
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        initWithBpp initial_size max_size 4
 
     ;;; Release all memory owned by this atlas.
     deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
@@ -255,23 +274,21 @@ public GlyphAtlas = fun R: Region -> Type. newtype struct {
             new_h = if self.height < self.width. /math/min (self.height * 2) self.max_size else self.height
             when new_w == old_w and new_h == old_h. return false
 
+            bpp = USize (if self.bytes_per_pixel == 4. U32 4 else U32 1)
             new_px = local (/mem/ArrayList R U8).empty
             unwind defer new_px.deinit ()
-            new_total = USize new_w * USize new_h
-            new_px.ensureCapacity new_total
-            i = local USize 0
-            while i < new_total.
-                new_px.append 0
-                i <- i + 1
+            new_total = USize new_w * USize new_h * bpp
+            new_px.resizeFill new_total 0
 
             old_sl = self.pixels.slice ()
             dst_sl = new_px.slice ()
+            row_copy = USize old_w * bpp
             row = local USize 0
             while row < USize old_h.
-                src_off = row * USize old_w
-                dst_off = row * USize new_w
+                src_off = row * row_copy
+                dst_off = row * USize new_w * bpp
                 col = local USize 0
-                while col < USize old_w.
+                while col < row_copy.
                     dst_sl[dst_off + col] <- old_sl[src_off + col]
                     col <- col + 1
                 row <- row + 1
@@ -319,7 +336,8 @@ public GlyphAtlas = fun R: Region -> Type. newtype struct {
             return entry
 
         ;; Verify source buffer size and reject glyphs that can never fit inside `max_size`.
-        when src_pixels.len < USize w * USize h. return null
+        bpp = USize (if self.bytes_per_pixel == 4. U32 4 else U32 1)
+        when src_pixels.len < USize w * USize h * bpp. return null
         when w + 2 > self.max_size or h + 2 > self.max_size. return null
 
         ;; Reserve 1px right/bottom gutter to prevent bilinear texture bleed.
@@ -333,13 +351,14 @@ public GlyphAtlas = fun R: Region -> Type. newtype struct {
         rect_pad = packed orelse return null
         rect = RectU32{ .x = rect_pad.x, .y = rect_pad.y, .w = w, .h = h }
         dst = self.pixels.slice ()
-        aw = USize self.width
+        aw = USize self.width * bpp
+        rw_bytes = USize w * bpp
         row = local USize 0
         while row < USize h.
-            dst_off = (USize rect.y + row) * aw + USize rect.x
-            src_off = row * USize w
+            dst_off = (USize rect.y + row) * aw + USize rect.x * bpp
+            src_off = row * rw_bytes
             col = local USize 0
-            while col < USize w.
+            while col < rw_bytes.
                 dst[dst_off + col] <- src_pixels[src_off + col]
                 col <- col + 1
             row <- row + 1
@@ -350,9 +369,29 @@ public GlyphAtlas = fun R: Region -> Type. newtype struct {
             .bearing_x = bearing_x
             .bearing_y = bearing_y
             .is_sdf = is_sdf
+            .is_color = bpp == 4
         }
         self.entries.put key entry
         entry
+
+    ;;; Insert a premultiplied `RGBA8` bitmap (`w x h * 4` bytes) under `key` into an `initRgba` atlas.
+    insertColorBitmap = fun
+        self: ptr $Rs Self
+        key: GlyphKey
+        w: U32
+        h: U32
+        bearing_x: I32
+        bearing_y: I32
+        src_pixels: ptr $Rp slice U8
+    -> opt AtlasEntry with [
+        /mem/ReadWrite Rs
+        /mem/Read Rp
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        when self.bytes_per_pixel != 4. return null
+        self.insertBitmap key w h bearing_x bearing_y false src_pixels
 
     ;;; Insert a `RasterizedGlyph` into the atlas under `key`.
     insertGlyph = fun

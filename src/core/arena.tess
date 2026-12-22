@@ -202,6 +202,8 @@ public UnwrappedRun = struct {
     .bidi_level: U8 = 0
     ;;; Resolved UAX #24 Unicode script.
     .script: t/Script = t/Script.latin
+    ;;; Resolved font identifier selected by `TextShaper.resolveFontRun` for this run.
+    .font_id: t/FontId = t/FontId.default
     ;;; `true` when this run is an atomic `U+FFFC` inline-block.
     .is_inline_block: Bool = false
     ;;; `true` when this run is a mandatory line break.
@@ -286,8 +288,10 @@ public LineBox = struct {
 public InlineParagraph = struct {
     ;;; Owning `LayoutNode` index.
     .owner_node: U32 = no_idx
+    ;;; Inherited UI layout direction driving `.start`/`.end` text alignment and neutral-only BiDi tie-breaking.
+    .layout_dir: t/ResolvedDirection = .ltr
     ;;; Direction preference (`.ltr`, `.rtl`, `.auto`).
-    .dir_pref: t/Direction = .ltr
+    .dir_pref: t/Direction = .auto
     ;;; Resolved concrete paragraph direction after UAX #9 P2/P3.
     .resolved_dir: t/ResolvedDirection = .ltr
     ;;; Resolved UAX #9 paragraph base embedding level (`0` = LTR, `1` = RTL).

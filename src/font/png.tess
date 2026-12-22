@@ -1,0 +1,607 @@
+;;; Freestanding pure-Tess zlib (RFC 1950), DEFLATE (RFC 1951), and PNG decoder (`~/font/png`).
+;;;
+;;; Decodes PNG images (color types 0/2/3/4/6, bit depths 1/2/4/8/16, all 5 scanline filters,
+;;; PLTE + tRNS chunks) into premultiplied `RGBA8` pixel buffers for OpenType `CBDT`/`CBLC`
+;;; color emoji strikes with zero C/C++ dependencies.
+
+;;; Decoded premultiplied `RGBA8` bitmap owned by allocator region `R`.
+public RgbaBitmap = fun R: Region -> Type. newtype struct {
+    ;;; Image width in pixels.
+    .width: U32 = 0
+    ;;; Image height in pixels.
+    .height: U32 = 0
+    ;;; Row-major premultiplied `RGBA8` pixel bytes (`width * height * 4`).
+    .pixels: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+} with
+    ;;; Empty `0x0` RGBA bitmap.
+    empty = Self{}
+
+    ;;; Release owned pixel storage.
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+        self.pixels.deinit ()
+
+private max_png_dim : U32 = 4096
+private max_inflated_bytes : USize = 67108864
+
+private readU16BE = fun data: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
+    (U16 data[off] bshl 8) bor U16 data[off + 1]
+
+private readU32BE = fun data: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+    (U32 data[off] bshl 24)
+        bor (U32 data[off + 1] bshl 16)
+        bor (U32 data[off + 2] bshl 8)
+        bor U32 data[off + 3]
+
+private BitReader = struct {
+    .byte_pos: USize = 0
+    .bit_buf: U32 = 0
+    .bit_cnt: U8 = 0
+}
+
+private ensureBits = fun
+    br: ptr $Rb BitReader
+    src: ptr $Rs slice U8
+    n: U8
+-> Bool with [/mem/ReadWrite Rb, /mem/Read Rs].
+    while br.bit_cnt < n.
+        when br.byte_pos >= src.len. return false
+        br.bit_buf <- br.bit_buf bor (U32 src[br.byte_pos] bshl U32 br.bit_cnt)
+        br.byte_pos <- br.byte_pos + 1
+        br.bit_cnt <- br.bit_cnt + 8
+    true
+
+private readBits = fun
+    br: ptr $Rb BitReader
+    src: ptr $Rs slice U8
+    n: U8
+-> opt U32 with [/mem/ReadWrite Rb, /mem/Read Rs].
+    when n == 0. return 0
+    unless ensureBits br src n. return null
+    mask = (U32 1 bshl U32 n) - 1
+    v = br.bit_buf band mask
+    br.bit_buf <- br.bit_buf bshr U32 n
+    br.bit_cnt <- br.bit_cnt - n
+    v
+
+private alignByte = fun br: ptr $Rb BitReader -> () with [/mem/ReadWrite Rb].
+    drop = br.bit_cnt band 7
+    br.bit_buf <- br.bit_buf bshr U32 drop
+    br.bit_cnt <- br.bit_cnt - drop
+
+;;; Canonical DEFLATE Huffman decoder supporting up to 15-bit codes and 288 symbols.
+private HuffTable = struct {
+    .counts: array 16 U16 = [U16 0] ** 16
+    .symbols: array 288 U16 = [U16 0] ** 288
+    .max_bits: U8 = 0
+}
+
+private buildHuffTable = fun
+    lengths: ptr $Rl slice U8
+    num_syms: USize
+    out: ptr $Ro HuffTable
+-> Bool with [/mem/Read Rl, /mem/ReadWrite Ro].
+    i = local USize 0
+    while i < 16.
+        out.counts[i] <- 0
+        i <- i + 1
+    out.max_bits <- 0
+
+    sym_cnt = /math/min num_syms (USize 288)
+    i <- 0
+    while i < sym_cnt.
+        l = lengths[i]
+        when l > 15. return false
+        when l > 0.
+            out.counts[USize l] <- out.counts[USize l] + 1
+            when l > out.max_bits. out.max_bits <- l
+        i <- i + 1
+
+    when out.max_bits == 0. return true
+
+    ;; Validate non-oversubscribed code space.
+    left = local I32 1
+    b = local USize 1
+    while b <= 15.
+        left <- (left bshl 1) - I32 out.counts[b]
+        when left < 0. return false
+        b <- b + 1
+
+    offs = local [U16 0] ** 16
+    b <- 1
+    while b < 15.
+        offs[b + 1] <- offs[b] + out.counts[b]
+        b <- b + 1
+
+    i <- 0
+    while i < sym_cnt.
+        l = USize lengths[i]
+        when l > 0.
+            pos = USize offs[l]
+            when pos >= 288. return false
+            out.symbols[pos] <- /instr/castWrap U16 i
+            offs[l] <- offs[l] + 1
+        i <- i + 1
+    true
+
+private decodeHuff = fun
+    br: ptr $Rb BitReader
+    src: ptr $Rs slice U8
+    tbl: ptr $Rt HuffTable
+-> opt U16 with [/mem/ReadWrite Rb, /mem/Read Rs, /mem/Read Rt].
+    code = local I32 0
+    first = local I32 0
+    index = local I32 0
+    len = local USize 1
+    max_b = USize tbl.max_bits
+    while len <= max_b.
+        bit = readBits br src 1 orelse return null
+        code <- (code bshl 1) bor /instr/castWrap I32 bit
+        cnt = I32 tbl.counts[len]
+        when code - cnt < first.
+            sidx_i = index + (code - first)
+            when sidx_i < 0 or sidx_i >= 288. return null
+            return tbl.symbols[/instr/castWrap USize sidx_i]
+        index <- index + cnt
+        first <- (first + cnt) bshl 1
+        len <- len + 1
+    null
+
+private len_bases : array 29 U16 = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+]
+
+private len_extra : array 29 U8 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+]
+
+private dist_bases : array 30 U16 = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+]
+
+private dist_extra : array 30 U8 = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+]
+
+private cl_order : array 19 USize = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+]
+
+private inflateHuffBlock = fun
+    br: ptr $Rb BitReader
+    src: ptr $Rs slice U8
+    lit_tbl: ptr $Rl HuffTable
+    dist_tbl: ptr $Rd HuffTable
+    out: ptr $Ro (/mem/ArrayList $R U8)
+-> Bool with [
+    /mem/ReadWrite Rb
+    /mem/Read Rs
+    /mem/Read Rl
+    /mem/Read Rd
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    loop
+        sym = decodeHuff br src lit_tbl orelse return false
+        if sym < 256.
+            when out.len () >= max_inflated_bytes. return false
+            out.append (/instr/castWrap U8 sym)
+        else if sym == 256.
+            return true
+        else
+            lidx = USize (sym - 257)
+            when lidx >= 29. return false
+            ex_l = readBits br src len_extra[lidx] orelse return false
+            match_len = USize len_bases[lidx] + USize ex_l
+
+            dsym = decodeHuff br src dist_tbl orelse return false
+            didx = USize dsym
+            when didx >= 30. return false
+            ex_d = readBits br src dist_extra[didx] orelse return false
+            dist = USize dist_bases[didx] + USize ex_d
+            when dist == 0 or dist > out.len (). return false
+            when out.len () + match_len > max_inflated_bytes. return false
+
+            out.ensureCapacity (out.len () + match_len)
+            k = local USize 0
+            while k < match_len.
+                cur_len = out.len ()
+                b = (out.slice ())[cur_len - dist]
+                out.append b
+                k <- k + 1
+
+;;; Decompress a zlib-wrapped DEFLATE stream (`CMF` + `FLG` + raw DEFLATE) into `out`.
+public inflateZlib = fun
+    src: ptr $Rs slice U8
+    out: ptr $Ro (/mem/ArrayList $R U8)
+-> Bool with [
+    /mem/Read Rs
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when src.len < 6. return false
+    cmf = src[0]
+    flg = src[1]
+    when cmf band 0x0F != 8. return false
+    when ((U16 cmf bshl 8) bor U16 flg) % 31 != 0. return false
+    start_pos: USize = if flg band 0x20 != 0. 6 else 2
+    when start_pos >= src.len. return false
+
+    br = local BitReader{ .byte_pos = start_pos }
+    lit_tbl = local HuffTable{}
+    dist_tbl = local HuffTable{}
+    cl_tbl = local HuffTable{}
+    fixed_lits = local [U8 0] ** 288
+    fixed_dists = local [U8 5] ** 32
+    i = local USize 0
+    while i < 144.
+        fixed_lits[i] <- 8
+        i <- i + 1
+    while i < 256.
+        fixed_lits[i] <- 9
+        i <- i + 1
+    while i < 280.
+        fixed_lits[i] <- 7
+        i <- i + 1
+    while i < 288.
+        fixed_lits[i] <- 8
+        i <- i + 1
+
+    loop
+        bfinal = readBits @br src 1 orelse return false
+        btype = readBits @br src 2 orelse return false
+        if btype == 0.
+            ;; Uncompressed stored block.
+            alignByte @br
+            ;; Flush any whole bytes remaining in bit_buf back to byte_pos.
+            while br.bit_cnt >= 8.
+                br.byte_pos <- br.byte_pos - 1
+                br.bit_cnt <- br.bit_cnt - 8
+            br.bit_buf <- 0
+            br.bit_cnt <- 0
+            when br.byte_pos + 4 > src.len. return false
+            blen = USize (U16 src[br.byte_pos] bor (U16 src[br.byte_pos + 1] bshl 8))
+            nlen = USize (U16 src[br.byte_pos + 2] bor (U16 src[br.byte_pos + 3] bshl 8))
+            when blen bxor nlen != 0xFFFF. return false
+            br.byte_pos <- br.byte_pos + 4
+            when br.byte_pos + blen > src.len. return false
+            when out.len () + blen > max_inflated_bytes. return false
+            out.appendSlice src[br.byte_pos ..< br.byte_pos + blen]
+            br.byte_pos <- br.byte_pos + blen
+        else if btype == 1.
+            ;; Fixed Huffman block.
+            unless buildHuffTable (@fixed_lits)[0 ..< 288] 288 @lit_tbl. return false
+            unless buildHuffTable (@fixed_dists)[0 ..< 32] 32 @dist_tbl. return false
+            unless inflateHuffBlock @br src @lit_tbl @dist_tbl out. return false
+        else if btype == 2.
+            ;; Dynamic Huffman block.
+            hlit = USize (readBits @br src 5 orelse return false) + 257
+            hdist = USize (readBits @br src 5 orelse return false) + 1
+            hclen = USize (readBits @br src 4 orelse return false) + 4
+            when hlit > 286 or hdist > 30. return false
+            cl_lens = local [U8 0] ** 19
+            ci = local USize 0
+            while ci < hclen.
+                v = readBits @br src 3 orelse return false
+                cl_lens[cl_order[ci]] <- /instr/castWrap U8 v
+                ci <- ci + 1
+            unless buildHuffTable (@cl_lens)[0 ..< 19] 19 @cl_tbl. return false
+
+            total = hlit + hdist
+            all_lens = local [U8 0] ** 320
+            ai = local USize 0
+            while ai < total.
+                cs = decodeHuff @br src @cl_tbl orelse return false
+                if cs < 16.
+                    all_lens[ai] <- /instr/castWrap U8 cs
+                    ai <- ai + 1
+                else if cs == 16.
+                    when ai == 0. return false
+                    rep = USize (readBits @br src 2 orelse return false) + 3
+                    prev = all_lens[ai - 1]
+                    when ai + rep > total. return false
+                    r = local USize 0
+                    while r < rep.
+                        all_lens[ai] <- prev
+                        ai <- ai + 1
+                        r <- r + 1
+                else if cs == 17.
+                    rep = USize (readBits @br src 3 orelse return false) + 3
+                    when ai + rep > total. return false
+                    r = local USize 0
+                    while r < rep.
+                        all_lens[ai] <- 0
+                        ai <- ai + 1
+                        r <- r + 1
+                else if cs == 18.
+                    rep = USize (readBits @br src 7 orelse return false) + 11
+                    when ai + rep > total. return false
+                    r = local USize 0
+                    while r < rep.
+                        all_lens[ai] <- 0
+                        ai <- ai + 1
+                        r <- r + 1
+                else
+                    return false
+            unless buildHuffTable (@all_lens)[0 ..< hlit] hlit @lit_tbl. return false
+            unless buildHuffTable (@all_lens)[hlit ..< total] hdist @dist_tbl. return false
+            unless inflateHuffBlock @br src @lit_tbl @dist_tbl out. return false
+        else
+            return false
+        when bfinal != 0. break
+    true
+
+private paethPredictor = fun a: I32, b: I32, c: I32 -> U8.
+    p = a + b - c
+    pa = if p >= a. p - a else a - p
+    pb = if p >= b. p - b else b - p
+    pc = if p >= c. p - c else c - p
+    if pa <= pb and pa <= pc. /instr/castWrap U8 a
+    else if pb <= pc. /instr/castWrap U8 b
+    else /instr/castWrap U8 c
+
+private premulChannel = fun c: U8, a: U8 -> U8.
+    /instr/castWrap U8 ((U32 c * U32 a + 127) / 255)
+
+;;; Decode a PNG byte buffer into a premultiplied `RGBA8` `RgbaBitmap R`.
+public decodePng = fun
+    R: Region
+    data: ptr $Rd slice U8
+-> opt (RgbaBitmap R) with [/mem/Read Rd, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    ;; Verify 8-byte PNG signature (`89 50 4E 47 0D 0A 1A 0A`).
+    when data.len < 33. return null
+    when data[0] != 0x89
+        or data[1] != 0x50
+        or data[2] != 0x4E
+        or data[3] != 0x47
+        or data[4] != 0x0D
+        or data[5] != 0x0A
+        or data[6] != 0x1A
+        or data[7] != 0x0A
+    .
+        return null
+
+    width = local U32 0
+    height = local U32 0
+    bit_depth = local U8 0
+    color_type = local U8 0
+    have_ihdr = local false
+
+    palette = local [U8 0] ** 768
+    palette_entries = local USize 0
+    trns_alpha = local [U8 255] ** 256
+    has_trns_key = local false
+    trns_r = local U16 0
+    trns_g = local U16 0
+    trns_b = local U16 0
+
+    idat = local (/mem/ArrayList R U8).empty
+    defer idat.deinit ()
+
+    pos = local USize 8
+    while pos + 12 <= data.len.
+        chunk_len = USize (readU32BE data pos)
+        ctype = readU32BE data (pos + 4)
+        cstart = pos + 8
+        when cstart + chunk_len + 4 > data.len. break
+
+        if ctype == 0x49484452.
+            ;; IHDR
+            when chunk_len < 13. return null
+            width <- readU32BE data cstart
+            height <- readU32BE data (cstart + 4)
+            bit_depth <- data[cstart + 8]
+            color_type <- data[cstart + 9]
+            comp = data[cstart + 10]
+            filt = data[cstart + 11]
+            interlace = data[cstart + 12]
+            when width == 0 or height == 0 or width > max_png_dim or height > max_png_dim.
+                return null
+            when comp != 0 or filt != 0 or interlace != 0. return null
+            have_ihdr <- true
+        else if ctype == 0x504C5445.
+            ;; PLTE
+            n_ent = /math/min (chunk_len / 3) (USize 256)
+            palette_entries <- n_ent
+            k = local USize 0
+            while k < n_ent * 3.
+                palette[k] <- data[cstart + k]
+                k <- k + 1
+        else if ctype == 0x74524E53.
+            ;; tRNS
+            if color_type == 3.
+                n_a = /math/min chunk_len (USize 256)
+                k = local USize 0
+                while k < n_a.
+                    trns_alpha[k] <- data[cstart + k]
+                    k <- k + 1
+            else if color_type == 0 and chunk_len >= 2.
+                has_trns_key <- true
+                trns_r <- readU16BE data cstart
+            else when color_type == 2 and chunk_len >= 6.
+                has_trns_key <- true
+                trns_r <- readU16BE data cstart
+                trns_g <- readU16BE data (cstart + 2)
+                trns_b <- readU16BE data (cstart + 4)
+        else if ctype == 0x49444154.
+            ;; IDAT
+            idat.appendSlice data[cstart ..< cstart + chunk_len]
+        else when ctype == 0x49454E44.
+            ;; IEND
+            break
+        pos <- cstart + chunk_len + 4
+
+    unless have_ihdr and idat.len () > 0. return null
+
+    channels: USize = if color_type == 0. 1
+        else if color_type == 2. 3
+        else if color_type == 3. 1
+        else if color_type == 4. 2
+        else if color_type == 6. 4
+        else return null
+
+    valid_bd = if color_type == 3.
+        bit_depth == 1 or bit_depth == 2 or bit_depth == 4 or bit_depth == 8
+    else if color_type == 0.
+        bit_depth == 1 or bit_depth == 2 or bit_depth == 4 or bit_depth == 8 or bit_depth == 16
+    else
+        bit_depth == 8 or bit_depth == 16
+    unless valid_bd. return null
+
+    bits_per_px = channels * USize bit_depth
+    row_bytes = (USize width * bits_per_px + 7) / 8
+    bpp = /math/max (USize 1) (bits_per_px / 8)
+    expected_raw = USize height * (1 + row_bytes)
+
+    raw = local (/mem/ArrayList R U8).empty
+    defer raw.deinit ()
+    raw.ensureCapacity expected_raw
+    unless inflateZlib (idat.slice ()) @raw. return null
+    when raw.len () < expected_raw. return null
+
+    ;; Unfilter scanlines in-place into `recon` (`height * row_bytes`).
+    recon = local (/mem/ArrayList R U8).empty
+    defer recon.deinit ()
+    recon.resizeFill (USize height * row_bytes) 0
+    rsl = raw.slice ()
+    osl = recon.slice ()
+
+    y = local USize 0
+    while y < USize height.
+        src_row = y * (1 + row_bytes)
+        ftype = rsl[src_row]
+        dst_row = y * row_bytes
+        x = local USize 0
+        while x < row_bytes.
+            v = I32 rsl[src_row + 1 + x]
+            a = if x >= bpp. I32 osl[dst_row + x - bpp] else I32 0
+            b = if y > 0. I32 osl[dst_row - row_bytes + x] else I32 0
+            c = if x >= bpp and y > 0. I32 osl[dst_row - row_bytes + x - bpp] else I32 0
+            res: U8 = if ftype == 0. /instr/castWrap U8 v
+                else if ftype == 1. /instr/castWrap U8 ((v + a) band 0xFF)
+                else if ftype == 2. /instr/castWrap U8 ((v + b) band 0xFF)
+                else if ftype == 3. /instr/castWrap U8 ((v + ((a + b) bshr 1)) band 0xFF)
+                else if ftype == 4. /instr/castWrap U8 ((v + paethPredictor a b c) band 0xFF)
+                else return null
+            osl[dst_row + x] <- res
+            x <- x + 1
+        y <- y + 1
+
+    ;; Convert reconstructed pixels to premultiplied RGBA8.
+    out = local (RgbaBitmap R){ .width = width, .height = height }
+    unwind defer out.deinit ()
+    out.pixels.resizeFill (USize width * USize height * 4) 0
+    dst_px = out.pixels.slice ()
+
+    y <- 0
+    while y < USize height.
+        srow = y * row_bytes
+        drow = y * USize width * 4
+        x = local USize 0
+        while x < USize width.
+            r = local U8 0
+            g = local U8 0
+            b = local U8 0
+            a = local U8 255
+
+            if color_type == 6.
+                if bit_depth == 8.
+                    o = srow + x * 4
+                    r <- osl[o]
+                    g <- osl[o + 1]
+                    b <- osl[o + 2]
+                    a <- osl[o + 3]
+                else
+                    o = srow + x * 8
+                    r <- osl[o]
+                    g <- osl[o + 2]
+                    b <- osl[o + 4]
+                    a <- osl[o + 6]
+            else if color_type == 2.
+                if bit_depth == 8.
+                    o = srow + x * 3
+                    r <- osl[o]
+                    g <- osl[o + 1]
+                    b <- osl[o + 2]
+                    when has_trns_key and U16 r == trns_r and U16 g == trns_g and U16 b == trns_b.
+                        a <- 0
+                else
+                    o = srow + x * 6
+                    r16 = readU16BE osl o
+                    g16 = readU16BE osl (o + 2)
+                    b16 = readU16BE osl (o + 4)
+                    r <- osl[o]
+                    g <- osl[o + 2]
+                    b <- osl[o + 4]
+                    when has_trns_key and r16 == trns_r and g16 == trns_g and b16 == trns_b.
+                        a <- 0
+            else if color_type == 3.
+                idx = if bit_depth == 8.
+                    USize osl[srow + x]
+                else
+                    do
+                        ppb = USize 8 / USize bit_depth
+                        byte_v = osl[srow + x / ppb]
+                        shift = USize (8 - bit_depth) - (x % ppb) * USize bit_depth
+                        mask = (USize 1 bshl USize bit_depth) - 1
+                        (USize byte_v bshr shift) band mask
+                when idx < palette_entries.
+                    r <- palette[idx * 3]
+                    g <- palette[idx * 3 + 1]
+                    b <- palette[idx * 3 + 2]
+                when idx < 256.
+                    a <- trns_alpha[idx]
+            else if color_type == 4.
+                if bit_depth == 8.
+                    o = srow + x * 2
+                    r <- osl[o]
+                    g <- osl[o]
+                    b <- osl[o]
+                    a <- osl[o + 1]
+                else
+                    o = srow + x * 4
+                    r <- osl[o]
+                    g <- osl[o]
+                    b <- osl[o]
+                    a <- osl[o + 2]
+            else
+                ;; Grayscale (color_type == 0).
+                val_raw = if bit_depth == 8.
+                    U16 osl[srow + x]
+                else if bit_depth == 16.
+                    readU16BE osl (srow + x * 2)
+                else
+                    do
+                        ppb = USize 8 / USize bit_depth
+                        byte_v = osl[srow + x / ppb]
+                        shift = USize (8 - bit_depth) - (x % ppb) * USize bit_depth
+                        mask = (U16 1 bshl U16 bit_depth) - 1
+                        (U16 byte_v bshr /instr/castWrap U16 shift) band mask
+                gv: U8 = if bit_depth == 8. /instr/castWrap U8 val_raw
+                    else if bit_depth == 16. /instr/castWrap U8 (val_raw bshr 8)
+                    else
+                        do
+                            max_v = (U32 1 bshl U32 bit_depth) - 1
+                            /instr/castWrap U8 ((U32 val_raw * 255) / max_v)
+                r <- gv
+                g <- gv
+                b <- gv
+                when has_trns_key and val_raw == trns_r.
+                    a <- 0
+
+            doff = drow + x * 4
+            dst_px[doff] <- premulChannel r a
+            dst_px[doff + 1] <- premulChannel g a
+            dst_px[doff + 2] <- premulChannel b a
+            dst_px[doff + 3] <- a
+            x <- x + 1
+        y <- y + 1
+
+    out

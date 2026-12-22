@@ -28,6 +28,8 @@ public LabelDesc = struct {
     .text_align: core/TextAlign = .start
     ;;; Overflow wrapping fallback policy.
     .overflow_wrap: core/OverflowWrap = .normal
+    ;;; Optional explicit BiDi paragraph base direction (`null` defaults to `.auto`).
+    .direction: opt core/Direction = null
     ;;; Enable soft line wrapping.
     .wrap: Bool = true
 }
@@ -49,8 +51,9 @@ public label = fun
             .layout = .inline_flow
             .text_align = desc.text_align
             .overflow_wrap = desc.overflow_wrap
+            .direction = desc.direction
         }. fun ().
-            core/text text { .wrap = desc.wrap, .text_align = desc.text_align, .overflow_wrap = desc.overflow_wrap }
+            core/text text { .wrap = desc.wrap, .text_align = desc.text_align, .overflow_wrap = desc.overflow_wrap, .direction = desc.direction }
     core/text text {
         .id = desc.id
         .id_raw = desc.id_raw
@@ -58,6 +61,7 @@ public label = fun
         .style = desc.style
         .text_align = desc.text_align
         .overflow_wrap = desc.overflow_wrap
+        .direction = desc.direction
         .wrap = desc.wrap
     }
 

@@ -2,6 +2,9 @@
 
 public ttf = ~/font/ttf
 public cff = ~/font/cff
+public png = ~/font/png
+public cbdt = ~/font/cbdt
+public colr = ~/font/colr
 public raster = ~/font/raster
 public atlas = ~/font/atlas
 public baked = ~/font/baked
@@ -12,6 +15,8 @@ public FontFace = ~/font/ttf/FontFace
 public HMetric = ~/font/ttf/HMetric
 public OutlineCmd = ~/font/ttf/OutlineCmd
 public GlyphOutline = ~/font/ttf/GlyphOutline
+public RgbaBitmap = ~/font/png/RgbaBitmap
+public RasterizedColorGlyph = ~/font/cbdt/RasterizedColorGlyph
 public RasterizedGlyph = ~/font/raster/RasterizedGlyph
 public rasterizeOutline = ~/font/raster/rasterizeOutline
 public rasterizeGlyph = ~/font/raster/rasterizeGlyph

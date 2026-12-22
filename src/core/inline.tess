@@ -332,7 +332,7 @@ public measureInlineParagraph = fun
         pp = @(arena.inline_paras.slice ())[USize para_idx]
         pp.fit_w <- 0.0
         pp.min_w <- 0.0
-        pp.resolved_dir <- if pp.dir_pref == .rtl. .rtl else .ltr
+        pp.resolved_dir <- if pp.dir_pref == .rtl. .rtl else if pp.dir_pref == .ltr. .ltr else pp.layout_dir
         pp.para_level <- if pp.resolved_dir == .rtl. 1 else 0
         return
 
@@ -347,7 +347,7 @@ public measureInlineParagraph = fun
     do
         fba = local /mem/fixedBufferAllocator (arena.text_scratch.slice ())
         pbytes = (arena.para_bytes.slice ())[p_s ..< p_e]
-        bp = local fba.run (fun (). bidi/resolveParagraph R pbytes para_copy.dir_pref)
+        bp = local fba.run (fun (). bidi/resolveParagraphWithFallback R pbytes para_copy.dir_pref para_copy.layout_dir)
         para_lvl <- bp.para_level
         resolved_dir <- bp.baseDirection ()
         bidi_cp_count <- /instr/castWrap U32 (bp.len ())
@@ -452,36 +452,43 @@ public measureInlineParagraph = fun
                             .is_line_break = true
                         }
                     else
-                        g_start = /instr/castWrap U32 (arena.unwrapped_glyphs.len ())
-                        req = t/ShapeRunRequest{
-                            .font_id = it.text_style.font_id
-                            .font_size = it.text_style.font_size
-                            .letter_spacing = it.text_style.letter_spacing
-                            .script = cur_sc
-                            .language = it.text_style.language
-                            .direction = if cur_lvl band 1 == 0. .ltr else .rtl
-                            .start_of_line = pos == 0
-                            .end_of_line = run_end == para_copy.assembled_len
-                        }
-                        sub_s = p_s + USize pos
-                        sub_e = p_s + USize run_end
-                        text_types/shapeRunInto req ((arena.para_bytes.slice ())[sub_s ..< sub_e]) pos @arena.unwrapped_glyphs
-                        g_cnt = /instr/castWrap U32 (arena.unwrapped_glyphs.len ()) - g_start
-                        rw = local F32 0.0
-                        gi = local USize g_start
-                        while gi < USize g_start + USize g_cnt.
-                            rw <- rw + (arena.unwrapped_glyphs.slice ())[gi].x_advance
-                            gi <- gi + 1
-                        arena.unwrapped_runs.append arena_mod/UnwrappedRun{
-                            .byte_start = pos
-                            .byte_end = run_end
-                            .item_idx = sr.item_idx
-                            .bidi_level = cur_lvl
-                            .script = cur_sc
-                            .glyph_start = g_start
-                            .glyph_count = g_cnt
-                            .width = rw
-                        }
+                        fpos = local pos
+                        while fpos < run_end.
+                            sub_s = p_s + USize fpos
+                            sub_e = p_s + USize run_end
+                            fr = t/TextShaper.resolveFontRun it.text_style.font_id cur_sc it.text_style.language ((arena.para_bytes.slice ())[sub_s ..< sub_e])
+                            flen = if fr.byte_len == 0. run_end - fpos else /math/min (run_end - fpos) fr.byte_len
+                            f_end = fpos + flen
+                            g_start = /instr/castWrap U32 (arena.unwrapped_glyphs.len ())
+                            req = t/ShapeRunRequest{
+                                .font_id = fr.font_id
+                                .font_size = it.text_style.font_size
+                                .letter_spacing = it.text_style.letter_spacing
+                                .script = cur_sc
+                                .language = it.text_style.language
+                                .direction = if cur_lvl band 1 == 0. .ltr else .rtl
+                                .start_of_line = fpos == 0
+                                .end_of_line = f_end == para_copy.assembled_len
+                            }
+                            text_types/shapeRunInto req ((arena.para_bytes.slice ())[p_s + USize fpos ..< p_s + USize f_end]) fpos @arena.unwrapped_glyphs
+                            g_cnt = /instr/castWrap U32 (arena.unwrapped_glyphs.len ()) - g_start
+                            rw = local F32 0.0
+                            gi = local USize g_start
+                            while gi < USize g_start + USize g_cnt.
+                                rw <- rw + (arena.unwrapped_glyphs.slice ())[gi].x_advance
+                                gi <- gi + 1
+                            arena.unwrapped_runs.append arena_mod/UnwrappedRun{
+                                .byte_start = fpos
+                                .byte_end = f_end
+                                .item_idx = sr.item_idx
+                                .bidi_level = cur_lvl
+                                .script = cur_sc
+                                .font_id = fr.font_id
+                                .glyph_start = g_start
+                                .glyph_count = g_cnt
+                                .width = rw
+                            }
+                            fpos <- f_end
                     pos <- run_end
             ri <- ri + 1
 
@@ -695,7 +702,7 @@ private emitWrappedLine = fun
                 g_start = /instr/castWrap U32 (arena.shaped_glyphs.len ())
                 if need_reshape.
                     req = t/ShapeRunRequest{
-                        .font_id = it.text_style.font_id
+                        .font_id = ur.font_id
                         .font_size = it.text_style.font_size
                         .letter_spacing = it.text_style.letter_spacing
                         .script = ur.script
@@ -723,7 +730,9 @@ private emitWrappedLine = fun
                     w <- w + (arena.shaped_glyphs.slice ())[gi2].x_advance
                     gi2 <- gi2 + 1
 
-                lm = resolvedLineMetrics it.text_style
+                vr_ts = local it.text_style
+                vr_ts.font_id <- ur.font_id
+                lm = resolvedLineMetrics vr_ts
                 idx_u32 = /instr/castWrap U32 (arena.scratch_temp_runs.len ())
                 arena.scratch_temp_runs.append arena_mod/VisualRun{
                     .item_idx = ur.item_idx
@@ -737,7 +746,7 @@ private emitWrappedLine = fun
                     .width = w
                     .ascent = lm.ascent
                     .descent = lm.descent
-                    .text_style = it.text_style
+                    .text_style = vr_ts
                     .bg = it.bg
                     .interactive = it.interactive
                     .focusable = it.focusable
@@ -784,8 +793,8 @@ private emitWrappedLine = fun
         .left => F32 0.0
         .right => free_w
         .center => free_w * 0.5
-        .start => if para.resolved_dir == .rtl. free_w else F32 0.0
-        .end => if para.resolved_dir == .rtl. F32 0.0 else free_w
+        .start => if para.layout_dir == .rtl. free_w else F32 0.0
+        .end => if para.layout_dir == .rtl. F32 0.0 else free_w
 
     v_cnt = /instr/castWrap U32 (arena.visual_runs.len ()) - v_start
     arena.line_boxes.append arena_mod/LineBox{
@@ -1047,39 +1056,52 @@ public layoutSingleLine = fun
             ck <- ck + 1
         when run_end <= pos. run_end <- sc_end
 
-        g_start = /instr/castWrap U32 (out.glyphs.len ())
-        req = t/ShapeRunRequest{
-            .font_id = ts.font_id
-            .font_size = ts.font_size
-            .letter_spacing = ts.letter_spacing
-            .script = cur_sc
-            .language = ts.language
-            .direction = if lvl band 1 == 0. .ltr else .rtl
-            .start_of_line = pos == 0
-            .end_of_line = run_end == text.len
-        }
-        text_types/shapeRunInto req text[pos ..< run_end] (/instr/castWrap U32 pos) @out.glyphs
-        g_cnt = /instr/castWrap U32 (out.glyphs.len ()) - g_start
+        fpos = local pos
+        while fpos < run_end.
+            fr = t/TextShaper.resolveFontRun ts.font_id cur_sc ts.language text[fpos ..< run_end]
+            flen = if fr.byte_len == 0. run_end - fpos else /math/min (run_end - fpos) (USize fr.byte_len)
+            f_end = fpos + flen
+            g_start = /instr/castWrap U32 (out.glyphs.len ())
+            req = t/ShapeRunRequest{
+                .font_id = fr.font_id
+                .font_size = ts.font_size
+                .letter_spacing = ts.letter_spacing
+                .script = cur_sc
+                .language = ts.language
+                .direction = if lvl band 1 == 0. .ltr else .rtl
+                .start_of_line = fpos == 0
+                .end_of_line = f_end == text.len
+            }
+            text_types/shapeRunInto req text[fpos ..< f_end] (/instr/castWrap U32 fpos) @out.glyphs
+            g_cnt = /instr/castWrap U32 (out.glyphs.len ()) - g_start
 
-        w = local F32 0.0
-        gi = local USize g_start
-        while gi < USize g_start + USize g_cnt.
-            w <- w + (out.glyphs.slice ())[gi].x_advance
-            gi <- gi + 1
+            w = local F32 0.0
+            gi = local USize g_start
+            while gi < USize g_start + USize g_cnt.
+                w <- w + (out.glyphs.slice ())[gi].x_advance
+                gi <- gi + 1
 
-        ridx = /instr/castWrap U32 (temp_runs.len ())
-        temp_runs.append arena_mod/VisualRun{
-            .bidi_level = lvl
-            .byte_start = /instr/castWrap U32 pos
-            .byte_end = /instr/castWrap U32 run_end
-            .glyph_start = g_start
-            .glyph_count = g_cnt
-            .width = w
-            .ascent = lm.ascent
-            .descent = lm.descent
-            .text_style = ts
-        }
-        temp_spans.append bidi/VisualRunSpan{ .index = ridx, .level = lvl }
+            vr_ts = local ts
+            vr_ts.font_id <- fr.font_id
+            run_lm = resolvedLineMetrics vr_ts
+            when run_lm.ascent > out.ascent. out.ascent <- run_lm.ascent
+            when run_lm.descent > out.descent. out.descent <- run_lm.descent
+            when run_lm.height > out.line_height. out.line_height <- run_lm.height
+
+            ridx = /instr/castWrap U32 (temp_runs.len ())
+            temp_runs.append arena_mod/VisualRun{
+                .bidi_level = lvl
+                .byte_start = /instr/castWrap U32 fpos
+                .byte_end = /instr/castWrap U32 f_end
+                .glyph_start = g_start
+                .glyph_count = g_cnt
+                .width = w
+                .ascent = run_lm.ascent
+                .descent = run_lm.descent
+                .text_style = vr_ts
+            }
+            temp_spans.append bidi/VisualRunSpan{ .index = ridx, .level = lvl }
+            fpos <- f_end
         pos <- run_end
 
     bidi/reorderVisualRuns (temp_spans.slice ())

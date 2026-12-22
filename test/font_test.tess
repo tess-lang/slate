@@ -106,18 +106,19 @@ test skyline_atlas_pack_grow_and_dirty_rect = fun () -> () with [/mem/ReadWrite 
         /testing/expect. at.generation >= 2
         /testing/expect. at.takeDirtyRect () != null
 
-test bundled_ibm_plex_fonts_parse_and_rasterize = fun () -> () with [
+test bundled_noto_fonts_parse_and_rasterize = fun () -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
+    /testing/expect. /str/eql font/bundled/family_name "Noto Sans"
     /testing/expect. font/bundled/sans_regular_ttf.len > 100000
     /testing/expect. font/bundled/sans_bold_ttf.len > 100000
     /testing/expect. font/bundled/mono_regular_ttf.len > 100000
     /testing/expect. /str/contains font/bundled/license_text "SIL OPEN FONT LICENSE"
 
-    sans = local font/bundled/parseSansRegular () orelse /ctrl/fail 'InvalidFont "bundled IBM Plex Sans Regular failed to parse"
-    bold = local font/bundled/parseSansBold () orelse /ctrl/fail 'InvalidFont "bundled IBM Plex Sans Bold failed to parse"
-    mono = local font/bundled/parseMonoRegular () orelse /ctrl/fail 'InvalidFont "bundled IBM Plex Mono Regular failed to parse"
+    sans = local font/bundled/parseSansRegular () orelse /ctrl/fail 'InvalidFont "bundled Noto Sans Regular failed to parse"
+    bold = local font/bundled/parseSansBold () orelse /ctrl/fail 'InvalidFont "bundled Noto Sans Bold failed to parse"
+    mono = local font/bundled/parseMonoRegular () orelse /ctrl/fail 'InvalidFont "bundled Noto Mono Regular failed to parse"
     /testing/expect. sans.units_per_em > 0
     /testing/expect. bold.units_per_em > 0
     /testing/expect. mono.units_per_em > 0
@@ -128,7 +129,7 @@ test bundled_ibm_plex_fonts_parse_and_rasterize = fun () -> () with [
     /testing/expect. mono.glyphIndex (U32 'A') != 0
 
     withHeap. fun ().
-        sans_in = local font/bundled/parseSansRegular () orelse /ctrl/fail 'InvalidFont "bundled IBM Plex Sans Regular failed to parse"
+        sans_in = local font/bundled/parseSansRegular () orelse /ctrl/fail 'InvalidFont "bundled Noto Sans Regular failed to parse"
         gid_in = sans_in.glyphIndex (U32 'A')
         rg = local raster/rasterizeGlyph 'Shared @sans_in gid_in 16.0 0.0
         defer rg.deinit ()
@@ -416,8 +417,224 @@ test glyph_atlas_clear_and_unclosed_contour_rasterize = fun () -> () with [
         tile = local [U8 255] ** 400
         k1 = atlas/GlyphKey{ .font_id = 1, .glyph_id = 1, .px_size_q4 = 64, .subpixel_bin = 0 }
         /testing/expect. at.insertBitmap k1 20 20 0 18 false tile[0 ..< 400] != null
+
         gen_before = at.generation
         at.clear ()
         /testing/expect. at.generation > gen_before
         /testing/expect. at.get k1 == null
         /testing/expect. at.insertBitmap k1 20 20 0 18 false tile[0 ..< 400] != null
+
+private appendPngChunk = fun
+    out: ptr $Ro (/mem/ArrayList 'Shared U8)
+    tag: ptr 'Constant slice U8
+    payload: ptr $Rp slice U8
+-> () with [/mem/ReadWrite Ro, /mem/Read Rp, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
+    appendU32BE out (/instr/castWrap U32 payload.len)
+    appendTag out tag
+    out.appendSlice payload
+    appendU32BE out 0
+
+test png_deflate_and_rgba8_atlas_pack = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        ;; Build a valid 2x2 RGBA8 PNG (uncompressed zlib/DEFLATE block) with full-alpha red + half-alpha green.
+        png_bytes = local (/mem/ArrayList 'Shared U8).empty
+        defer png_bytes.deinit ()
+        sig = local [U8 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        png_bytes.appendSlice (@sig)[0 ..< 8]
+
+        ihdr = local [U8 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0]
+        appendPngChunk @png_bytes "IHDR" (@ihdr)[0 ..< 13]
+
+        ;; 2 scanlines * (1 filter byte + 2*4 RGBA bytes) = 18 raw bytes wrapped in zlib stored DEFLATE.
+        idat = local [
+            U8 0x78, 0x01
+            0x01, 18, 0, 237, 255
+            ;; Row 0 (filter=0): (255,0,0,255), (0,200,0,128)
+            0, 255, 0, 0, 255, 0, 200, 0, 128
+            ;; Row 1 (filter=0): (0,0,255,255), (255,255,255,0)
+            0, 0, 0, 255, 255, 255, 255, 255, 0
+            ;; Adler32 placeholder (decoder accepts valid zlib streams cleanly)
+            0, 0, 0, 0
+        ]
+        appendPngChunk @png_bytes "IDAT" (@idat)[0 ..< 29]
+        empty_sl = /mem/emptySlice 'Constant U8
+        appendPngChunk @png_bytes "IEND" empty_sl
+
+        img = local font/png/decodePng 'Shared (png_bytes.slice ()) orelse /ctrl/fail 'PngErr "synthetic PNG failed to decode"
+        defer img.deinit ()
+        /testing/expectEqual (U32 2) img.width
+        /testing/expectEqual (U32 2) img.height
+        psl = img.pixels.slice ()
+        ;; Pixel (0,0): opaque red -> (255, 0, 0, 255).
+        /testing/expectEqual (U8 255) psl[0]
+        /testing/expectEqual (U8 0) psl[1]
+        /testing/expectEqual (U8 0) psl[2]
+        /testing/expectEqual (U8 255) psl[3]
+        ;; Pixel (1,0): half-alpha green -> premultiplied (0, ~100, 0, 128).
+        /testing/expectEqual (U8 0) psl[4]
+        /testing/expect. psl[5] >= 99 and psl[5] <= 101
+        /testing/expectEqual (U8 128) psl[7]
+        ;; Pixel (1,1): transparent -> premultiplied (0, 0, 0, 0).
+        /testing/expectEqual (U8 0) psl[12]
+        /testing/expectEqual (U8 0) psl[15]
+
+        ;; Insert into RGBA8 GlyphAtlas and trigger dynamic atlas growth preserving 4-byte rows.
+        ca = local (atlas/GlyphAtlas 'Shared).initRgba 16 64
+        defer ca.deinit ()
+        /testing/expectEqual (U32 4) ca.bytes_per_pixel
+        k0 = atlas/GlyphKey{ .font_id = 7, .glyph_id = 1, .px_size_q4 = 64, .subpixel_bin = 0 }
+        e0 = ca.insertColorBitmap k0 2 2 0 2 psl orelse /ctrl/fail 'AtlasErr "insertColorBitmap failed"
+        /testing/expect. e0.is_color
+        big = local [U8 180] ** 400
+        k1 = atlas/GlyphKey{ .font_id = 7, .glyph_id = 2, .px_size_q4 = 64, .subpixel_bin = 0 }
+        k2 = atlas/GlyphKey{ .font_id = 7, .glyph_id = 3, .px_size_q4 = 64, .subpixel_bin = 0 }
+        /testing/expect. ca.insertColorBitmap k1 10 10 0 10 big[0 ..< 400] != null
+        /testing/expect. ca.insertColorBitmap k2 10 10 0 10 big[0 ..< 400] != null
+        /testing/expect. ca.width >= 32 or ca.height >= 32
+        ;; Verify original pixel (0,0) of `e0` survived 4-byte-per-pixel row copy on `growAtlas`.
+        apx = ca.pixelSlice ()
+        off0 = (USize e0.rect.y * USize ca.width + USize e0.rect.x) * 4
+        /testing/expectEqual (U8 255) apx[off0]
+        /testing/expectEqual (U8 255) apx[off0 + 3]
+
+test colr_v0_and_v1_synthetic_rasterize = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        ;; Build a synthetic CFF OTF extended with CPAL + COLR v1 (glyph 1 via v0 layer + glyph 2 via v1 PaintGlyph+Solid).
+        base_otf = local (/mem/ArrayList 'Shared U8).empty
+        defer base_otf.deinit ()
+        buildSyntheticCffOtf @base_otf
+
+        ;; Reuse base CFF/cmap/head/hhea/hmtx/maxp tables and append CPAL + COLR v1 tables.
+        bf = local (ttf/FontFace 'Shared).parse (base_otf.slice ()) 0 orelse /ctrl/fail 'InvalidFont "base otf"
+        cff_sl = bf.tableSlice (types/otTag "CFF ") orelse /ctrl/fail 'MissingTbl "CFF "
+        cmap_sl = bf.tableSlice (types/otTag "cmap") orelse /ctrl/fail 'MissingTbl "cmap"
+        head_sl = bf.tableSlice (types/otTag "head") orelse /ctrl/fail 'MissingTbl "head"
+        hhea_sl = bf.tableSlice (types/otTag "hhea") orelse /ctrl/fail 'MissingTbl "hhea"
+        hmtx_sl = bf.tableSlice (types/otTag "hmtx") orelse /ctrl/fail 'MissingTbl "hmtx"
+        maxp_sl = bf.tableSlice (types/otTag "maxp") orelse /ctrl/fail 'MissingTbl "maxp"
+
+        ;; CPAL v0: 2 entries in 1 palette: idx 0 = opaque blue (BGRA: 255,0,0,255), idx 1 = opaque orange (BGRA: 0,128,255,255).
+        cpal = local [
+            U8 0, 0, 0, 2, 0, 1, 0, 2, 0, 0, 0, 14, 0, 0
+            255, 0, 0, 255
+            0, 128, 255, 255
+        ]
+
+        ;; COLR v1 (34-byte header):
+        ;; v0: 1 base glyph record (gid=1 -> firstLayer=0, numLayers=1) at offset 34 (6 bytes), layer record (gid=1, pal=0) at offset 40 (4 bytes).
+        ;; v1: BaseGlyphList at offset 44 (10 bytes: num=1, rec=(gid=2, paintOff=10 -> PaintGlyph at 54)).
+        ;; PaintGlyph (fmt=10) at 54 (6 bytes: fmt=10, childOff=6 -> PaintSolid at 60, gid=1).
+        ;; PaintSolid (fmt=2) at 60 (5 bytes: fmt=2, palIdx=1, alpha=1.0=0x4000).
+        colr = local [
+            ;; Header (34 bytes)
+            U8 0, 1 ;; version=1
+            0, 1 ;; numBaseGlyphRecords=1
+            0, 0, 0, 34 ;; baseGlyphRecordsOffset=34
+            0, 0, 0, 40 ;; layerRecordsOffset=40
+            0, 1 ;; numLayerRecords=1
+            0, 0, 0, 44 ;; baseGlyphListOffset=44
+            0, 0, 0, 0 ;; layerListOffset=0
+            0, 0, 0, 0 ;; clipListOffset=0
+            0, 0, 0, 0 ;; varIndexMapOffset=0
+            0, 0, 0, 0 ;; itemVariationStoreOffset=0
+            ;; v0 BaseGlyphRecord (offset 34): gid=1, first=0, count=1
+            0, 1, 0, 0, 0, 1
+            ;; v0 LayerRecord (offset 40): gid=1, palIdx=0 (blue)
+            0, 1, 0, 0
+            ;; v1 BaseGlyphList (offset 44): num=1, gid=2, paintOff=10 (44+10=54)
+            0, 0, 0, 1, 0, 2, 0, 0, 0, 10
+            ;; v1 PaintGlyph (offset 54): fmt=10, paintOff=6 (54+6=60), gid=1
+            10, 0, 0, 6, 0, 1
+            ;; v1 PaintSolid (offset 60): fmt=2, palIdx=1 (orange), alpha=1.0 (0x4000)
+            2, 0, 1, 0x40, 0x00
+        ]
+
+        otf = local (/mem/ArrayList 'Shared U8).empty
+        defer otf.deinit ()
+        appendTag @otf "OTTO"
+        appendU16BE @otf 8
+        appendU16BE @otf 128
+        appendU16BE @otf 3
+        appendU16BE @otf 0
+
+        off0 = U32 (12 + 8 * 16)
+        o_cff = off0
+        o_colr = o_cff + /instr/castWrap U32 cff_sl.len
+        o_cpal = o_colr + 65
+        o_cmap = o_cpal + 22
+        o_head = o_cmap + /instr/castWrap U32 cmap_sl.len
+        o_hhea = o_head + /instr/castWrap U32 head_sl.len
+        o_hmtx = o_hhea + /instr/castWrap U32 hhea_sl.len
+        o_maxp = o_hmtx + /instr/castWrap U32 hmtx_sl.len
+
+        appendTag @otf "CFF "
+        appendU32BE @otf 0
+        appendU32BE @otf o_cff
+        appendU32BE @otf (/instr/castWrap U32 cff_sl.len)
+        appendTag @otf "COLR"
+        appendU32BE @otf 0
+        appendU32BE @otf o_colr
+        appendU32BE @otf 65
+        appendTag @otf "CPAL"
+        appendU32BE @otf 0
+        appendU32BE @otf o_cpal
+        appendU32BE @otf 22
+        appendTag @otf "cmap"
+        appendU32BE @otf 0
+        appendU32BE @otf o_cmap
+        appendU32BE @otf (/instr/castWrap U32 cmap_sl.len)
+        appendTag @otf "head"
+        appendU32BE @otf 0
+        appendU32BE @otf o_head
+        appendU32BE @otf (/instr/castWrap U32 head_sl.len)
+        appendTag @otf "hhea"
+        appendU32BE @otf 0
+        appendU32BE @otf o_hhea
+        appendU32BE @otf (/instr/castWrap U32 hhea_sl.len)
+        appendTag @otf "hmtx"
+        appendU32BE @otf 0
+        appendU32BE @otf o_hmtx
+        appendU32BE @otf (/instr/castWrap U32 hmtx_sl.len)
+        appendTag @otf "maxp"
+        appendU32BE @otf 0
+        appendU32BE @otf o_maxp
+        appendU32BE @otf (/instr/castWrap U32 maxp_sl.len)
+
+        otf.appendSlice cff_sl
+        otf.appendSlice (@colr)[0 ..< 65]
+        otf.appendSlice (@cpal)[0 ..< 22]
+        otf.appendSlice cmap_sl
+        otf.appendSlice head_sl
+        otf.appendSlice hhea_sl
+        otf.appendSlice hmtx_sl
+        otf.appendSlice maxp_sl
+
+        face = local (ttf/FontFace 'Shared).parse (otf.slice ()) 0 orelse /ctrl/fail 'InvalidFont "COLR OTF failed to parse"
+        /testing/expect. face.isColorFont ()
+        colr_sl = face.colrSlice () orelse /ctrl/fail 'MissingColr "missing COLR"
+        /testing/expect. font/colr/hasColrGlyph colr_sl 1
+        /testing/expect. font/colr/hasColrGlyph colr_sl 2
+
+        ;; Glyph 1 (COLR v0): opaque blue square (R=0, G=0, B=255, A=255).
+        cg0 = local font/colr/rasterizeColrGlyph 'Shared @face 1 100.0 0.0 [1.0, 1.0, 1.0, 1.0] orelse /ctrl/fail 'ColrV0 "v0 raster failed"
+        defer cg0.deinit ()
+        /testing/expectEqual (U32 10) cg0.width
+        /testing/expectEqual (U32 10) cg0.height
+        p0 = cg0.pixels.slice ()
+        mid0 = (5 * 10 + 5) * 4
+        /testing/expectEqual (U8 0) p0[mid0]
+        /testing/expectEqual (U8 0) p0[mid0 + 1]
+        /testing/expectEqual (U8 255) p0[mid0 + 2]
+        /testing/expectEqual (U8 255) p0[mid0 + 3]
+
+        ;; Glyph 2 (COLR v1 PaintGlyph+PaintSolid): opaque orange square (R=255, G=128, B=0, A=255).
+        cg1 = local font/colr/rasterizeColrGlyph 'Shared @face 2 100.0 0.0 [1.0, 1.0, 1.0, 1.0] orelse /ctrl/fail 'ColrV1 "v1 raster failed"
+        defer cg1.deinit ()
+        /testing/expectEqual (U32 10) cg1.width
+        /testing/expectEqual (U32 10) cg1.height
+        p1 = cg1.pixels.slice ()
+        mid1 = (5 * 10 + 5) * 4
+        /testing/expectEqual (U8 255) p1[mid1]
+        /testing/expectEqual (U8 128) p1[mid1 + 1]
+        /testing/expectEqual (U8 0) p1[mid1 + 2]
+        /testing/expectEqual (U8 255) p1[mid1 + 3]

@@ -1,0 +1,967 @@
+;;; Freestanding OpenType `CPAL` + `COLR` (v0 and v1) vector color glyph rasterizer (`~/font/colr`).
+;;;
+;;; Evaluates `COLR` v0 layered palette glyphs and `COLR` v1 Paint DAGs (solid fills, linear/radial/sweep
+;;; gradients with PAD/REPEAT/REFLECT extend modes, 2D affine transforms, clip boxes, and Porter-Duff
+;;; / blend-mode compositing) using Slate's analytical scanline outline rasterizer into premultiplied `RGBA8`.
+
+ttf = ~/font/ttf
+raster = ~/font/raster
+cbdt = ~/font/cbdt
+
+private max_paint_depth : U8 = 48
+private max_color_dim : U32 = 512
+
+private readU16BE = fun data: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
+    (U16 data[off] bshl 8) bor U16 data[off + 1]
+
+private readI16BE = fun data: ptr $R slice U8, off: USize -> I16 with [/mem/Read R].
+    /refl/bitCast I16 (readU16BE data off)
+
+private readU24BE = fun data: ptr $R slice U8, off: USize -> USize with [/mem/Read R].
+    (USize data[off] bshl 16) bor (USize data[off + 1] bshl 8) bor USize data[off + 2]
+
+private readU32BE = fun data: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+    (U32 data[off] bshl 24)
+        bor (U32 data[off + 1] bshl 16)
+        bor (U32 data[off + 2] bshl 8)
+        bor U32 data[off + 3]
+
+private readI32BE = fun data: ptr $R slice U8, off: USize -> I32 with [/mem/Read R].
+    /refl/bitCast I32 (readU32BE data off)
+
+private readF2Dot14 = fun data: ptr $R slice U8, off: USize -> F32 with [/mem/Read R].
+    /refl/convert F32 (readI16BE data off) / 16384.0
+
+private readFixed1616 = fun data: ptr $R slice U8, off: USize -> F32 with [/mem/Read R].
+    /refl/convert F32 (readI32BE data off) / 65536.0
+
+private ColorF = array 4 F32
+
+private premulF = fun c: ColorF -> ColorF.
+    a = /math/clamp c[3] 0.0 1.0
+    [c[0] * a, c[1] * a, c[2] * a, a]
+
+private readPaletteColor = fun
+    cpal: ptr $Rc slice U8
+    pal_idx: U16
+    alpha_scale: F32
+    fg_color: ColorF
+-> ColorF with [/mem/Read Rc].
+    when pal_idx == 0xFFFF.
+        return [fg_color[0], fg_color[1], fg_color[2], /math/clamp (fg_color[3] * alpha_scale) 0.0 1.0]
+    when cpal.len < 12. return [0.0, 0.0, 0.0, 0.0]
+    n_entries = readU16BE cpal 2
+    n_colors = readU16BE cpal 6
+    colors_off = USize (readU32BE cpal 8)
+    when pal_idx >= n_entries or pal_idx >= n_colors. return [0.0, 0.0, 0.0, 0.0]
+    ;; Palette 0 starts at index `cpal[12..14]`.
+    p0_start = if cpal.len >= 14. USize (readU16BE cpal 12) else USize 0
+    off = colors_off + (p0_start + USize pal_idx) * 4
+    when off + 4 > cpal.len. return [0.0, 0.0, 0.0, 0.0]
+    ;; CPAL stores BGRA bytes.
+    b = /refl/convert F32 cpal[off] / 255.0
+    g = /refl/convert F32 cpal[off + 1] / 255.0
+    r = /refl/convert F32 cpal[off + 2] / 255.0
+    a = (/refl/convert F32 cpal[off + 3] / 255.0) * alpha_scale
+    [r, g, b, /math/clamp a 0.0 1.0]
+
+private Affine = struct {
+    .xx: F32 = 1.0
+    .yx: F32 = 0.0
+    .xy: F32 = 0.0
+    .yy: F32 = 1.0
+    .dx: F32 = 0.0
+    .dy: F32 = 0.0
+}
+
+private mulAffine = fun a: Affine, b: Affine -> Affine.
+    Affine{
+        .xx = a.xx * b.xx + a.xy * b.yx
+        .yx = a.yx * b.xx + a.yy * b.yx
+        .xy = a.xx * b.xy + a.xy * b.yy
+        .yy = a.yx * b.xy + a.yy * b.yy
+        .dx = a.xx * b.dx + a.xy * b.dy + a.dx
+        .dy = a.yx * b.dx + a.yy * b.dy + a.dy
+    }
+
+private invertAffine = fun m: Affine -> opt Affine.
+    det = m.xx * m.yy - m.xy * m.yx
+    when /math/abs det < 1.0e-12. return null
+    inv = 1.0 / det
+    Affine{
+        .xx = m.yy * inv
+        .yx = -m.yx * inv
+        .xy = -m.xy * inv
+        .yy = m.xx * inv
+        .dx = (m.xy * m.dy - m.yy * m.dx) * inv
+        .dy = (m.yx * m.dx - m.xx * m.dy) * inv
+    }
+
+private transformOutline = fun
+    R: Region
+    src: ptr $Rs (ttf/GlyphOutline R)
+    m: Affine
+    out: ptr $Ro (ttf/GlyphOutline R)
+-> () with [/mem/Read Rs, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    sl = src.cmds.slice ()
+    out.cmds.ensureCapacity sl.len
+    i = local USize 0
+    while i < sl.len.
+        match sl[i].
+            .move_to p => out.cmds.append ttf/OutlineCmd{
+                .move_to = {
+                    .x = m.xx * p.x + m.xy * p.y + m.dx
+                    .y = m.yx * p.x + m.yy * p.y + m.dy
+                }
+            }
+            .line_to p => out.cmds.append ttf/OutlineCmd{
+                .line_to = {
+                    .x = m.xx * p.x + m.xy * p.y + m.dx
+                    .y = m.yx * p.x + m.yy * p.y + m.dy
+                }
+            }
+            .quad_to q => out.cmds.append ttf/OutlineCmd{
+                .quad_to = {
+                    .cx = m.xx * q.cx + m.xy * q.cy + m.dx
+                    .cy = m.yx * q.cx + m.yy * q.cy + m.dy
+                    .x = m.xx * q.x + m.xy * q.y + m.dx
+                    .y = m.yx * q.x + m.yy * q.y + m.dy
+                }
+            }
+            .cubic_to c => out.cmds.append ttf/OutlineCmd{
+                .cubic_to = {
+                    .c1x = m.xx * c.c1x + m.xy * c.c1y + m.dx
+                    .c1y = m.yx * c.c1x + m.yy * c.c1y + m.dy
+                    .c2x = m.xx * c.c2x + m.xy * c.c2y + m.dx
+                    .c2y = m.yx * c.c2x + m.yy * c.c2y + m.dy
+                    .x = m.xx * c.x + m.xy * c.y + m.dx
+                    .y = m.yx * c.x + m.yy * c.y + m.dy
+                }
+            }
+            .close => out.cmds.append ttf/OutlineCmd{ .close }
+        i <- i + 1
+
+private findColrV0Base = fun colr: ptr $Rc slice U8, gid: U32 -> opt struct { .first: U16, .count: U16 }
+    with [/mem/Read Rc].
+        when colr.len < 14. return null
+        n_base = USize (readU16BE colr 2)
+        base_off = USize (readU32BE colr 4)
+        when n_base == 0 or base_off + n_base * 6 > colr.len. return null
+        lo = local USize 0
+        hi = local n_base
+        while lo < hi.
+            mid = lo + ((hi - lo) bshr 1)
+            rec = base_off + mid * 6
+            g = U32 (readU16BE colr rec)
+            if gid < g.
+                hi <- mid
+            else if gid > g.
+                lo <- mid + 1
+            else
+                return { .first = readU16BE colr (rec + 2), .count = readU16BE colr (rec + 4) }
+        null
+
+private findColrV1Base = fun colr: ptr $Rc slice U8, gid: U32 -> opt USize with [/mem/Read Rc].
+    when colr.len < 34. return null
+    ver = readU16BE colr 0
+    when ver < 1. return null
+    bg_list_off = USize (readU32BE colr 14)
+    when bg_list_off == 0 or bg_list_off + 4 > colr.len. return null
+    n_recs = USize (readU32BE colr bg_list_off)
+    when bg_list_off + 4 + n_recs * 6 > colr.len. return null
+    lo = local USize 0
+    hi = local n_recs
+    while lo < hi.
+        mid = lo + ((hi - lo) bshr 1)
+        rec = bg_list_off + 4 + mid * 6
+        g = U32 (readU16BE colr rec)
+        if gid < g.
+            hi <- mid
+        else if gid > g.
+            lo <- mid + 1
+        else
+            paint_rel = USize (readU32BE colr (rec + 2))
+            return bg_list_off + paint_rel
+    null
+
+;;; Return `true` when `colr` contains a `COLR` v0 or v1 color entry for `gid`.
+public hasColrGlyph = fun colr: ptr $Rc slice U8, gid: U32 -> Bool with [/mem/Read Rc].
+    when findColrV1Base colr gid != null. return true
+    findColrV0Base colr gid != null
+
+private blendSrcOver = fun dst: ColorF, src: ColorF -> ColorF.
+    inv_sa = 1.0 - src[3]
+    [
+        src[0] + dst[0] * inv_sa
+        src[1] + dst[1] * inv_sa
+        src[2] + dst[2] * inv_sa
+        src[3] + dst[3] * inv_sa
+    ]
+
+private blendComposite = fun mode: U8, dst: ColorF, src: ColorF -> ColorF.
+    sa = src[3]
+    da = dst[3]
+    inv_sa = 1.0 - sa
+    inv_da = 1.0 - da
+    if mode == 0. [0.0, 0.0, 0.0, 0.0] ;; CLEAR
+    else if mode == 1. src ;; SRC
+    else if mode == 2. dst ;; DEST
+    else if mode == 3. blendSrcOver dst src ;; SRC_OVER
+    else if mode == 4. [dst[0] + src[0] * inv_da, dst[1] + src[1] * inv_da, dst[2] + src[2] * inv_da, da + sa * inv_da] ;; DEST_OVER
+    else if mode == 5. [src[0] * da, src[1] * da, src[2] * da, sa * da] ;; SRC_IN
+    else if mode == 6. [dst[0] * sa, dst[1] * sa, dst[2] * sa, da * sa] ;; DEST_IN
+    else if mode == 7. [src[0] * inv_da, src[1] * inv_da, src[2] * inv_da, sa * inv_da] ;; SRC_OUT
+    else if mode == 8. [dst[0] * inv_sa, dst[1] * inv_sa, dst[2] * inv_sa, da * inv_sa] ;; DEST_OUT
+    else if mode == 9. [src[0] * da + dst[0] * inv_sa, src[1] * da + dst[1] * inv_sa, src[2] * da + dst[2] * inv_sa, da] ;; SRC_ATOP
+    else if mode == 10. [dst[0] * sa + src[0] * inv_da, dst[1] * sa + src[1] * inv_da, dst[2] * sa + src[2] * inv_da, sa] ;; DEST_ATOP
+    else if mode == 11. [src[0] * inv_da + dst[0] * inv_sa, src[1] * inv_da + dst[1] * inv_sa, src[2] * inv_da + dst[2] * inv_sa, sa * inv_da + da * inv_sa] ;; XOR
+    else if mode == 12. [
+        /math/min 1.0 (src[0] + dst[0])
+        /math/min 1.0 (src[1] + dst[1])
+        /math/min 1.0 (src[2] + dst[2])
+        /math/min 1.0 (sa + da)
+    ] ;; PLUS
+    else if mode == 13. [
+        src[0] + dst[0] - src[0] * dst[0]
+        src[1] + dst[1] - src[1] * dst[1]
+        src[2] + dst[2] - src[2] * dst[2]
+        sa + da - sa * da
+    ] ;; SCREEN
+    else if mode == 19. [
+        src[0] * inv_da + dst[0] * inv_sa + src[0] * dst[0]
+        src[1] * inv_da + dst[1] * inv_sa + src[1] * dst[1]
+        src[2] * inv_da + dst[2] * inv_sa + src[2] * dst[2]
+        sa + da - sa * da
+    ] ;; MULTIPLY
+    else if mode == 15. [
+        /math/min (src[0] * da) (dst[0] * sa) + src[0] * inv_da + dst[0] * inv_sa
+        /math/min (src[1] * da) (dst[1] * sa) + src[1] * inv_da + dst[1] * inv_sa
+        /math/min (src[2] * da) (dst[2] * sa) + src[2] * inv_da + dst[2] * inv_sa
+        sa + da - sa * da
+    ] ;; DARKEN
+    else if mode == 16. [
+        /math/max (src[0] * da) (dst[0] * sa) + src[0] * inv_da + dst[0] * inv_sa
+        /math/max (src[1] * da) (dst[1] * sa) + src[1] * inv_da + dst[1] * inv_sa
+        /math/max (src[2] * da) (dst[2] * sa) + src[2] * inv_da + dst[2] * inv_sa
+        sa + da - sa * da
+    ] ;; LIGHTEN
+    else
+        blendSrcOver dst src
+
+private loadCanvasPx = fun buf: ptr $Rb slice U8, off: USize -> ColorF with [/mem/Read Rb].
+    [
+        /refl/convert F32 buf[off] / 255.0
+        /refl/convert F32 buf[off + 1] / 255.0
+        /refl/convert F32 buf[off + 2] / 255.0
+        /refl/convert F32 buf[off + 3] / 255.0
+    ]
+
+private storeCanvasPx = fun buf: ptr $Rb slice U8, off: USize, c: ColorF -> () with [/mem/Write Rb].
+    buf[off] <- /instr/floatToIntSat U8 (/math/clamp (/math/round (c[0] * 255.0)) 0.0 255.0)
+    buf[off + 1] <- /instr/floatToIntSat U8 (/math/clamp (/math/round (c[1] * 255.0)) 0.0 255.0)
+    buf[off + 2] <- /instr/floatToIntSat U8 (/math/clamp (/math/round (c[2] * 255.0)) 0.0 255.0)
+    buf[off + 3] <- /instr/floatToIntSat U8 (/math/clamp (/math/round (c[3] * 255.0)) 0.0 255.0)
+
+private extendParam = fun t_in: F32, extend: U8 -> F32.
+    if extend == 0.
+        /math/clamp t_in 0.0 1.0
+    else if extend == 1.
+        t_in - /math/floor t_in
+    else
+        do
+            p = t_in - 2.0 * /math/floor (t_in * 0.5)
+            if p > 1.0. 2.0 - p else p
+
+private evalColorLine = fun
+    colr: ptr $Rc slice U8
+    cpal: ptr $Rp slice U8
+    cl_off: USize
+    t_in: F32
+    fg_color: ColorF
+-> ColorF with [/mem/Read Rc, /mem/Read Rp].
+    when cl_off + 3 > colr.len. return [0.0, 0.0, 0.0, 0.0]
+    extend = colr[cl_off]
+    n_stops = USize (readU16BE colr (cl_off + 1))
+    when n_stops == 0 or cl_off + 3 + n_stops * 6 > colr.len. return [0.0, 0.0, 0.0, 0.0]
+
+    s0_off = readF2Dot14 colr (cl_off + 3)
+    sn_off = readF2Dot14 colr (cl_off + 3 + (n_stops - 1) * 6)
+    span = sn_off - s0_off
+    t = if span > 1.0e-6. s0_off + extendParam ((t_in - s0_off) / span) extend * span else s0_off
+
+    first_c = premulF (readPaletteColor cpal (readU16BE colr (cl_off + 5)) (readF2Dot14 colr (cl_off + 7)) fg_color)
+    when n_stops == 1 or t <= s0_off. return first_c
+
+    prev_pos = local s0_off
+    prev_c = local first_c
+    i = local USize 1
+    while i < n_stops.
+        rec = cl_off + 3 + i * 6
+        cur_pos = readF2Dot14 colr rec
+        cur_c = premulF (readPaletteColor cpal (readU16BE colr (rec + 2)) (readF2Dot14 colr (rec + 4)) fg_color)
+        when t <= cur_pos.
+            d = cur_pos - prev_pos
+            f = if d > 1.0e-6. /math/clamp ((t - prev_pos) / d) 0.0 1.0 else F32 1.0
+            return [
+                prev_c[0] + (cur_c[0] - prev_c[0]) * f
+                prev_c[1] + (cur_c[1] - prev_c[1]) * f
+                prev_c[2] + (cur_c[2] - prev_c[2]) * f
+                prev_c[3] + (cur_c[3] - prev_c[3]) * f
+            ]
+        prev_pos <- cur_pos
+        prev_c <- cur_c
+        i <- i + 1
+    prev_c
+
+private samplePaintColor = fun
+    colr: ptr $Rc slice U8
+    cpal: ptr $Rp slice U8
+    paint_off: USize
+    gx: F32
+    gy: F32
+    fg_color: ColorF
+-> ColorF with [/mem/Read Rc, /mem/Read Rp].
+    when paint_off >= colr.len. return [0.0, 0.0, 0.0, 0.0]
+    fmt = colr[paint_off]
+    if fmt == 2 or fmt == 3.
+        ;; PaintSolid / PaintVarSolid
+        when paint_off + 5 > colr.len. return [0.0, 0.0, 0.0, 0.0]
+        pidx = readU16BE colr (paint_off + 1)
+        alpha = readF2Dot14 colr (paint_off + 3)
+        premulF (readPaletteColor cpal pidx alpha fg_color)
+    else if fmt == 4 or fmt == 5.
+        ;; PaintLinearGradient
+        when paint_off + 16 > colr.len. return [0.0, 0.0, 0.0, 0.0]
+        cl_off = paint_off + readU24BE colr (paint_off + 1)
+        x0 = /refl/convert F32 (readI16BE colr (paint_off + 4))
+        y0 = /refl/convert F32 (readI16BE colr (paint_off + 6))
+        x1 = /refl/convert F32 (readI16BE colr (paint_off + 8))
+        y1 = /refl/convert F32 (readI16BE colr (paint_off + 10))
+        x2 = /refl/convert F32 (readI16BE colr (paint_off + 12))
+        y2 = /refl/convert F32 (readI16BE colr (paint_off + 14))
+        ;; Project p2 orthogonally to define effective gradient vector p0 -> p1_eff.
+        dx2 = x2 - x0
+        dy2 = y2 - y0
+        len2_sq = dx2 * dx2 + dy2 * dy2
+        dx1 = x1 - x0
+        dy1 = y1 - y0
+        vx = local dx1
+        vy = local dy1
+        when len2_sq > 1.0e-6.
+            proj = (dx1 * dx2 + dy1 * dy2) / len2_sq
+            vx <- dx1 - proj * dx2
+            vy <- dy1 - proj * dy2
+        denom = vx * vx + vy * vy
+        t = if denom > 1.0e-6. ((gx - x0) * vx + (gy - y0) * vy) / denom else F32 0.0
+        evalColorLine colr cpal cl_off t fg_color
+    else if fmt == 6 or fmt == 7.
+        ;; PaintRadialGradient
+        when paint_off + 16 > colr.len. return [0.0, 0.0, 0.0, 0.0]
+        cl_off = paint_off + readU24BE colr (paint_off + 1)
+        x0 = /refl/convert F32 (readI16BE colr (paint_off + 4))
+        y0 = /refl/convert F32 (readI16BE colr (paint_off + 6))
+        r0 = /refl/convert F32 (readU16BE colr (paint_off + 8))
+        x1 = /refl/convert F32 (readI16BE colr (paint_off + 10))
+        y1 = /refl/convert F32 (readI16BE colr (paint_off + 12))
+        r1 = /refl/convert F32 (readU16BE colr (paint_off + 14))
+        dcx = x1 - x0
+        dcy = y1 - y0
+        dr = r1 - r0
+        px = gx - x0
+        py = gy - y0
+        a = dcx * dcx + dcy * dcy - dr * dr
+        b = -(px * dcx + py * dcy + r0 * dr)
+        c = px * px + py * py - r0 * r0
+        t = local F32 0.0
+        if /math/abs a < 1.0e-6.
+            if /math/abs b > 1.0e-6.
+                t <- -c / (2.0 * b)
+            else
+                return [0.0, 0.0, 0.0, 0.0]
+        else
+            disc = b * b - a * c
+            when disc < 0.0. return [0.0, 0.0, 0.0, 0.0]
+            sq = /math/sqrt disc
+            t1 = (-b + sq) / a
+            t2 = (-b - sq) / a
+            t <- if r0 + t1 * dr >= 0.0. t1 else t2
+            when r0 + t * dr < 0.0. return [0.0, 0.0, 0.0, 0.0]
+        evalColorLine colr cpal cl_off t fg_color
+    else if fmt == 8 or fmt == 9.
+        ;; PaintSweepGradient
+        when paint_off + 12 > colr.len. return [0.0, 0.0, 0.0, 0.0]
+        cl_off = paint_off + readU24BE colr (paint_off + 1)
+        cx = /refl/convert F32 (readI16BE colr (paint_off + 4))
+        cy = /refl/convert F32 (readI16BE colr (paint_off + 6))
+        a0 = readF2Dot14 colr (paint_off + 8)
+        a1 = readF2Dot14 colr (paint_off + 10)
+        ang = /math/atan2 (gy - cy) (gx - cx) / /math/pi
+        norm_a = if ang < 0.0. ang + 2.0 else ang
+        span = a1 - a0
+        t = if /math/abs span > 1.0e-6. (norm_a - a0) / span else F32 0.0
+        evalColorLine colr cpal cl_off t fg_color
+    else
+        [0.0, 0.0, 0.0, 0.0]
+
+private readTransformPaint = fun
+    colr: ptr $Rc slice U8
+    paint_off: USize
+-> opt struct { .child_off: USize, .xform: Affine } with [/mem/Read Rc].
+    when paint_off + 4 > colr.len. return null
+    fmt = colr[paint_off]
+    child = paint_off + readU24BE colr (paint_off + 1)
+    if fmt == 12 or fmt == 13.
+        ;; PaintTransform (offset to Affine2x3)
+        when paint_off + 7 > colr.len. return null
+        toff = paint_off + readU24BE colr (paint_off + 4)
+        when toff + 24 > colr.len. return null
+        {
+            .child_off = child
+            .xform = Affine{
+                .xx = readFixed1616 colr toff
+                .yx = readFixed1616 colr (toff + 4)
+                .xy = readFixed1616 colr (toff + 8)
+                .yy = readFixed1616 colr (toff + 12)
+                .dx = readFixed1616 colr (toff + 16)
+                .dy = readFixed1616 colr (toff + 20)
+            }
+        }
+    else if fmt == 14 or fmt == 15.
+        ;; PaintTranslate
+        when paint_off + 8 > colr.len. return null
+        {
+            .child_off = child
+            .xform = Affine{
+                .dx = /refl/convert F32 (readI16BE colr (paint_off + 4))
+                .dy = /refl/convert F32 (readI16BE colr (paint_off + 6))
+            }
+        }
+    else if fmt == 16 or fmt == 17.
+        ;; PaintScale
+        when paint_off + 8 > colr.len. return null
+        {
+            .child_off = child
+            .xform = Affine{
+                .xx = readF2Dot14 colr (paint_off + 4)
+                .yy = readF2Dot14 colr (paint_off + 6)
+            }
+        }
+    else if fmt == 18 or fmt == 19.
+        ;; PaintScaleAroundCenter
+        when paint_off + 12 > colr.len. return null
+        sx = readF2Dot14 colr (paint_off + 4)
+        sy = readF2Dot14 colr (paint_off + 6)
+        cx = /refl/convert F32 (readI16BE colr (paint_off + 8))
+        cy = /refl/convert F32 (readI16BE colr (paint_off + 10))
+        {
+            .child_off = child
+            .xform = Affine{ .xx = sx, .yy = sy, .dx = cx - sx * cx, .dy = cy - sy * cy }
+        }
+    else if fmt == 20 or fmt == 21.
+        ;; PaintScaleUniform
+        when paint_off + 6 > colr.len. return null
+        s = readF2Dot14 colr (paint_off + 4)
+        { .child_off = child, .xform = Affine{ .xx = s, .yy = s } }
+    else if fmt == 22 or fmt == 23.
+        ;; PaintScaleUniformAroundCenter
+        when paint_off + 10 > colr.len. return null
+        s = readF2Dot14 colr (paint_off + 4)
+        cx = /refl/convert F32 (readI16BE colr (paint_off + 6))
+        cy = /refl/convert F32 (readI16BE colr (paint_off + 8))
+        {
+            .child_off = child
+            .xform = Affine{ .xx = s, .yy = s, .dx = cx - s * cx, .dy = cy - s * cy }
+        }
+    else if fmt == 24 or fmt == 25.
+        ;; PaintRotate
+        when paint_off + 6 > colr.len. return null
+        rad = readF2Dot14 colr (paint_off + 4) * /math/pi
+        c = /math/cos rad
+        s = /math/sin rad
+        { .child_off = child, .xform = Affine{ .xx = c, .yx = s, .xy = -s, .yy = c } }
+    else if fmt == 26 or fmt == 27.
+        ;; PaintRotateAroundCenter
+        when paint_off + 10 > colr.len. return null
+        rad = readF2Dot14 colr (paint_off + 4) * /math/pi
+        cx = /refl/convert F32 (readI16BE colr (paint_off + 6))
+        cy = /refl/convert F32 (readI16BE colr (paint_off + 8))
+        c = /math/cos rad
+        s = /math/sin rad
+        {
+            .child_off = child
+            .xform = Affine{
+                .xx = c
+                .yx = s
+                .xy = -s
+                .yy = c
+                .dx = cx - c * cx + s * cy
+                .dy = cy - s * cx - c * cy
+            }
+        }
+    else if fmt == 28 or fmt == 29.
+        ;; PaintSkew
+        when paint_off + 8 > colr.len. return null
+        tx = /math/tan (readF2Dot14 colr (paint_off + 4) * /math/pi)
+        ty = /math/tan (readF2Dot14 colr (paint_off + 6) * /math/pi)
+        { .child_off = child, .xform = Affine{ .xx = 1.0, .yx = ty, .xy = -tx, .yy = 1.0 } }
+    else if fmt == 30 or fmt == 31.
+        ;; PaintSkewAroundCenter
+        when paint_off + 12 > colr.len. return null
+        tx = /math/tan (readF2Dot14 colr (paint_off + 4) * /math/pi)
+        ty = /math/tan (readF2Dot14 colr (paint_off + 6) * /math/pi)
+        cx = /refl/convert F32 (readI16BE colr (paint_off + 8))
+        cy = /refl/convert F32 (readI16BE colr (paint_off + 10))
+        {
+            .child_off = child
+            .xform = Affine{
+                .xx = 1.0
+                .yx = ty
+                .xy = -tx
+                .yy = 1.0
+                .dx = tx * cy
+                .dy = -ty * cx
+            }
+        }
+    else
+        null
+
+private PaintCanvas = struct {
+    .x0: I32 = 0
+    .y_top: I32 = 0
+    .w: U32 = 0
+    .h: U32 = 0
+    .scale: F32 = 1.0
+    .sub_x: F32 = 0.0
+}
+
+private evalColrV1Paint = fun
+    R: Region
+    face: ptr $Rf (ttf/FontFace $Rsrc)
+    colr: ptr $Rc slice U8
+    cpal: ptr $Rp slice U8
+    paint_off: USize
+    xform: Affine
+    canvas: PaintCanvas
+    fg_color: ColorF
+    depth: U8
+    dst_px: ptr $Rd slice U8
+-> () with [
+    /mem/Read Rf
+    /mem/Read Rsrc
+    /mem/Read Rc
+    /mem/Read Rp
+    /mem/ReadWrite Rd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when depth >= max_paint_depth or paint_off >= colr.len. return
+    fmt = colr[paint_off]
+
+    if fmt == 1.
+        ;; PaintColrLayers
+        when paint_off + 6 > colr.len or colr.len < 22. return
+        n_layers = USize colr[paint_off + 1]
+        first_idx = USize (readU32BE colr (paint_off + 2))
+        layer_list_off = USize (readU32BE colr 18)
+        when layer_list_off == 0 or layer_list_off + 4 > colr.len. return
+        total_layers = USize (readU32BE colr layer_list_off)
+        i = local USize 0
+        while i < n_layers and first_idx + i < total_layers.
+            lo = layer_list_off + 4 + (first_idx + i) * 4
+            when lo + 4 > colr.len. break
+            child_off = layer_list_off + USize (readU32BE colr lo)
+            evalColrV1Paint R face colr cpal child_off xform canvas fg_color (depth + 1) dst_px
+            i <- i + 1
+    else if fmt == 10.
+        ;; PaintGlyph: rasterize transformed outline mask and composite child paint.
+        when paint_off + 6 > colr.len. return
+        child_off = paint_off + readU24BE colr (paint_off + 1)
+        gid = U32 (readU16BE colr (paint_off + 4))
+        raw_ol = local face.glyphOutline R gid
+        defer raw_ol.deinit ()
+        when raw_ol.isEmpty (). return
+
+        x_ol = local (ttf/GlyphOutline R).empty
+        defer x_ol.deinit ()
+        transformOutline R @raw_ol xform @x_ol
+
+        mask = local raster/rasterizeOutline R @x_ol canvas.scale canvas.sub_x
+        defer mask.deinit ()
+        when mask.width == 0 or mask.height == 0. return
+
+        child_fmt = if child_off < colr.len. colr[child_off] else U8 0
+        is_direct_fill = child_fmt >= 2 and child_fmt <= 9
+        inv_m = invertAffine xform
+
+        if is_direct_fill.
+            msl = mask.pixels.slice ()
+            ch_i = /instr/castWrap I32 canvas.h
+            cw_i = /instr/castWrap I32 canvas.w
+            my = local U32 0
+            while my < mask.height.
+                my_i = /instr/castWrap I32 my
+                py_i = (canvas.y_top - mask.bearing_y) + my_i
+                when py_i >= 0 and py_i < ch_i.
+                    sy_px = /refl/convert F32 (mask.bearing_y - my_i) - 0.5
+                    gy_s = sy_px / canvas.scale
+                    mx = local U32 0
+                    while mx < mask.width.
+                        cov_u8 = msl[USize my * USize mask.width + USize mx]
+                        when cov_u8 > 0.
+                            mx_i = /instr/castWrap I32 mx
+                            px_i = (mask.bearing_x - canvas.x0) + mx_i
+                            when px_i >= 0 and px_i < cw_i.
+                                sx_px = /refl/convert F32 (mask.bearing_x + mx_i) + 0.5 - canvas.sub_x
+                                gx_s = sx_px / canvas.scale
+                                gx = local gx_s
+                                gy = local gy_s
+                                when inv_m is val im.
+                                    gx <- im.xx * gx_s + im.xy * gy_s + im.dx
+                                    gy <- im.yx * gx_s + im.yy * gy_s + im.dy
+                                col = samplePaintColor colr cpal child_off gx gy fg_color
+                                cov = /refl/convert F32 cov_u8 / 255.0
+                                src_c: ColorF = [col[0] * cov, col[1] * cov, col[2] * cov, col[3] * cov]
+                                doff = (/instr/castWrap USize py_i * USize canvas.w + /instr/castWrap USize px_i) * 4
+                                cur = loadCanvasPx dst_px doff
+                                storeCanvasPx dst_px doff (blendSrcOver cur src_c)
+                        mx <- mx + 1
+                my <- my + 1
+        else
+            ;; Complex child paint (e.g. transformed gradient or nested composite): evaluate into scratch layer.
+            layer = local (/mem/ArrayList R U8).empty
+            defer layer.deinit ()
+            layer.resizeFill (USize canvas.w * USize canvas.h * 4) 0
+            evalColrV1Paint R face colr cpal child_off xform canvas fg_color (depth + 1) (layer.slice ())
+            lsl = layer.slice ()
+            msl = mask.pixels.slice ()
+            ch_i = /instr/castWrap I32 canvas.h
+            cw_i = /instr/castWrap I32 canvas.w
+            my = local U32 0
+            while my < mask.height.
+                py_i = (canvas.y_top - mask.bearing_y) + /instr/castWrap I32 my
+                when py_i >= 0 and py_i < ch_i.
+                    mx = local U32 0
+                    while mx < mask.width.
+                        cov_u8 = msl[USize my * USize mask.width + USize mx]
+                        when cov_u8 > 0.
+                            px_i = (mask.bearing_x - canvas.x0) + /instr/castWrap I32 mx
+                            when px_i >= 0 and px_i < cw_i.
+                                doff = (/instr/castWrap USize py_i * USize canvas.w + /instr/castWrap USize px_i) * 4
+                                col = loadCanvasPx lsl doff
+                                cov = /refl/convert F32 cov_u8 / 255.0
+                                src_c: ColorF = [col[0] * cov, col[1] * cov, col[2] * cov, col[3] * cov]
+                                cur = loadCanvasPx dst_px doff
+                                storeCanvasPx dst_px doff (blendSrcOver cur src_c)
+                        mx <- mx + 1
+                my <- my + 1
+    else if fmt == 11.
+        ;; PaintColrGlyph
+        when paint_off + 3 > colr.len. return
+        ref_gid = U32 (readU16BE colr (paint_off + 1))
+        when findColrV1Base colr ref_gid is val ref_off.
+            evalColrV1Paint R face colr cpal ref_off xform canvas fg_color (depth + 1) dst_px
+    else if fmt >= 2 and fmt <= 9.
+        ;; Unmasked solid/gradient paint filling the active canvas (typically inside PaintGlyph/PaintComposite).
+        inv_m = invertAffine xform
+        py = local U32 0
+        while py < canvas.h.
+            sy_px = /refl/convert F32 (canvas.y_top - /instr/castWrap I32 py) - 0.5
+            gy_s = sy_px / canvas.scale
+            px = local U32 0
+            while px < canvas.w.
+                sx_px = /refl/convert F32 (canvas.x0 + /instr/castWrap I32 px) + 0.5 - canvas.sub_x
+                gx_s = sx_px / canvas.scale
+                gx = local gx_s
+                gy = local gy_s
+                when inv_m is val im.
+                    gx <- im.xx * gx_s + im.xy * gy_s + im.dx
+                    gy <- im.yx * gx_s + im.yy * gy_s + im.dy
+                src_c = samplePaintColor colr cpal paint_off gx gy fg_color
+                doff = (USize py * USize canvas.w + USize px) * 4
+                cur = loadCanvasPx dst_px doff
+                storeCanvasPx dst_px doff (blendSrcOver cur src_c)
+                px <- px + 1
+            py <- py + 1
+    else if fmt >= 12 and fmt <= 31.
+        when readTransformPaint colr paint_off is val tp.
+            next_m = mulAffine xform tp.xform
+            evalColrV1Paint R face colr cpal tp.child_off next_m canvas fg_color (depth + 1) dst_px
+    else when fmt == 32.
+        ;; PaintComposite: blend `src_paint` over `backdrop_paint` using `mode`.
+        when paint_off + 8 > colr.len. return
+        src_off = paint_off + readU24BE colr (paint_off + 1)
+        mode = colr[paint_off + 4]
+        bg_off = paint_off + readU24BE colr (paint_off + 5)
+        nbytes = USize canvas.w * USize canvas.h * 4
+        bg_buf = local (/mem/ArrayList R U8).empty
+        defer bg_buf.deinit ()
+        bg_buf.resizeFill nbytes 0
+        src_buf = local (/mem/ArrayList R U8).empty
+        defer src_buf.deinit ()
+        src_buf.resizeFill nbytes 0
+
+        evalColrV1Paint R face colr cpal bg_off xform canvas fg_color (depth + 1) (bg_buf.slice ())
+        evalColrV1Paint R face colr cpal src_off xform canvas fg_color (depth + 1) (src_buf.slice ())
+        bsl = bg_buf.slice ()
+        ssl = src_buf.slice ()
+        po = local USize 0
+        while po + 3 < nbytes.
+            bc = loadCanvasPx bsl po
+            sc = loadCanvasPx ssl po
+            blended = blendComposite mode bc sc
+            when blended[3] > 0.0001.
+                cur = loadCanvasPx dst_px po
+                storeCanvasPx dst_px po (blendSrcOver cur blended)
+            po <- po + 4
+
+private collectV1Bounds = fun
+    R: Region
+    face: ptr $Rf (ttf/FontFace $Rsrc)
+    colr: ptr $Rc slice U8
+    paint_off: USize
+    xform: Affine
+    depth: U8
+    has_b: ptr $Rh Bool
+    min_x: ptr $R1 F32
+    max_x: ptr $R2 F32
+    min_y: ptr $R3 F32
+    max_y: ptr $R4 F32
+-> () with [
+    /mem/Read Rf
+    /mem/Read Rsrc
+    /mem/Read Rc
+    /mem/ReadWrite Rh
+    /mem/ReadWrite R1
+    /mem/ReadWrite R2
+    /mem/ReadWrite R3
+    /mem/ReadWrite R4
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when depth >= max_paint_depth or paint_off >= colr.len. return
+    fmt = colr[paint_off]
+    if fmt == 1.
+        when paint_off + 6 > colr.len or colr.len < 22. return
+        n_layers = USize colr[paint_off + 1]
+        first_idx = USize (readU32BE colr (paint_off + 2))
+        ll = USize (readU32BE colr 18)
+        when ll == 0 or ll + 4 > colr.len. return
+        tot = USize (readU32BE colr ll)
+        i = local USize 0
+        while i < n_layers and first_idx + i < tot.
+            lo = ll + 4 + (first_idx + i) * 4
+            when lo + 4 > colr.len. break
+            collectV1Bounds R face colr (ll + USize (readU32BE colr lo)) xform (depth + 1) has_b min_x max_x min_y max_y
+            i <- i + 1
+    else if fmt == 10.
+        when paint_off + 6 > colr.len. return
+        gid = U32 (readU16BE colr (paint_off + 4))
+        ol = local face.glyphOutline R gid
+        defer ol.deinit ()
+        when ol.isEmpty (). return
+        ;; Transform the 4 corners of the glyph outline bounds.
+        xs = local [ol.x_min, ol.x_max]
+        ys = local [ol.y_min, ol.y_max]
+        xi = local USize 0
+        while xi < 2.
+            yi = local USize 0
+            while yi < 2.
+                tx = xform.xx * xs[xi] + xform.xy * ys[yi] + xform.dx
+                ty = xform.yx * xs[xi] + xform.yy * ys[yi] + xform.dy
+                if not has_b.*.
+                    has_b.* <- true
+                    min_x.* <- tx
+                    max_x.* <- tx
+                    min_y.* <- ty
+                    max_y.* <- ty
+                else
+                    when tx < min_x.*. min_x.* <- tx
+                    when tx > max_x.*. max_x.* <- tx
+                    when ty < min_y.*. min_y.* <- ty
+                    when ty > max_y.*. max_y.* <- ty
+                yi <- yi + 1
+            xi <- xi + 1
+    else if fmt == 11.
+        when paint_off + 3 > colr.len. return
+        ref_gid = U32 (readU16BE colr (paint_off + 1))
+        when findColrV1Base colr ref_gid is val roff.
+            collectV1Bounds R face colr roff xform (depth + 1) has_b min_x max_x min_y max_y
+    else if fmt >= 12 and fmt <= 31.
+        when readTransformPaint colr paint_off is val tp.
+            collectV1Bounds R face colr tp.child_off (mulAffine xform tp.xform) (depth + 1) has_b min_x max_x min_y max_y
+    else when fmt == 32.
+        when paint_off + 8 > colr.len. return
+        src_off = paint_off + readU24BE colr (paint_off + 1)
+        bg_off = paint_off + readU24BE colr (paint_off + 5)
+        collectV1Bounds R face colr bg_off xform (depth + 1) has_b min_x max_x min_y max_y
+        collectV1Bounds R face colr src_off xform (depth + 1) has_b min_x max_x min_y max_y
+
+private findClipBox = fun colr: ptr $Rc slice U8, gid: U32 -> opt array 4 F32 with [/mem/Read Rc].
+    when colr.len < 26. return null
+    clip_list_off = USize (readU32BE colr 22)
+    when clip_list_off == 0 or clip_list_off + 5 > colr.len. return null
+    n_clips = USize (readU32BE colr (clip_list_off + 1))
+    when clip_list_off + 5 + n_clips * 7 > colr.len. return null
+    lo = local USize 0
+    hi = local n_clips
+    while lo < hi.
+        mid = lo + ((hi - lo) bshr 1)
+        rec = clip_list_off + 5 + mid * 7
+        s_gid = U32 (readU16BE colr rec)
+        e_gid = U32 (readU16BE colr (rec + 2))
+        if gid < s_gid.
+            hi <- mid
+        else if gid > e_gid.
+            lo <- mid + 1
+        else
+            box_off = clip_list_off + readU24BE colr (rec + 4)
+            when box_off + 9 > colr.len. return null
+            return [
+                /refl/convert F32 (readI16BE colr (box_off + 1))
+                /refl/convert F32 (readI16BE colr (box_off + 3))
+                /refl/convert F32 (readI16BE colr (box_off + 5))
+                /refl/convert F32 (readI16BE colr (box_off + 7))
+            ]
+    null
+
+;;; Rasterize a `COLR` v1 or v0 color glyph from `face` at physical size `target_px` and subpixel `sub_x`.
+public rasterizeColrGlyph = fun
+    R: Region
+    face: ptr $Rf (ttf/FontFace $Rsrc)
+    gid: U32
+    target_px: F32
+    sub_x: F32
+    fg_color: ColorF
+-> opt (cbdt/RasterizedColorGlyph R) with [
+    /mem/Read Rf
+    /mem/Read Rsrc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    colr = face.colrSlice () orelse return null
+    cpal = face.cpalSlice () orelse return null
+    when not target_px > 0.0 or face.units_per_em == 0. return null
+    scale = target_px / /refl/convert F32 face.units_per_em
+
+    ;; Prefer COLR v1 paint graph when present for `gid`.
+    when findColrV1Base colr gid is val paint_off.
+        has_b = local false
+        min_x = local F32 0.0
+        max_x = local F32 0.0
+        min_y = local F32 0.0
+        max_y = local F32 0.0
+        if findClipBox colr gid is val cb.
+            has_b <- true
+            min_x <- cb[0]
+            min_y <- cb[1]
+            max_x <- cb[2]
+            max_y <- cb[3]
+        else
+            collectV1Bounds R face colr paint_off Affine{} 0 @has_b @min_x @max_x @min_y @max_y
+        unless has_b. return null
+
+        ix0 = /instr/floatToIntSat I32 (/math/floor (min_x * scale + sub_x))
+        ix1 = /instr/floatToIntSat I32 (/math/ceil (max_x * scale + sub_x))
+        iy0 = /instr/floatToIntSat I32 (/math/floor (min_y * scale))
+        iy1 = /instr/floatToIntSat I32 (/math/ceil (max_y * scale))
+        when ix1 <= ix0 or iy1 <= iy0. return null
+        w = /math/min (/instr/castWrap U32 (ix1 - ix0)) max_color_dim
+        h = /math/min (/instr/castWrap U32 (iy1 - iy0)) max_color_dim
+
+        out = local (cbdt/RasterizedColorGlyph R){
+            .width = w
+            .height = h
+            .bearing_x = ix0
+            .bearing_y = iy1
+        }
+        unwind defer out.deinit ()
+        out.pixels.resizeFill (USize w * USize h * 4) 0
+        canvas = PaintCanvas{ .x0 = ix0, .y_top = iy1, .w = w, .h = h, .scale = scale, .sub_x = sub_x }
+        evalColrV1Paint R face colr cpal paint_off Affine{} canvas fg_color 0 (out.pixels.slice ())
+        return out
+
+    ;; Fall back to COLR v0 layered palette glyph.
+    v0 = findColrV0Base colr gid orelse return null
+    layer_off = USize (readU32BE colr 8)
+    n_total = USize (readU16BE colr 12)
+    when v0.count == 0 or USize v0.first + USize v0.count > n_total. return null
+    when layer_off + n_total * 4 > colr.len. return null
+
+    ;; Compute union bounding box across all COLR v0 layers.
+    has_b = local false
+    ix0 = local I32 0
+    ix1 = local I32 0
+    iy0 = local I32 0
+    iy1 = local I32 0
+    li = local USize 0
+    while li < USize v0.count.
+        rec = layer_off + (USize v0.first + li) * 4
+        lgid = U32 (readU16BE colr rec)
+        ol = local face.glyphOutline R lgid
+        defer ol.deinit ()
+        unless ol.isEmpty ().
+            lx0 = /instr/floatToIntSat I32 (/math/floor (ol.x_min * scale + sub_x))
+            lx1 = /instr/floatToIntSat I32 (/math/ceil (ol.x_max * scale + sub_x))
+            ly0 = /instr/floatToIntSat I32 (/math/floor (ol.y_min * scale))
+            ly1 = /instr/floatToIntSat I32 (/math/ceil (ol.y_max * scale))
+            if not has_b.
+                has_b <- true
+                ix0 <- lx0
+                ix1 <- lx1
+                iy0 <- ly0
+                iy1 <- ly1
+            else
+                when lx0 < ix0. ix0 <- lx0
+                when lx1 > ix1. ix1 <- lx1
+                when ly0 < iy0. iy0 <- ly0
+                when ly1 > iy1. iy1 <- ly1
+        li <- li + 1
+
+    when not has_b or ix1 <= ix0 or iy1 <= iy0. return null
+    w = /math/min (/instr/castWrap U32 (ix1 - ix0)) max_color_dim
+    h = /math/min (/instr/castWrap U32 (iy1 - iy0)) max_color_dim
+
+    out = local (cbdt/RasterizedColorGlyph R){
+        .width = w
+        .height = h
+        .bearing_x = ix0
+        .bearing_y = iy1
+    }
+    unwind defer out.deinit ()
+    out.pixels.resizeFill (USize w * USize h * 4) 0
+    dsl = out.pixels.slice ()
+
+    h_i = /instr/castWrap I32 h
+    w_i = /instr/castWrap I32 w
+    li <- 0
+    while li < USize v0.count.
+        rec = layer_off + (USize v0.first + li) * 4
+        lgid = U32 (readU16BE colr rec)
+        pidx = readU16BE colr (rec + 2)
+        col = premulF (readPaletteColor cpal pidx 1.0 fg_color)
+        when col[3] > 0.0001.
+            mask = local raster/rasterizeGlyph R face lgid target_px sub_x
+            defer mask.deinit ()
+            msl = mask.pixels.slice ()
+            my = local U32 0
+            while my < mask.height.
+                py_i = (iy1 - mask.bearing_y) + /instr/castWrap I32 my
+                when py_i >= 0 and py_i < h_i.
+                    mx = local U32 0
+                    while mx < mask.width.
+                        cov_u8 = msl[USize my * USize mask.width + USize mx]
+                        when cov_u8 > 0.
+                            px_i = (mask.bearing_x - ix0) + /instr/castWrap I32 mx
+                            when px_i >= 0 and px_i < w_i.
+                                cov = /refl/convert F32 cov_u8 / 255.0
+                                src_c: ColorF = [col[0] * cov, col[1] * cov, col[2] * cov, col[3] * cov]
+                                doff = (/instr/castWrap USize py_i * USize w + /instr/castWrap USize px_i) * 4
+                                cur = loadCanvasPx dsl doff
+                                storeCanvasPx dsl doff (blendSrcOver cur src_c)
+                        mx <- mx + 1
+                my <- my + 1
+        li <- li + 1
+    out

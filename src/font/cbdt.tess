@@ -1,0 +1,392 @@
+;;; Freestanding OpenType `CBLC` / `CBDT` color bitmap glyph decoder & resampler (`~/font/cbdt`).
+;;;
+;;; Parses `CBLC` v2/v3 strike records and IndexSubTables (Formats 1 through 5), extracts PNG
+;;; payloads from `CBDT` (Formats 17, 18, and 19) via `~/font/png`, and resamples premultiplied
+;;; `RGBA8` emoji bitmaps cleanly to any target physical pixel size.
+
+png = ~/font/png
+
+;;; Rasterized premultiplied `RGBA8` color glyph bitmap ready for `GlyphAtlas.insertColorBitmap`.
+public RasterizedColorGlyph = fun R: Region -> Type. newtype struct {
+    ;;; Bitmap width in physical pixels.
+    .width: U32 = 0
+    ;;; Bitmap height in physical pixels.
+    .height: U32 = 0
+    ;;; Horizontal offset from glyph origin to left edge of bitmap in physical pixels.
+    .bearing_x: I32 = 0
+    ;;; Vertical offset from baseline to top edge of bitmap in physical pixels (positive upward).
+    .bearing_y: I32 = 0
+    ;;; Row-major premultiplied `RGBA8` pixel data (`width * height * 4` bytes).
+    .pixels: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+} with
+    ;;; Empty `0x0` color glyph.
+    empty = Self{}
+
+    ;;; Release owned pixel storage.
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+        self.pixels.deinit ()
+
+private readU16BE = fun data: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
+    (U16 data[off] bshl 8) bor U16 data[off + 1]
+
+private readU32BE = fun data: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+    (U32 data[off] bshl 24)
+        bor (U32 data[off + 1] bshl 16)
+        bor (U32 data[off + 2] bshl 8)
+        bor U32 data[off + 3]
+
+private StrikeHit = struct {
+    .cbdt_off: USize = 0
+    .cbdt_len: USize = 0
+    .image_format: U16 = 0
+    .strike_ppem: U8 = 0
+    .has_sub_metrics: Bool = false
+    .sub_w: U8 = 0
+    .sub_h: U8 = 0
+    .sub_bx: I8 = 0
+    .sub_by: I8 = 0
+}
+
+private findGlyphInStrike = fun
+    cblc: ptr $Rc slice U8
+    strike_off: USize
+    gid: U32
+-> opt StrikeHit with [/mem/Read Rc].
+    when strike_off + 48 > cblc.len. return null
+    idx_arr_off = USize (readU32BE cblc strike_off)
+    num_sub = USize (readU32BE cblc (strike_off + 8))
+    ppem_y = cblc[strike_off + 45]
+    ppem_x = cblc[strike_off + 44]
+    ppem = if ppem_y > 0. ppem_y else ppem_x
+    when ppem == 0. return null
+
+    si = local USize 0
+    while si < num_sub.
+        ao = idx_arr_off + si * 8
+        when ao + 8 > cblc.len. break
+        first_g = U32 (readU16BE cblc ao)
+        last_g = U32 (readU16BE cblc (ao + 2))
+        when gid >= first_g and gid <= last_g.
+            add_off = USize (readU32BE cblc (ao + 4))
+            sub = idx_arr_off + add_off
+            when sub + 8 > cblc.len. return null
+            ifmt = readU16BE cblc sub
+            imgfmt = readU16BE cblc (sub + 2)
+            base_off = USize (readU32BE cblc (sub + 4))
+            g_idx = USize (gid - first_g)
+
+            if ifmt == 1.
+                ;; Format 1: variable-size 4-byte offsets.
+                o1 = sub + 8 + g_idx * 4
+                when o1 + 8 > cblc.len. return null
+                a = USize (readU32BE cblc o1)
+                b = USize (readU32BE cblc (o1 + 4))
+                when b <= a. return null
+                return StrikeHit{
+                    .cbdt_off = base_off + a
+                    .cbdt_len = b - a
+                    .image_format = imgfmt
+                    .strike_ppem = ppem
+                }
+            else if ifmt == 2.
+                ;; Format 2: constant image size + shared BigGlyphMetrics (8 bytes).
+                when sub + 20 > cblc.len. return null
+                img_sz = USize (readU32BE cblc (sub + 8))
+                when img_sz == 0. return null
+                return StrikeHit{
+                    .cbdt_off = base_off + g_idx * img_sz
+                    .cbdt_len = img_sz
+                    .image_format = imgfmt
+                    .strike_ppem = ppem
+                    .has_sub_metrics = true
+                    .sub_h = cblc[sub + 12]
+                    .sub_w = cblc[sub + 13]
+                    .sub_bx = /refl/bitCast I8 cblc[sub + 14]
+                    .sub_by = /refl/bitCast I8 cblc[sub + 15]
+                }
+            else if ifmt == 3.
+                ;; Format 3: variable-size 2-byte offsets.
+                o1 = sub + 8 + g_idx * 2
+                when o1 + 4 > cblc.len. return null
+                a = USize (readU16BE cblc o1)
+                b = USize (readU16BE cblc (o1 + 2))
+                when b <= a. return null
+                return StrikeHit{
+                    .cbdt_off = base_off + a
+                    .cbdt_len = b - a
+                    .image_format = imgfmt
+                    .strike_ppem = ppem
+                }
+            else if ifmt == 4.
+                ;; Format 4: sparse `(gid: U16, offset: U16)` pairs.
+                when sub + 12 > cblc.len. return null
+                ng = USize (readU32BE cblc (sub + 8))
+                lo = local USize 0
+                hi = local ng
+                while lo < hi.
+                    mid = lo + ((hi - lo) bshr 1)
+                    po = sub + 12 + mid * 4
+                    when po + 8 > cblc.len. return null
+                    pg = U32 (readU16BE cblc po)
+                    if gid < pg.
+                        hi <- mid
+                    else if gid > pg.
+                        lo <- mid + 1
+                    else
+                        a = USize (readU16BE cblc (po + 2))
+                        b = USize (readU16BE cblc (po + 6))
+                        when b <= a. return null
+                        return StrikeHit{
+                            .cbdt_off = base_off + a
+                            .cbdt_len = b - a
+                            .image_format = imgfmt
+                            .strike_ppem = ppem
+                        }
+                return null
+            else when ifmt == 5.
+                ;; Format 5: constant size + shared BigGlyphMetrics + sparse sorted `gid: U16` list.
+                when sub + 24 > cblc.len. return null
+                img_sz = USize (readU32BE cblc (sub + 8))
+                ng = USize (readU32BE cblc (sub + 20))
+                when img_sz == 0. return null
+                lo = local USize 0
+                hi = local ng
+                while lo < hi.
+                    mid = lo + ((hi - lo) bshr 1)
+                    go = sub + 24 + mid * 2
+                    when go + 2 > cblc.len. return null
+                    pg = U32 (readU16BE cblc go)
+                    if gid < pg.
+                        hi <- mid
+                    else if gid > pg.
+                        lo <- mid + 1
+                    else
+                        return StrikeHit{
+                            .cbdt_off = base_off + mid * img_sz
+                            .cbdt_len = img_sz
+                            .image_format = imgfmt
+                            .strike_ppem = ppem
+                            .has_sub_metrics = true
+                            .sub_h = cblc[sub + 12]
+                            .sub_w = cblc[sub + 13]
+                            .sub_bx = /refl/bitCast I8 cblc[sub + 14]
+                            .sub_by = /refl/bitCast I8 cblc[sub + 15]
+                        }
+                return null
+        si <- si + 1
+    null
+
+;;; Return `true` when `cblc` contains a bitmap strike entry for `gid`.
+public hasCbdtGlyph = fun cblc: ptr $Rc slice U8, gid: U32 -> Bool with [/mem/Read Rc].
+    when cblc.len < 8. return false
+    num_sizes = USize (readU32BE cblc 4)
+    s = local USize 0
+    while s < num_sizes.
+        so = 8 + s * 48
+        when so + 48 > cblc.len. break
+        when findGlyphInStrike cblc so gid != null. return true
+        s <- s + 1
+    false
+
+;;; Resample a premultiplied `RGBA8` source image cleanly to `dst_w x dst_h` (box-area downsample / bilinear upsample).
+private resamplePremulRgba = fun
+    R: Region
+    src: ptr $Rs slice U8
+    src_w: U32
+    src_h: U32
+    dst_w: U32
+    dst_h: U32
+    out: ptr $Ro (/mem/ArrayList R U8)
+-> () with [/mem/Read Rs, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out.clear ()
+    out.resizeFill (USize dst_w * USize dst_h * 4) 0
+    dsl = out.slice ()
+    sw_f = /refl/convert F32 src_w
+    sh_f = /refl/convert F32 src_h
+    dw_f = /refl/convert F32 dst_w
+    dh_f = /refl/convert F32 dst_h
+
+    if dst_w <= src_w and dst_h <= src_h.
+        ;; Exact area-weighted box filter for crisp downsampling of large emoji PNGs (e.g. 136x128 -> 20x19).
+        dy = local U32 0
+        while dy < dst_h.
+            sy0 = /refl/convert F32 dy * sh_f / dh_f
+            sy1 = /refl/convert F32 (dy + 1) * sh_f / dh_f
+            iy0 = /instr/floatToIntSat U32 (/math/floor sy0)
+            iy1 = /math/min src_h (/instr/floatToIntSat U32 (/math/ceil sy1))
+            dx = local U32 0
+            while dx < dst_w.
+                sx0 = /refl/convert F32 dx * sw_f / dw_f
+                sx1 = /refl/convert F32 (dx + 1) * sw_f / dw_f
+                ix0 = /instr/floatToIntSat U32 (/math/floor sx0)
+                ix1 = /math/min src_w (/instr/floatToIntSat U32 (/math/ceil sx1))
+
+                acc_r = local F32 0.0
+                acc_g = local F32 0.0
+                acc_b = local F32 0.0
+                acc_a = local F32 0.0
+                acc_w = local F32 0.0
+                iy = local iy0
+                while iy < iy1.
+                    fy = /refl/convert F32 iy
+                    wy = /math/min (fy + 1.0) sy1 - /math/max fy sy0
+                    when wy > 0.0.
+                        row_off = USize iy * USize src_w * 4
+                        ix = local ix0
+                        while ix < ix1.
+                            fx = /refl/convert F32 ix
+                            wx = /math/min (fx + 1.0) sx1 - /math/max fx sx0
+                            when wx > 0.0.
+                                w = wx * wy
+                                po = row_off + USize ix * 4
+                                acc_r <- acc_r + /refl/convert F32 src[po] * w
+                                acc_g <- acc_g + /refl/convert F32 src[po + 1] * w
+                                acc_b <- acc_b + /refl/convert F32 src[po + 2] * w
+                                acc_a <- acc_a + /refl/convert F32 src[po + 3] * w
+                                acc_w <- acc_w + w
+                            ix <- ix + 1
+                    iy <- iy + 1
+
+                doff = (USize dy * USize dst_w + USize dx) * 4
+                when acc_w > 0.0.
+                    inv = 1.0 / acc_w
+                    dsl[doff] <- /instr/floatToIntSat U8 (/math/clamp (/math/round (acc_r * inv)) 0.0 255.0)
+                    dsl[doff + 1] <- /instr/floatToIntSat U8 (/math/clamp (/math/round (acc_g * inv)) 0.0 255.0)
+                    dsl[doff + 2] <- /instr/floatToIntSat U8 (/math/clamp (/math/round (acc_b * inv)) 0.0 255.0)
+                    dsl[doff + 3] <- /instr/floatToIntSat U8 (/math/clamp (/math/round (acc_a * inv)) 0.0 255.0)
+                dx <- dx + 1
+            dy <- dy + 1
+    else
+        ;; Smooth bilinear interpolation when upscaling a strike.
+        dy = local U32 0
+        while dy < dst_h.
+            fy = (/refl/convert F32 dy + 0.5) * sh_f / dh_f - 0.5
+            cy = /math/clamp fy 0.0 (sh_f - 1.0)
+            y0 = /instr/floatToIntSat U32 (/math/floor cy)
+            y1 = /math/min (src_h - 1) (y0 + 1)
+            ty = cy - /refl/convert F32 y0
+            dx = local U32 0
+            while dx < dst_w.
+                fx = (/refl/convert F32 dx + 0.5) * sw_f / dw_f - 0.5
+                cx = /math/clamp fx 0.0 (sw_f - 1.0)
+                x0 = /instr/floatToIntSat U32 (/math/floor cx)
+                x1 = /math/min (src_w - 1) (x0 + 1)
+                tx = cx - /refl/convert F32 x0
+
+                p00 = (USize y0 * USize src_w + USize x0) * 4
+                p10 = (USize y0 * USize src_w + USize x1) * 4
+                p01 = (USize y1 * USize src_w + USize x0) * 4
+                p11 = (USize y1 * USize src_w + USize x1) * 4
+                w00 = (1.0 - tx) * (1.0 - ty)
+                w10 = tx * (1.0 - ty)
+                w01 = (1.0 - tx) * ty
+                w11 = tx * ty
+
+                doff = (USize dy * USize dst_w + USize dx) * 4
+                ch = local USize 0
+                while ch < 4.
+                    v = /refl/convert F32 src[p00 + ch] * w00
+                        + /refl/convert F32 src[p10 + ch] * w10
+                        + /refl/convert F32 src[p01 + ch] * w01
+                        + /refl/convert F32 src[p11 + ch] * w11
+                    dsl[doff + ch] <- /instr/floatToIntSat U8 (/math/clamp (/math/round v) 0.0 255.0)
+                    ch <- ch + 1
+                dx <- dx + 1
+            dy <- dy + 1
+
+;;; Decode and resample glyph `gid` from `cblc`/`cbdt` at physical size `target_px`.
+public rasterizeCbdtGlyph = fun
+    R: Region
+    cblc: ptr $Rc slice U8
+    cbdt: ptr $Rd slice U8
+    gid: U32
+    target_px: F32
+-> opt (RasterizedColorGlyph R) with [
+    /mem/Read Rc
+    /mem/Read Rd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when cblc.len < 8 or cbdt.len < 4 or not target_px > 0.0. return null
+    num_sizes = USize (readU32BE cblc 4)
+    want_ppem = /math/clamp (/math/round target_px) 1.0 255.0
+    want_u = /instr/floatToIntSat U32 want_ppem
+
+    ;; Pick the smallest strike with ppem >= target_px (or largest strike if all are smaller).
+    best_hit = local (opt StrikeHit) null
+    best_ppem = local U32 0
+    s = local USize 0
+    while s < num_sizes.
+        so = 8 + s * 48
+        when so + 48 > cblc.len. break
+        when findGlyphInStrike cblc so gid is val hit.
+            hp = U32 hit.strike_ppem
+            take = match best_hit.
+                null => true
+                val _ =>
+                    if best_ppem >= want_u.
+                        hp >= want_u and hp < best_ppem
+                    else
+                        hp > best_ppem
+            when take.
+                best_hit <- hit
+                best_ppem <- hp
+        s <- s + 1
+
+    hit = best_hit orelse return null
+    when hit.cbdt_off >= cbdt.len or hit.cbdt_len > cbdt.len - hit.cbdt_off. return null
+    rec = hit.cbdt_off
+
+    bx = local I32 0
+    by = local I32 0
+    png_off = local USize 0
+    png_len = local USize 0
+
+    if hit.image_format == 17.
+        ;; Format 17: SmallGlyphMetrics (5 bytes) + dataLen (4 bytes) + PNG.
+        when hit.cbdt_len < 9. return null
+        bx <- I32 (/refl/bitCast I8 cbdt[rec + 2])
+        by <- I32 (/refl/bitCast I8 cbdt[rec + 3])
+        png_len <- USize (readU32BE cbdt (rec + 5))
+        png_off <- rec + 9
+    else if hit.image_format == 18.
+        ;; Format 18: BigGlyphMetrics (8 bytes) + dataLen (4 bytes) + PNG.
+        when hit.cbdt_len < 12. return null
+        bx <- I32 (/refl/bitCast I8 cbdt[rec + 2])
+        by <- I32 (/refl/bitCast I8 cbdt[rec + 3])
+        png_len <- USize (readU32BE cbdt (rec + 8))
+        png_off <- rec + 12
+    else if hit.image_format == 19.
+        ;; Format 19: dataLen (4 bytes) + PNG, metrics from IndexSubTable.
+        when hit.cbdt_len < 4. return null
+        bx <- I32 hit.sub_bx
+        by <- I32 hit.sub_by
+        png_len <- USize (readU32BE cbdt rec)
+        png_off <- rec + 4
+    else
+        return null
+
+    when png_len == 0 or png_off + png_len > cbdt.len. return null
+    img = local png/decodePng R cbdt[png_off ..< png_off + png_len] orelse return null
+    defer img.deinit ()
+    when img.width == 0 or img.height == 0. return null
+
+    ratio = target_px / /refl/convert F32 hit.strike_ppem
+    dst_w = /math/clamp (/instr/floatToIntSat U32 (/math/round (/refl/convert F32 img.width * ratio))) 1 512
+    dst_h = /math/clamp (/instr/floatToIntSat U32 (/math/round (/refl/convert F32 img.height * ratio))) 1 512
+    dst_bx = /instr/floatToIntSat I32 (/math/round (/refl/convert F32 bx * ratio))
+    dst_by = /instr/floatToIntSat I32 (/math/round (/refl/convert F32 by * ratio))
+
+    out = local (RasterizedColorGlyph R){
+        .width = dst_w
+        .height = dst_h
+        .bearing_x = dst_bx
+        .bearing_y = dst_by
+    }
+    unwind defer out.deinit ()
+    if dst_w == img.width and dst_h == img.height.
+        out.pixels.appendSlice (img.pixels.slice ())
+    else
+        resamplePremulRgba R (img.pixels.slice ()) img.width img.height dst_w dst_h @out.pixels
+    out

@@ -84,3 +84,120 @@ test vietnamese_multi_mark_nfc_recomposition = fun () -> () with [
         sl = sb.glyphSlice ()
         /testing/expectEqual (USize 1) sl.len
         /testing/expectEqual (U32 0x1EAD) sl[0].cp
+
+private makeSingleGlyphBaked = fun
+    glyphs: ptr $Rg slice ~/font/baked/BakedGlyph
+    pixels: ptr Rg slice U8
+-> ~/font/baked/BakedFont Rg with [/mem/Read Rg].
+    (~/font/baked/BakedFont Rg){
+        .base_size = 16.0
+        .ascent = 14.0
+        .descent = -2.0
+        .line_gap = 0.0
+        .atlas_width = 8
+        .atlas_height = 8
+        .glyphs = glyphs
+        .kerns = /mem/emptySlice Rg ~/font/baked/BakedKern
+        .pixels = pixels
+    }
+
+test font_fallback_cluster_atomic_han_unification_and_emoji_routing = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        ;; Build 4 disjoint baked fonts: Latin (A, B, ' '), JP Han (U+76F4), SC Han (U+76F4),
+        ;; Outline Symbol (U+2764), and Emoji (U+2764, U+1F680).
+        px = local [U8 255] ** 64
+        g_lat = local [
+            ~/font/baked/BakedGlyph{ .cp = ' ', .glyph_id = 1, .advance_q8 = 2048 }
+            ~/font/baked/BakedGlyph{ .cp = 'A', .glyph_id = 2, .advance_q8 = 2048 }
+            ~/font/baked/BakedGlyph{ .cp = 'B', .glyph_id = 3, .advance_q8 = 2048 }
+        ]
+        g_han = local [
+            ~/font/baked/BakedGlyph{ .cp = 0x76F4, .glyph_id = 10, .advance_q8 = 4096 }
+        ]
+        g_sym = local [
+            ~/font/baked/BakedGlyph{ .cp = 0x2764, .glyph_id = 20, .advance_q8 = 4096 }
+        ]
+        g_emo = local [
+            ~/font/baked/BakedGlyph{ .cp = 0x2764, .glyph_id = 30, .advance_q8 = 4096 }
+            ~/font/baked/BakedGlyph{ .cp = 0x1F680, .glyph_id = 31, .advance_q8 = 4096 }
+        ]
+
+        ;; Copy slices into 'Shared heap so FontRegistry 'Shared 'Shared borrows 'Shared cleanly.
+        b_lat = local (/mem/ArrayList 'Shared ~/font/baked/BakedGlyph).empty
+        defer b_lat.deinit ()
+        b_lat.appendSlice (@g_lat)[0 ..< 3]
+        b_jp = local (/mem/ArrayList 'Shared ~/font/baked/BakedGlyph).empty
+        defer b_jp.deinit ()
+        b_jp.appendSlice (@g_han)[0 ..< 1]
+        b_sc = local (/mem/ArrayList 'Shared ~/font/baked/BakedGlyph).empty
+        defer b_sc.deinit ()
+        b_sc.appendSlice (@g_han)[0 ..< 1]
+        b_sym = local (/mem/ArrayList 'Shared ~/font/baked/BakedGlyph).empty
+        defer b_sym.deinit ()
+        b_sym.appendSlice (@g_sym)[0 ..< 1]
+        b_emo = local (/mem/ArrayList 'Shared ~/font/baked/BakedGlyph).empty
+        defer b_emo.deinit ()
+        b_emo.appendSlice (@g_emo)[0 ..< 2]
+        b_px = local (/mem/ArrayList 'Shared U8).empty
+        defer b_px.deinit ()
+        b_px.appendSlice (@px)[0 ..< 64]
+
+        reg = local (shaper/FontRegistry 'Shared 'Shared).empty
+        defer reg.deinit ()
+        f_lat = reg.registerBaked (makeSingleGlyphBaked (b_lat.slice ()) (b_px.slice ()))
+        f_jp = reg.registerBaked (makeSingleGlyphBaked (b_jp.slice ()) (b_px.slice ()))
+        f_sc = reg.registerBaked (makeSingleGlyphBaked (b_sc.slice ()) (b_px.slice ()))
+        f_sym = reg.registerBaked (makeSingleGlyphBaked (b_sym.slice ()) (b_px.slice ()))
+        f_emo = reg.registerBaked (makeSingleGlyphBaked (b_emo.slice ()) (b_px.slice ()))
+
+        reg.setFontMeta f_jp shaper/FontEntryMeta{ .language = types/otTag "JAN " }
+        reg.setFontMeta f_sc shaper/FontEntryMeta{ .language = types/otTag "ZHS " }
+        reg.setFontMeta f_emo shaper/FontEntryMeta{ .is_emoji = true }
+
+        reg.addLanguageFallback (types/otTag "JAN ") f_jp
+        reg.addLanguageFallback (types/otTag "ZHS ") f_sc
+        reg.addScriptFallback types/Script.han f_jp
+        reg.addGlobalFallback f_sym
+        reg.addGlobalFallback f_emo
+
+        ;; Mixed Latin + Rocket splits at cluster boundary and does not let emoji swallow trailing spaces.
+        mixed = "A \u{1F680} B"
+        s0 = reg.resolveFontRun f_lat types/Script.latin types/OtTag.none mixed
+        /testing/expect. s0.font_id == f_lat
+        /testing/expectEqual (U32 2) s0.byte_len
+        s1 = reg.resolveFontRun f_lat types/Script.common types/OtTag.none mixed[2 ..< mixed.len]
+        /testing/expect. s1.font_id == f_emo
+        /testing/expectEqual (U32 4) s1.byte_len
+        s2 = reg.resolveFontRun f_lat types/Script.latin types/OtTag.none mixed[6 ..< mixed.len]
+        /testing/expect. s2.font_id == f_lat
+        /testing/expectEqual (U32 2) s2.byte_len
+
+        ;; Han Unification routes U+76F4 to f_jp for "ja" and f_sc for "zh-Hans" (even when primary is f_jp!).
+        han_jp = reg.resolveFontRun f_lat types/Script.han (types/otLanguageFromBcp47 "ja") "\u{76F4}"
+        han_sc = reg.resolveFontRun f_lat types/Script.han (types/otLanguageFromBcp47 "zh-Hans") "\u{76F4}"
+        han_override = reg.resolveFontRun f_jp types/Script.han (types/otLanguageFromBcp47 "zh-Hans") "\u{76F4}"
+        /testing/expect. han_jp.font_id == f_jp
+        /testing/expect. han_sc.font_id == f_sc
+        /testing/expect. han_override.font_id == f_sc
+
+        ;; U+FE0F routes U+2764 to emoji font, U+FE0E routes U+2764 to non-emoji symbol font.
+        h_emo = reg.resolveFontRun f_lat types/Script.common types/OtTag.none "\u{2764}\u{FE0F}"
+        h_txt = reg.resolveFontRun f_lat types/Script.common types/OtTag.none "\u{2764}\u{FE0E}"
+        /testing/expect. h_emo.font_id == f_emo
+        /testing/expect. h_txt.font_id == f_sym
+
+        ;; Single-line BiDi editor layout splits mixed Latin+Emoji into distinct VisualRuns with each FontId.
+        line = local (~/core/SingleLineLayout 'Shared).empty
+        defer line.deinit ()
+        reg.run. fun ().
+            ~/core/inline/layoutSingleLine mixed ~/core/TextStyle{ .font_id = f_lat, .font_size = 16.0 } .ltr @line
+        rsl = line.runs.slice ()
+        /testing/expectEqual (USize 3) rsl.len
+        /testing/expect. rsl[0].text_style.font_id == f_lat
+        /testing/expect. rsl[1].text_style.font_id == f_emo
+        /testing/expect. rsl[2].text_style.font_id == f_lat
+        c_after_emoji = ~/core/caretXForByte @line mixed 6
+        /testing/expect. c_after_emoji.x > 16.0

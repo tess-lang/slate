@@ -154,11 +154,11 @@ private appendU32BE = fun out: ptr $Ro (/mem/ArrayList 'Shared U8), v: U32 -> ()
         out.append (/instr/castWrap U8 ((v bshr 8) band 0xFF))
         out.append (/instr/castWrap U8 (v band 0xFF))
 
-private appendTag = fun out: ptr $Ro (/mem/ArrayList 'Shared U8), s: ptr 'Constant slice U8 -> ()
+private appendTag = fun out: ptr $Ro (/mem/ArrayList 'Shared U8), s: str 'Constant -> ()
     with [/mem/ReadWrite Ro, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
         out.appendSlice s[0 ..< 4]
 
-private writeU16BEAt = fun sl: ptr $Rs slice U8, off: USize, v: U16 -> () with [/mem/Write Rs].
+private writeU16BEAt = fun sl: str $Rs, off: USize, v: U16 -> () with [/mem/Write Rs].
     sl[off] <- /instr/castWrap U8 (v bshr 8)
     sl[off + 1] <- /instr/castWrap U8 (v band 0xFF)
 
@@ -426,8 +426,8 @@ test glyph_atlas_clear_and_unclosed_contour_rasterize = fun -> () with [
 
 private appendPngChunk = fun
     out: ptr $Ro (/mem/ArrayList 'Shared U8)
-    tag: ptr 'Constant slice U8
-    payload: ptr $Rp slice U8
+    tag: str 'Constant
+    payload: str $Rp
 -> () with [/mem/ReadWrite Ro, /mem/Read Rp, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
     appendU32BE out (/instr/castWrap U32 payload.len)
     appendTag out tag

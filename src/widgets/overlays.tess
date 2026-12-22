@@ -29,7 +29,7 @@ private TooltipState = struct {
 ;;; Display a non-capturing floating tooltip attached to `target` on hover (after `delay_sec`) or keyboard focus.
 public tooltip = fun
     target: core/Interaction
-    text: ptr $R slice U8
+    text: str $R
     desc: TooltipDesc
 -> Bool with [core/Ui, /mem/Read R].
     tt_id = core/ElementId.mixKey target.id 0x544F_4F4C_5449_5000
@@ -63,7 +63,7 @@ public tooltip = fun
 ;;; Configuration descriptor for `popover`.
 public PopoverDesc = struct {
     ;;; Optional static string label ID.
-    .id: opt ptr 'Constant slice U8 = null
+    .id: opt str 'Constant = null
     ;;; Optional explicit pre-hashed ID.
     .id_raw: opt core/ElementId = null
     ;;; Anchor point on the trigger element.
@@ -172,7 +172,7 @@ public popover = fun
 ;;; Configuration descriptor for `dropdown`.
 public DropdownDesc = struct {
     ;;; Optional static string label ID.
-    .id: opt ptr 'Constant slice U8 = null
+    .id: opt str 'Constant = null
     ;;; Optional explicit pre-hashed ID.
     .id_raw: opt core/ElementId = null
     ;;; Semantic style class for the trigger button.
@@ -197,7 +197,7 @@ private DropdownState = struct {
 
 ;;; Render a dropdown selector button with a floating keyboard-navigable menu mutating `selected`.
 public dropdown = fun
-    items: ptr $Ri slice (ptr $Rs slice U8)
+    items: ptr $Ri slice str $Rs
     selected: ptr $Ra USize
     desc: DropdownDesc
 -> controls/ChangeResult with [core/Ui, /mem/Read Ri, /mem/Read Rs, /mem/ReadWrite Ra].
@@ -372,7 +372,7 @@ public dropdown = fun
 ;;; Configuration descriptor for `modal`.
 public ModalDesc = struct {
     ;;; Optional static string label ID.
-    .id: opt ptr 'Constant slice U8 = null
+    .id: opt str 'Constant = null
     ;;; Optional explicit pre-hashed ID.
     .id_raw: opt core/ElementId = null
     ;;; Semantic style class (defaults to `core/class_modal`).

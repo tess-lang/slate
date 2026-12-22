@@ -57,14 +57,14 @@ public CffCmd = union [/attr/tagged] {
     .close
 }
 
-private readU16BE = fun data: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
+private readU16BE = fun data: str $R, off: USize -> U16 with [/mem/Read R].
     when off + 2 > data.len. return 0
     (U16 data[off] bshl 8) bor U16 data[off + 1]
 
-private readI16BE = fun data: ptr $R slice U8, off: USize -> I16 with [/mem/Read R].
+private readI16BE = fun data: str $R, off: USize -> I16 with [/mem/Read R].
     /refl/bitCast I16 (readU16BE data off)
 
-private readI32BE = fun data: ptr $R slice U8, off: USize -> I32 with [/mem/Read R].
+private readI32BE = fun data: str $R, off: USize -> I32 with [/mem/Read R].
     when off + 4 > data.len. return 0
     u = (U32 data[off] bshl 24)
         bor (U32 data[off + 1] bshl 16)
@@ -72,7 +72,7 @@ private readI32BE = fun data: ptr $R slice U8, off: USize -> I32 with [/mem/Read
         bor U32 data[off + 3]
     /refl/bitCast I32 u
 
-private readOffSize = fun data: ptr $R slice U8, off: USize, off_size: U8 -> USize with [/mem/Read R].
+private readOffSize = fun data: str $R, off: USize, off_size: U8 -> USize with [/mem/Read R].
     os = USize off_size
     when os == 0 or os > 4 or off + os > data.len. return 0
     v = local USize 0
@@ -82,7 +82,7 @@ private readOffSize = fun data: ptr $R slice U8, off: USize, off_size: U8 -> USi
         i <- i + 1
     v
 
-private parseIndex = fun data: ptr $R slice U8, off: USize, limit: USize -> opt CffIndex
+private parseIndex = fun data: str $R, off: USize, limit: USize -> opt CffIndex
     with [/mem/Read R].
         when off + 2 > limit or limit > data.len. return null
         cnt = U32 (readU16BE data off)
@@ -113,7 +113,7 @@ private parseIndex = fun data: ptr $R slice U8, off: USize, limit: USize -> opt 
             .next_off = next_off
         }
 
-private indexEntry = fun data: ptr $R slice U8, idx: CffIndex, i: U32 -> opt CffSpan
+private indexEntry = fun data: str $R, idx: CffIndex, i: U32 -> opt CffSpan
     with [/mem/Read R].
         when i >= idx.count or idx.off_size == 0. return null
         os = USize idx.off_size
@@ -131,7 +131,7 @@ private subrBias = fun count: U32 -> I32.
     else 32768
 
 ;;; Decode a CFF DICT nibble-coded real number (`b0 == 30`), advancing `pos`.
-private decodeDictReal = fun data: ptr $R slice U8, pos: ptr $Rp USize, end: USize -> F32
+private decodeDictReal = fun data: str $R, pos: ptr $Rp USize, end: USize -> F32
     with [/mem/Read R, /mem/ReadWrite Rp].
         neg = local false
         frac_div = local F32 1.0
@@ -191,7 +191,7 @@ private DictValues = struct {
     .fm_yy: F32 = 0.001
 }
 
-private parseDict = fun data: ptr $R slice U8, sp: CffSpan -> DictValues with [/mem/Read R].
+private parseDict = fun data: str $R, sp: CffSpan -> DictValues with [/mem/Read R].
     res = local DictValues{}
     pos = local sp.offset
     end = sp.offset + sp.length
@@ -272,7 +272,7 @@ private parseDict = fun data: ptr $R slice U8, sp: CffSpan -> DictValues with [/
 
 ;;; Parse a CFF v1.0 table located at `[cff_off, cff_off + cff_len)` inside `data`.
 public parseCffTable = fun
-    data: ptr $R slice U8
+    data: str $R
     cff_off: USize
     cff_len: USize
     units_per_em: U16
@@ -327,7 +327,7 @@ public parseCffTable = fun
 
 ;;; Resolve the local subroutine INDEX for `gid` (handles both standard and CID-keyed `FDSelect` Format 0 & 3).
 private localSubrsForGlyph = fun
-    data: ptr $R slice U8
+    data: str $R
     tbl: ptr $Rt CffTable
     gid: U32
 -> CffIndex with [/mem/Read R, /mem/Read Rt].
@@ -456,7 +456,7 @@ private emitCubic = fun
 
 ;;; Execute a Type 2 CharString byte span recursively (supporting `callsubr` and `callgsubr`).
 private execCharString = fun
-    data: ptr $Rd slice U8
+    data: str $Rd
     tbl: ptr $Rt CffTable
     local_subrs: CffIndex
     sp: CffSpan
@@ -776,7 +776,7 @@ public CffBounds = struct {
 
 ;;; Extract Type 2 CharString vector outline commands for `gid` into `out`, returning bounding box.
 public extractCffOutline = fun
-    data: ptr $Rd slice U8
+    data: str $Rd
     tbl: ptr $Rt CffTable
     gid: U32
     out: ptr $Ro (/mem/ArrayList $R CffCmd)

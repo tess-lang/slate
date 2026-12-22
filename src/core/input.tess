@@ -95,7 +95,7 @@ public KeyEvent = struct {
 }
 
 ;;; Return the largest valid UTF-8 codepoint boundary `<= max_bytes` inside `s`.
-public floorUtf8Boundary = fun s: ptr $R slice U8, max_bytes: USize -> USize with [/mem/Read R].
+public floorUtf8Boundary = fun s: str $R, max_bytes: USize -> USize with [/mem/Read R].
     when max_bytes >= s.len. return s.len
     n = local max_bytes
     ;; Back up past any UTF-8 continuation bytes (`10xxxxxx`) to the start of the split scalar.
@@ -210,14 +210,14 @@ public FrameInput = newtype struct {
             self.char_count <- self.char_count + 1
 
     ;;; Decode a UTF-8 string and enqueue each codepoint as a typed character.
-    pushUtf8Chars = fun self: ptr $R Self, s: ptr $Rs slice U8 -> ()
+    pushUtf8Chars = fun self: ptr $R Self, s: str $Rs -> ()
         with [/mem/ReadWrite R, /mem/Read Rs].
             it = local /unicode/utf8Iter s
             while it.next () is val cp.
                 self.pushChar cp
 
     ;;; Populate incoming clipboard paste bytes for this frame (preserving valid UTF-8 boundaries).
-    setPasteText = fun self: ptr $R Self, s: ptr $Rs slice U8 -> ()
+    setPasteText = fun self: ptr $R Self, s: str $Rs -> ()
         with [/mem/ReadWrite R, /mem/Read Rs].
             n = floorUtf8Boundary s 1024
             i = local USize 0
@@ -297,7 +297,7 @@ public FrameOutput = newtype struct {
     empty = Self{}
 
     ;;; Record UTF-8 text to be copied to the host clipboard (preserving valid UTF-8 boundaries).
-    setClipboardCopy = fun self: ptr $R Self, s: ptr $Rs slice U8 -> ()
+    setClipboardCopy = fun self: ptr $R Self, s: str $Rs -> ()
         with [/mem/ReadWrite R, /mem/Read Rs].
             n = floorUtf8Boundary s 1024
             i = local USize 0
@@ -307,7 +307,7 @@ public FrameOutput = newtype struct {
             self.clipboard_copy_len <- /instr/castWrap U16 n
 
     ;;; Return the slice of outgoing clipboard copy bytes.
-    clipboardCopySlice = fun self: ptr $R Self -> ptr R slice U8 with [/mem/Read R].
+    clipboardCopySlice = fun self: ptr $R Self -> str R with [/mem/Read R].
         self.clipboard_copy[0 ..< USize self.clipboard_copy_len]
 
 ;;; Z-ordered hit-test record emitted in Pass 6 and queried on the following frame.

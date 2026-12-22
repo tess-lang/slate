@@ -204,7 +204,7 @@ public assembleParagraph = fun
 
 private bidiLevelAtByte = fun
     offs: ptr $Ro slice U32
-    lvls: ptr $Rl slice U8
+    lvls: str $Rl
     byte_off: U32
     fallback: U8
 -> U8 with [/mem/Read Ro, /mem/Read Rl].
@@ -231,7 +231,7 @@ private cpIndexForByte = fun
         if offs[mid] < byte_off. lo <- mid + 1 else hi <- mid
     lo
 
-private isBreakByte = fun pbytes: ptr $R slice U8, off: USize -> Bool with [/mem/Read R].
+private isBreakByte = fun pbytes: str $R, off: USize -> Bool with [/mem/Read R].
     when off >= pbytes.len. return false
     b = pbytes[off]
     when b == 0x0A or b == 0x0D or b == 0x0B or b == 0x0C. return true
@@ -246,7 +246,7 @@ private isBreakByte = fun pbytes: ptr $R slice U8, off: USize -> Bool with [/mem
         return true
     false
 
-private isTrailingSpaceAt = fun pbytes: ptr $R slice U8, off: USize -> Bool with [/mem/Read R].
+private isTrailingSpaceAt = fun pbytes: str $R, off: USize -> Bool with [/mem/Read R].
     when off >= pbytes.len. return false
     b = pbytes[off]
     b == 0x20 or b == 0x09
@@ -976,7 +976,7 @@ public layoutInlineParagraph = fun
 
 ;;; Shape and UAX #9 L1/L2-reorder a single-line UTF-8 string for BiDi text editing and hit-testing.
 public layoutSingleLine = fun
-    text: ptr $Rt slice U8
+    text: str $Rt
     ts: t/TextStyle
     dir_pref: t/Direction
     out: ptr $Ro (SingleLineLayout $R)
@@ -1155,7 +1155,7 @@ private glyphClusterByteSpan = fun
 
 ;;; Count UAX #29 grapheme clusters in `text[start ..< end_b]` and optionally return the k-th boundary byte offset.
 private graphemeCountAndBoundary = fun
-    text: ptr $Rt slice U8
+    text: str $Rt
     start: USize
     end_b: USize
     target_idx: USize
@@ -1176,7 +1176,7 @@ private graphemeCountAndBoundary = fun
 ;;; Map a visual X coordinate (relative to line left edge) to the nearest logical UTF-8 byte offset.
 public hitTestSingleLineX = fun
     line: ptr $Rl (SingleLineLayout $R)
-    text: ptr $Rt slice U8
+    text: str $Rt
     local_x: F32
 -> USize with [/mem/Read Rl, /mem/Read R, /mem/Read Rt].
     runs = line.runs.slice ()
@@ -1225,7 +1225,7 @@ public hitTestSingleLineX = fun
 ;;; grapheme boundary maps to a unique, collision-free visual stop.
 public caretXForByte = fun
     line: ptr $Rl (SingleLineLayout $R)
-    text: ptr $Rt slice U8
+    text: str $Rt
     byte_off: USize
 -> CaretPos with [/mem/Read Rl, /mem/Read R, /mem/Read Rt].
     runs = line.runs.slice ()
@@ -1296,7 +1296,7 @@ public caretXForByte = fun
 ;;; Compute coalesced (and naturally disjoint across mixed BiDi runs) selection highlight rects for `[lo_byte, hi_byte)`.
 public selectionRectsForRange = fun
     line: ptr $Rl (SingleLineLayout $R)
-    text: ptr $Rt slice U8
+    text: str $Rt
     lo_byte: USize
     hi_byte: USize
     y_top: F32
@@ -1382,7 +1382,7 @@ private CaretStop = struct {
 public moveCaretVisual = fun
     Rtmp: Region
     line: ptr $Rl (SingleLineLayout $R)
-    text: ptr $Rt slice U8
+    text: str $Rt
     cur_byte: USize
     move_right: Bool
 -> USize with [

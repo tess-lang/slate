@@ -7,7 +7,7 @@ controls = ~/widgets/controls
 ;;; Configuration descriptor for `scrollView`.
 public ScrollViewDesc = struct {
     ;;; Optional static string label ID.
-    .id: opt ptr 'Constant slice U8 = null
+    .id: opt str 'Constant = null
     ;;; Optional explicit pre-hashed ID.
     .id_raw: opt core/ElementId = null
     ;;; Semantic style class for the scroll container.
@@ -160,7 +160,7 @@ public scrollView = fun
 ;;; Configuration descriptor for `tabBar`.
 public TabBarDesc = struct {
     ;;; Optional static string label ID.
-    .id: opt ptr 'Constant slice U8 = null
+    .id: opt str 'Constant = null
     ;;; Optional explicit pre-hashed ID.
     .id_raw: opt core/ElementId = null
     ;;; Sizing policy for the tab bar header row.
@@ -173,7 +173,7 @@ public TabBarDesc = struct {
 
 ;;; Render a focusable horizontal tab strip supporting mouse clicks and `Left`/`Right`/`Home`/`End` navigation.
 public tabBar = fun
-    labels: ptr $Rl slice (ptr $Rs slice U8)
+    labels: ptr $Rl slice str $Rs
     active_idx: ptr $Ra USize
     desc: TabBarDesc
 -> controls/ChangeResult with [core/Ui, /mem/Read Rl, /mem/Read Rs, /mem/ReadWrite Ra].

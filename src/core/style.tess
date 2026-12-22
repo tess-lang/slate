@@ -276,7 +276,7 @@ public StyleSheet = fun R: Region -> Type. newtype struct {
     ;;; Register a named custom class inheriting from optional `parent` and return its `StyleClassId`.
     defineClass = fun
         self: ptr $Rs Self
-        name: ptr $Rn slice U8
+        name: str $Rn
         parent: opt t/StyleClassId
         spec_in: StyleClassSpec
     -> t/StyleClassId with [
@@ -302,7 +302,7 @@ public StyleSheet = fun R: Region -> Type. newtype struct {
         id
 
     ;;; Look up a previously registered custom class by UTF-8 name.
-    findClass = fun self: ptr $Rs Self, name: ptr $Rn slice U8 -> opt t/StyleClassId
+    findClass = fun self: ptr $Rs Self, name: str $Rn -> opt t/StyleClassId
         with [/mem/Read Rs, /mem/Read R, /mem/Read Rn].
             self.names.get (/hash/fnv1aBytes name)
 

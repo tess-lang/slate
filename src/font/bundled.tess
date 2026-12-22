@@ -8,19 +8,19 @@
 ttf = ~/font/ttf
 
 ;;; Human-readable bundled font family name.
-public family_name : ptr 'Constant slice U8 = "Noto Sans"
+public family_name : str 'Constant = "Noto Sans"
 
 ;;; SIL OFL 1.1 license text accompanying the bundled Noto font files.
-public license_text : ptr 'Constant slice U8 = /comptime/embedFile "../../assets/fonts/OFL.txt"
+public license_text : str 'Constant = /comptime/embedFile "../../assets/fonts/OFL.txt"
 
 ;;; Raw static TrueType bytes for `Noto Sans Regular` (~501 KiB; Latin, Greek, Cyrillic).
-public sans_regular_ttf : ptr 'Constant slice U8 = /comptime/embedFile "../../assets/fonts/NotoSans-Regular.ttf"
+public sans_regular_ttf : str 'Constant = /comptime/embedFile "../../assets/fonts/NotoSans-Regular.ttf"
 
 ;;; Raw static TrueType bytes for `Noto Sans Bold` (~504 KiB; Latin, Greek, Cyrillic).
-public sans_bold_ttf : ptr 'Constant slice U8 = /comptime/embedFile "../../assets/fonts/NotoSans-Bold.ttf"
+public sans_bold_ttf : str 'Constant = /comptime/embedFile "../../assets/fonts/NotoSans-Bold.ttf"
 
 ;;; Raw static TrueType bytes for `Noto Mono Regular` (~106 KiB).
-public mono_regular_ttf : ptr 'Constant slice U8 = /comptime/embedFile "../../assets/fonts/NotoMono-Regular.ttf"
+public mono_regular_ttf : str 'Constant = /comptime/embedFile "../../assets/fonts/NotoMono-Regular.ttf"
 
 ;;; Parse the bundled `Noto Sans Regular` font directly from `'Constant` memory (zero copies).
 public parseSansRegular = fun -> opt (ttf/FontFace 'Constant).

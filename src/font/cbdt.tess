@@ -26,10 +26,10 @@ public RasterizedColorGlyph = fun R: Region -> Type. newtype struct {
     deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
         self.pixels.deinit ()
 
-private readU16BE = fun data: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
+private readU16BE = fun data: str $R, off: USize -> U16 with [/mem/Read R].
     (U16 data[off] bshl 8) bor U16 data[off + 1]
 
-private readU32BE = fun data: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+private readU32BE = fun data: str $R, off: USize -> U32 with [/mem/Read R].
     (U32 data[off] bshl 24)
         bor (U32 data[off + 1] bshl 16)
         bor (U32 data[off + 2] bshl 8)
@@ -48,7 +48,7 @@ private StrikeHit = struct {
 }
 
 private findGlyphInStrike = fun
-    cblc: ptr $Rc slice U8
+    cblc: str $Rc
     strike_off: USize
     gid: U32
 -> opt StrikeHit with [/mem/Read Rc].
@@ -177,7 +177,7 @@ private findGlyphInStrike = fun
     null
 
 ;;; Return `true` when `cblc` contains a bitmap strike entry for `gid`.
-public hasCbdtGlyph = fun cblc: ptr $Rc slice U8, gid: U32 -> Bool with [/mem/Read Rc].
+public hasCbdtGlyph = fun cblc: str $Rc, gid: U32 -> Bool with [/mem/Read Rc].
     when cblc.len < 8. return false
     num_sizes = USize (readU32BE cblc 4)
     s = local USize 0
@@ -191,7 +191,7 @@ public hasCbdtGlyph = fun cblc: ptr $Rc slice U8, gid: U32 -> Bool with [/mem/Re
 ;;; Resample a premultiplied `RGBA8` source image cleanly to `dst_w x dst_h` (box-area downsample / bilinear upsample).
 private resamplePremulRgba = fun
     R: Region
-    src: ptr $Rs slice U8
+    src: str $Rs
     src_w: U32
     src_h: U32
     dst_w: U32
@@ -297,8 +297,8 @@ private resamplePremulRgba = fun
 ;;; Decode and resample glyph `gid` from `cblc`/`cbdt` at physical size `target_px`.
 public rasterizeCbdtGlyph = fun
     R: Region
-    cblc: ptr $Rc slice U8
-    cbdt: ptr $Rd slice U8
+    cblc: str $Rc
+    cbdt: str $Rd
     gid: U32
     target_px: F32
 -> opt (RasterizedColorGlyph R) with [

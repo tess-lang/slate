@@ -493,7 +493,7 @@ public OtTag = newtype U32 with
         Self ((U32 b0 bshl 24) bor (U32 b1 bshl 16) bor (U32 b2 bshl 8) bor U32 b3)
 
     ;;; Parse a 4-byte ASCII slice into an OpenType tag (padding shorter slices with spaces).
-    fromSlice = fun s: ptr $R slice U8 -> Self with [/mem/Read R].
+    fromSlice = fun s: str $R -> Self with [/mem/Read R].
         b0 = if s.len > 0. s[0] else U8 ' '
         b1 = if s.len > 1. s[1] else U8 ' '
         b2 = if s.len > 2. s[2] else U8 ' '
@@ -514,13 +514,13 @@ public OtTag = newtype U32 with
         eql = fun a, b. U32 a == U32 b
 
 ;;; Construct an OpenType tag from a 4-byte string literal or byte slice.
-public otTag = fun s: ptr $R slice U8 -> OtTag with [/mem/Read R].
+public otTag = fun s: str $R -> OtTag with [/mem/Read R].
     OtTag.fromSlice s
 
 private asciiLower = fun b: U8 -> U8.
     if b >= 'A' and b <= 'Z'. b + 32 else b
 
-private eqlAsciiNoCase = fun a: ptr $Ra slice U8, b: ptr 'Constant slice U8 -> Bool
+private eqlAsciiNoCase = fun a: str $Ra, b: str 'Constant -> Bool
     with [/mem/Read Ra].
         when a.len != b.len. return false
         i = local USize 0
@@ -531,7 +531,7 @@ private eqlAsciiNoCase = fun a: ptr $Ra slice U8, b: ptr 'Constant slice U8 -> B
 
 ;;; Map common BCP-47 language tags (such as `"ja"`, `"zh-Hans"`, `"zh-Hant"`, `"zh-HK"`, `"ko"`,
 ;;; `"ar"`, `"he"`, `"hi"`, `"th"`, `"vi"`) to OpenType 4-byte language system tags (`locl` & Han routing).
-public otLanguageFromBcp47 = fun bcp47: ptr $R slice U8 -> OtTag with [/mem/Read R].
+public otLanguageFromBcp47 = fun bcp47: str $R -> OtTag with [/mem/Read R].
     when eqlAsciiNoCase bcp47 "ja" or eqlAsciiNoCase bcp47 "ja-jp". return otTag "JAN "
     when eqlAsciiNoCase bcp47 "zh-hans" or eqlAsciiNoCase bcp47 "zh-cn". return otTag "ZHS "
     when eqlAsciiNoCase bcp47 "zh-sg" or eqlAsciiNoCase bcp47 "zh". return otTag "ZHS "
@@ -660,13 +660,13 @@ public TextShaper = effect.
         primary_font: FontId
         script: Script
         language: OtTag
-        text: ptr $Rt slice U8
+        text: str $Rt
     -> FontRunSpan with [/mem/Read Rt]
     ;;; Shape `text` (whose byte offsets begin at `cluster_base`) into caller-owned `out` slice,
     ;;; returning the total glyph count produced (caller grows `out` and retries if return > `out.len`).
     shapeRun : fun
         req: ShapeRunRequest
-        text: ptr $Rt slice U8
+        text: str $Rt
         cluster_base: U32
         out: ptr $Ro slice ShapedGlyph
     -> U32 with [/mem/Read Rt, /mem/ReadWrite Ro, /ctrl/Err]
@@ -674,7 +674,7 @@ public TextShaper = effect.
 ;;; Shape `text` via `TextShaper` and append all resulting glyphs into `out`, growing with caller's `Alloc Ra`.
 public shapeRunInto = fun
     req: ShapeRunRequest
-    text: ptr $Rt slice U8
+    text: str $Rt
     cluster_base: U32
     out: ptr $Ro (/mem/ArrayList $Ra ShapedGlyph)
 -> () with [

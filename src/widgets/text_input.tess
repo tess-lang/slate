@@ -10,11 +10,11 @@ core = ~/core
 ;;; Configuration descriptor for `textInput`.
 public TextInputDesc = struct {
     ;;; Optional static string label ID.
-    .id: opt ptr 'Constant slice U8 = null
+    .id: opt str 'Constant = null
     ;;; Optional explicit pre-hashed ID.
     .id_raw: opt core/ElementId = null
     ;;; Placeholder string displayed when the input buffer is empty.
-    .placeholder: ptr 'Constant slice U8 = ""
+    .placeholder: str 'Constant = ""
     ;;; Semantic style class (defaults to `core/class_input`).
     .class: core/StyleClassId = core/class_input
     ;;; Optional local style override.
@@ -83,7 +83,7 @@ private deleteRange = fun
 private insertBytesAt = fun
     buf: ptr $Rb (/mem/ArrayList $Ra U8)
     pos: USize
-    bytes: ptr $Rs slice U8
+    bytes: str $Rs
     max_len: USize
 -> USize with [/mem/ReadWrite Rb, /mem/ReadWrite Ra, /mem/Alloc Ra, /mem/Read Rs, /ctrl/Err].
     n = buf.len ()
@@ -108,7 +108,7 @@ private insertBytesAt = fun
 
 ;;; Sanitize pasted bytes for single-line input (strip CR/LF and ASCII control bytes) into `dst`.
 private sanitizeSingleLinePaste = fun
-    src: ptr $Rs slice U8
+    src: str $Rs
     dst: ptr $Rd (/mem/ArrayList $Ra U8)
 -> () with [/mem/Read Rs, /mem/ReadWrite Rd, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
     dst.clear ()
@@ -129,7 +129,7 @@ private isWordByte = fun b: U8 -> Bool.
         or b >= 0x80
 
 ;;; Return the byte offset of the previous UAX #29 grapheme cluster boundary strictly before `caret`.
-private prevGraphemeByte = fun text: ptr $R slice U8, caret: USize -> USize with [/mem/Read R].
+private prevGraphemeByte = fun text: str $R, caret: USize -> USize with [/mem/Read R].
     when caret == 0 or text.len == 0. return 0
     lim = /math/min caret text.len
     it = local /unicode/graphemeIter text[0 ..< lim]
@@ -141,7 +141,7 @@ private prevGraphemeByte = fun text: ptr $R slice U8, caret: USize -> USize with
     prev
 
 ;;; Return the byte offset of the next UAX #29 grapheme cluster boundary strictly after `caret`.
-private nextGraphemeByte = fun text: ptr $R slice U8, caret: USize -> USize with [/mem/Read R].
+private nextGraphemeByte = fun text: str $R, caret: USize -> USize with [/mem/Read R].
     when caret >= text.len. return text.len
     it = local /unicode/graphemeIter text[caret ..< text.len]
     match it.next ().
@@ -149,7 +149,7 @@ private nextGraphemeByte = fun text: ptr $R slice U8, caret: USize -> USize with
         null => text.len
 
 ;;; Step backward one word boundary from `caret`.
-private prevWordByte = fun text: ptr $R slice U8, caret: USize -> USize with [/mem/Read R].
+private prevWordByte = fun text: str $R, caret: USize -> USize with [/mem/Read R].
     p = local /math/min caret text.len
     while p > 0 and not isWordByte text[p - 1].
         p <- prevGraphemeByte text p
@@ -158,7 +158,7 @@ private prevWordByte = fun text: ptr $R slice U8, caret: USize -> USize with [/m
     p
 
 ;;; Step forward one word boundary from `caret`.
-private nextWordByte = fun text: ptr $R slice U8, caret: USize -> USize with [/mem/Read R].
+private nextWordByte = fun text: str $R, caret: USize -> USize with [/mem/Read R].
     p = local /math/min caret text.len
     while p < text.len and not isWordByte text[p].
         p <- nextGraphemeByte text p

@@ -47,8 +47,8 @@ private HbBufSetDirFn = ptr 'C (fun ptr 'C Opaque, U32 -> () with [/host/Interop
 private HbBufSetScriptFn = ptr 'C (fun ptr 'C Opaque, U32 -> () with [/host/Interop])
 private HbBufAddUtf8Fn = ptr 'C (fun ptr 'C Opaque, ptr 'C Opaque, I32, U32, I32 -> () with [/host/Interop])
 private HbShapeFn = ptr 'C (fun ptr 'C Opaque, ptr 'C Opaque, opt ptr 'C Opaque, U32 -> () with [/host/Interop])
-private HbBufGetInfosFn = ptr 'C (fun ptr 'C Opaque, ptr 'C U32 -> opt ptr 'C (buffer HbGlyphInfo) with [/host/Interop])
-private HbBufGetPosFn = ptr 'C (fun ptr 'C Opaque, ptr 'C U32 -> opt ptr 'C (buffer HbGlyphPos) with [/host/Interop])
+private HbBufGetInfosFn = ptr 'C (fun ptr 'C Opaque, ptr 'C U32 -> opt ptr 'C buffer HbGlyphInfo with [/host/Interop])
+private HbBufGetPosFn = ptr 'C (fun ptr 'C Opaque, ptr 'C U32 -> opt ptr 'C buffer HbGlyphPos with [/host/Interop])
 private HbFontGetExtentsFn = ptr 'C (fun ptr 'C Opaque, U32, ptr 'C HbGlyphExtents -> U32 with [/host/Interop])
 
 private HbApi = struct {
@@ -71,7 +71,7 @@ private HbApi = struct {
     .font_get_extents: HbFontGetExtentsFn
 }
 
-private loadSym = fun T: Type, h: /host/DynLibHandle, name: ptr 'Constant slice U8 -> T
+private loadSym = fun T: Type, h: /host/DynLibHandle, name: str 'Constant -> T
     with [/host/Interop, /ctrl/Err].
         raw = /host/dlSym h name orelse /ctrl/fail 'MissingSymbol "missing libharfbuzz symbol"
         /unsafe/eraseAction. /refl/bitCast T raw
@@ -144,12 +144,12 @@ private formatGlyphs = fun
 
 private shapeWithHbFace = fun
     hb: ptr $Rh HbApi
-    font_bytes: ptr 'C slice U8
+    font_bytes: str 'C
     face_index: U32
     upem: U16
     sc: types/Script
     dir: types/ResolvedDirection
-    text: ptr 'Constant slice U8
+    text: str 'Constant
     out: ptr $Ro (/mem/ArrayList 'C types/ShapedGlyphUnits)
 -> () with [
     /mem/Read Rh
@@ -208,13 +208,13 @@ private shapeWithHbFace = fun
         i <- i + 1
 
 private OracleCase = struct {
-    .label: ptr 'Constant slice U8
-    .text: ptr 'Constant slice U8
+    .label: str 'Constant
+    .text: str 'Constant
 }
 
 private runFontSuiteFace = fun
     hb: ptr $Rh HbApi
-    font_path: ptr 'Constant slice U8
+    font_path: str 'Constant
     face_index: U32
     sc: types/Script
     dir: types/ResolvedDirection
@@ -292,7 +292,7 @@ private runFontSuiteFace = fun
 
 private runFontSuite = fun
     hb: ptr $Rh HbApi
-    font_path: ptr 'Constant slice U8
+    font_path: str 'Constant
     sc: types/Script
     dir: types/ResolvedDirection
     cases: ptr $Rc slice OracleCase
@@ -340,7 +340,7 @@ private includePoint = fun
 
 private verifyCffOutlinesFace = fun
     hb: ptr $Rh HbApi
-    font_path: ptr 'Constant slice U8
+    font_path: str 'Constant
     face_index: U32
     total_cases: ptr $Rt USize
     total_fails: ptr $Tf USize
@@ -472,7 +472,7 @@ private verifyCffOutlinesFace = fun
 
 private verifyCffOutlinesWithHb = fun
     hb: ptr $Rh HbApi
-    font_path: ptr 'Constant slice U8
+    font_path: str 'Constant
     total_cases: ptr $Rt USize
     total_fails: ptr $Tf USize
 -> () with [
@@ -488,7 +488,7 @@ private verifyCffOutlinesWithHb = fun
     verifyCffOutlinesFace hb font_path 0 total_cases total_fails
 
 private verifyColorEmojiCbdt = fun
-    font_path: ptr 'Constant slice U8
+    font_path: str 'Constant
     total_cases: ptr $Rt USize
     total_fails: ptr $Tf USize
 -> () with [

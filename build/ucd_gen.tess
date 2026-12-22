@@ -4,8 +4,8 @@
 ;;; `src/text/ucd_data/*.bin` from pinned Unicode 18.0.0 UCD data cached in
 ;;; `.tess-cache/ucd/18.0.0/`.
 
-public ucd_version : ptr 'Constant slice U8 = "18.0.0"
-public ucd_base_url : ptr 'Constant slice U8 = "https://www.unicode.org/Public/18.0.0/ucd/"
+public ucd_version : str 'Constant = "18.0.0"
+public ucd_base_url : str 'Constant = "https://www.unicode.org/Public/18.0.0/ucd/"
 
 private max_cp : USize = 0x110000
 
@@ -35,7 +35,7 @@ private ScriptAlias = struct {
     .id: U8 = 0
 }
 
-private parseHexU32 = fun s_in: ptr $R slice U8 -> opt U32 with [/mem/Read R].
+private parseHexU32 = fun s_in: str $R -> opt U32 with [/mem/Read R].
     s = /str/trim s_in
     when s.len == 0 or s.len > 6. return null
     acc = local U32 0
@@ -50,7 +50,7 @@ private parseHexU32 = fun s_in: ptr $R slice U8 -> opt U32 with [/mem/Read R].
         i <- i + 1
     acc
 
-private parseCpRange = fun s_in: ptr $R slice U8 -> opt CpRange with [/mem/Read R].
+private parseCpRange = fun s_in: str $R -> opt CpRange with [/mem/Read R].
     s = /str/trim s_in
     when s.len == 0. return null
     match /str/indexOf s "..".
@@ -62,12 +62,12 @@ private parseCpRange = fun s_in: ptr $R slice U8 -> opt CpRange with [/mem/Read 
             cp = parseHexU32 s orelse return null
             CpRange{ .lo = cp, .hi = cp }
 
-private stripComment = fun line: ptr $R slice U8 -> ptr R slice U8 with [/mem/Read R].
+private stripComment = fun line: str $R -> str R with [/mem/Read R].
     match /str/indexOfByte line (U8 '#').
         val idx => /str/trim line[0 ..< idx]
         null => /str/trim line
 
-private nextLine = fun data: ptr $R slice U8, pos: ptr $Rp USize -> opt ptr R slice U8
+private nextLine = fun data: str $R, pos: ptr $Rp USize -> opt str R
     with [/mem/Read R, /mem/ReadWrite Rp].
         p = pos.*
         when p >= data.len. return null
@@ -78,7 +78,7 @@ private nextLine = fun data: ptr $R slice U8, pos: ptr $Rp USize -> opt ptr R sl
         pos.* <- if end < data.len. end + 1 else end
         data[p ..< line_end]
 
-private fieldAt = fun line: ptr $R slice U8, idx: USize -> ptr R slice U8 with [/mem/Read R].
+private fieldAt = fun line: str $R, idx: USize -> str R with [/mem/Read R].
     cur = local USize 0
     start = local USize 0
     i = local USize 0
@@ -92,9 +92,9 @@ private fieldAt = fun line: ptr $R slice U8, idx: USize -> ptr R slice U8 with [
 
 private ensureUcdFile = fun
     ctx: ptr $R (/build/BuildCtx R)
-    cache_dir: ptr $Rc slice U8
-    rel_url: ptr 'Constant slice U8
-    local_name: ptr 'Constant slice U8
+    cache_dir: str $Rc
+    rel_url: str 'Constant
+    local_name: str 'Constant
 -> /mem/ArrayList R U8 with [/mem/Read Rc, ...(/build/NativeBuildEffects R)].
     p = local (/mem/ArrayList R U8).empty
     unwind defer p.deinit ()
@@ -130,16 +130,16 @@ private appendU32LE = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U32 -> ()
 
 private writeBlob = fun
     ctx: ptr $R (/build/BuildCtx R)
-    data_dir: ptr $Rd slice U8
-    fname: ptr 'Constant slice U8
-    bytes: ptr $Rb slice U8
+    data_dir: str $Rd
+    fname: str 'Constant
+    bytes: str $Rb
 -> () with [/mem/Read Rd, /mem/Read Rb, ...(/build/NativeBuildEffects R)].
     _ = ctx
     out_p = /fs/pathJoin R data_dir fname
     defer when out_p.len > 0. /mem/free out_p
     /fs/writeBytes R out_p bytes
 
-private parseBidiClass = fun s: ptr $R slice U8 -> opt U8 with [/mem/Read R].
+private parseBidiClass = fun s: str $R -> opt U8 with [/mem/Read R].
     when /str/eql s "L" or /str/eql s "Left_To_Right". return 0
     when /str/eql s "R" or /str/eql s "Right_To_Left". return 1
     when /str/eql s "AL" or /str/eql s "Arabic_Letter". return 2
@@ -165,7 +165,7 @@ private parseBidiClass = fun s: ptr $R slice U8 -> opt U8 with [/mem/Read R].
     when /str/eql s "PDI" or /str/eql s "Pop_Directional_Isolate". return 22
     null
 
-private parseLineBreak = fun s: ptr $R slice U8 -> U16 with [/mem/Read R].
+private parseLineBreak = fun s: str $R -> U16 with [/mem/Read R].
     when /str/eql s "XX". return 0
     when /str/eql s "AI". return 1
     when /str/eql s "AK". return 2
@@ -217,7 +217,7 @@ private parseLineBreak = fun s: ptr $R slice U8 -> U16 with [/mem/Read R].
     when /str/eql s "ZWJ". return 48
     0
 
-private parseJoiningType = fun s: ptr $R slice U8 -> U16 with [/mem/Read R].
+private parseJoiningType = fun s: str $R -> U16 with [/mem/Read R].
     when /str/eql s "C". return 1
     when /str/eql s "D". return 2
     when /str/eql s "L". return 3
@@ -225,7 +225,7 @@ private parseJoiningType = fun s: ptr $R slice U8 -> U16 with [/mem/Read R].
     when /str/eql s "T". return 5
     0
 
-private parseIndicSyl = fun s: ptr $R slice U8 -> U16 with [/mem/Read R].
+private parseIndicSyl = fun s: str $R -> U16 with [/mem/Read R].
     when /str/eql s "Avagraha". return 1
     when /str/eql s "Bindu". return 2
     when /str/eql s "Brahmi_Joining_Number". return 3
@@ -264,7 +264,7 @@ private parseIndicSyl = fun s: ptr $R slice U8 -> U16 with [/mem/Read R].
     when /str/eql s "Vowel_Independent". return 36
     0
 
-private parseIndicPos = fun s: ptr $R slice U8 -> U16 with [/mem/Read R].
+private parseIndicPos = fun s: str $R -> U16 with [/mem/Read R].
     when /str/eql s "Bottom". return 1
     when /str/eql s "Bottom_And_Left". return 2
     when /str/eql s "Bottom_And_Right". return 3
@@ -282,7 +282,7 @@ private parseIndicPos = fun s: ptr $R slice U8 -> U16 with [/mem/Read R].
     when /str/eql s "Visual_Order_Left". return 15
     0
 
-private fixedScriptId = fun full: ptr $R slice U8 -> opt U8 with [/mem/Read R].
+private fixedScriptId = fun full: str $R -> opt U8 with [/mem/Read R].
     when /str/eql full "Unknown". return 0
     when /str/eql full "Common". return 1
     when /str/eql full "Inherited". return 2
@@ -333,7 +333,7 @@ private fixedScriptId = fun full: ptr $R slice U8 -> opt U8 with [/mem/Read R].
     when /str/eql full "Adlam". return 47
     null
 
-private hashU8Slice = fun sl: ptr $R slice U8 -> U64 with [/mem/Read R].
+private hashU8Slice = fun sl: str $R -> U64 with [/mem/Read R].
     h = local /hash/fnv_offset
     i = local USize 0
     while i < sl.len.
@@ -341,7 +341,7 @@ private hashU8Slice = fun sl: ptr $R slice U8 -> U64 with [/mem/Read R].
         i <- i + 1
     h
 
-private u8SliceEql = fun a: ptr $Ra slice U8, b: ptr $Rb slice U8 -> Bool
+private u8SliceEql = fun a: str $Ra, b: str $Rb -> Bool
     with [/mem/Read Ra, /mem/Read Rb].
         when a.len != b.len. return false
         i = local USize 0
@@ -417,11 +417,11 @@ private sortExtEntries = fun buf: ptr $R slice ExtEntry -> () with [/mem/ReadWri
 
 private compressAndWriteTrieU8 = fun
     ctx: ptr $R (/build/BuildCtx R)
-    data_dir: ptr $Rd slice U8
-    top_name: ptr 'Constant slice U8
-    mid_name: ptr 'Constant slice U8
-    leaf_name: ptr 'Constant slice U8
-    arr: ptr $Ra slice U8
+    data_dir: str $Rd
+    top_name: str 'Constant
+    mid_name: str 'Constant
+    leaf_name: str 'Constant
+    arr: str $Ra
 -> () with [/mem/Read Rd, /mem/Read Ra, ...(/build/NativeBuildEffects R)].
     leaf_pool = local (/mem/ArrayList R U8).empty
     defer leaf_pool.deinit ()
@@ -522,10 +522,10 @@ private compressAndWriteTrieU8 = fun
 
 private compressAndWriteTrieU16 = fun
     ctx: ptr $R (/build/BuildCtx R)
-    data_dir: ptr $Rd slice U8
-    top_name: ptr 'Constant slice U8
-    mid_name: ptr 'Constant slice U8
-    leaf_name: ptr 'Constant slice U8
+    data_dir: str $Rd
+    top_name: str 'Constant
+    mid_name: str 'Constant
+    leaf_name: str 'Constant
     arr: ptr $Ra slice U16
 -> () with [/mem/Read Rd, /mem/Read Ra, ...(/build/NativeBuildEffects R)].
     leaf_pool = local (/mem/ArrayList R U16).empty
@@ -633,7 +633,7 @@ private compressAndWriteTrieU16 = fun
     writeBlob ctx data_dir mid_name (mid_bytes.slice ())
     writeBlob ctx data_dir leaf_name (leaf_bytes.slice ())
 
-private setRangeU8 = fun arr: ptr $R slice U8, lo: U32, hi: U32, mask: U8, val_: U8 -> ()
+private setRangeU8 = fun arr: str $R, lo: U32, hi: U32, mask: U8, val_: U8 -> ()
     with [/mem/ReadWrite R].
         c = local USize lo
         end_c = /math/min (USize hi) (max_cp - 1)
@@ -652,7 +652,7 @@ private setRangeU16 = fun arr: ptr $R slice U16, lo: U32, hi: U32, mask: U16, va
 private lookupScriptByFull = fun
     script_names: ptr $Rn (/mem/ArrayList $R (/mem/ArrayList R U8))
     script_aliases: ptr $Ra (/mem/ArrayList R ScriptAlias)
-    full: ptr $Rs slice U8
+    full: str $Rs
 -> U8 with [/mem/Read Rn, /mem/Read Ra, /mem/Read Rs, /mem/Read R].
     sn_sl = script_names.slice ()
     sa_sl = script_aliases.slice ()
@@ -664,7 +664,7 @@ private lookupScriptByFull = fun
 
 private lookupScriptByShort = fun
     script_aliases: ptr $Ra (/mem/ArrayList $R ScriptAlias)
-    code: ptr $Rs slice U8
+    code: str $Rs
 -> U8 with [/mem/Read Ra, /mem/Read Rs, /mem/Read R].
     when code.len != 4. return 0
     sa_sl = script_aliases.slice ()

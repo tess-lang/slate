@@ -133,7 +133,7 @@ public ShapeBuffer = fun R: Region -> Type. newtype struct {
     ;;; Decode UTF-8 `text` into initial `ShapeGlyph` entries starting at `cluster_base`.
     addUtf8 = fun
         self: ptr $Rs Self
-        text: ptr $Rt slice U8
+        text: str $Rt
         cluster_base: U32
     -> () with [/mem/ReadWrite Rs, /mem/Read Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         pos = local USize 0

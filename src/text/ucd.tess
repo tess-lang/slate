@@ -7,29 +7,29 @@ types = ~/text/types
 
 private max_cp : U32 = 0x10FFFF
 
-private bidi_top_tbl : ptr 'Constant slice U8 = /comptime/embedFile "ucd_data/bidi_top.bin"
-private bidi_mid_tbl : ptr 'Constant slice U8 = /comptime/embedFile "ucd_data/bidi_mid.bin"
-private bidi_leaf_tbl : ptr 'Constant slice U8 = /comptime/embedFile "ucd_data/bidi_leaf.bin"
-private bidi_brackets_tbl : ptr 'Constant slice U8 = /comptime/embedFile "ucd_data/bidi_brackets.bin"
-private bidi_mirroring_tbl : ptr 'Constant slice U8 = /comptime/embedFile "ucd_data/bidi_mirroring.bin"
+private bidi_top_tbl : str 'Constant = /comptime/embedFile "ucd_data/bidi_top.bin"
+private bidi_mid_tbl : str 'Constant = /comptime/embedFile "ucd_data/bidi_mid.bin"
+private bidi_leaf_tbl : str 'Constant = /comptime/embedFile "ucd_data/bidi_leaf.bin"
+private bidi_brackets_tbl : str 'Constant = /comptime/embedFile "ucd_data/bidi_brackets.bin"
+private bidi_mirroring_tbl : str 'Constant = /comptime/embedFile "ucd_data/bidi_mirroring.bin"
 
-private lb_sc_top_tbl : ptr 'Constant slice U8 = /comptime/embedFile "ucd_data/lb_sc_top.bin"
-private lb_sc_mid_tbl : ptr 'Constant slice U8 = /comptime/embedFile "ucd_data/lb_sc_mid.bin"
-private lb_sc_leaf_tbl : ptr 'Constant slice U8 = /comptime/embedFile "ucd_data/lb_sc_leaf.bin"
-private script_ext_idx_tbl : ptr 'Constant slice U8 = /comptime/embedFile "ucd_data/script_ext_idx.bin"
-private script_ext_data_tbl : ptr 'Constant slice U8 = /comptime/embedFile "ucd_data/script_ext_data.bin"
-private script_tags_tbl : ptr 'Constant slice U8 = /comptime/embedFile "ucd_data/script_tags.bin"
+private lb_sc_top_tbl : str 'Constant = /comptime/embedFile "ucd_data/lb_sc_top.bin"
+private lb_sc_mid_tbl : str 'Constant = /comptime/embedFile "ucd_data/lb_sc_mid.bin"
+private lb_sc_leaf_tbl : str 'Constant = /comptime/embedFile "ucd_data/lb_sc_leaf.bin"
+private script_ext_idx_tbl : str 'Constant = /comptime/embedFile "ucd_data/script_ext_idx.bin"
+private script_ext_data_tbl : str 'Constant = /comptime/embedFile "ucd_data/script_ext_data.bin"
+private script_tags_tbl : str 'Constant = /comptime/embedFile "ucd_data/script_tags.bin"
 
-private shape_top_tbl : ptr 'Constant slice U8 = /comptime/embedFile "ucd_data/shape_top.bin"
-private shape_mid_tbl : ptr 'Constant slice U8 = /comptime/embedFile "ucd_data/shape_mid.bin"
-private shape_leaf_tbl : ptr 'Constant slice U8 = /comptime/embedFile "ucd_data/shape_leaf.bin"
-private joining_group_tbl : ptr 'Constant slice U8 = /comptime/embedFile "ucd_data/joining_group.bin"
+private shape_top_tbl : str 'Constant = /comptime/embedFile "ucd_data/shape_top.bin"
+private shape_mid_tbl : str 'Constant = /comptime/embedFile "ucd_data/shape_mid.bin"
+private shape_leaf_tbl : str 'Constant = /comptime/embedFile "ucd_data/shape_leaf.bin"
+private joining_group_tbl : str 'Constant = /comptime/embedFile "ucd_data/joining_group.bin"
 
-private readU16LE = fun tbl: ptr 'Constant slice U8, idx: USize -> U16.
+private readU16LE = fun tbl: str 'Constant, idx: USize -> U16.
     off = idx * 2
     U16 tbl[off] bor (U16 tbl[off + 1] bshl 8)
 
-private readU32LE = fun tbl: ptr 'Constant slice U8, idx: USize -> U32.
+private readU32LE = fun tbl: str 'Constant, idx: USize -> U32.
     off = idx * 4
     U32 tbl[off]
         bor (U32 tbl[off + 1] bshl 8)
@@ -57,7 +57,7 @@ private lookupShapeRaw = fun cp: U32 -> U16.
     leaf_blk = USize (readU16LE shape_mid_tbl (mid_blk * 8 + ((c bshr 6) band 7)))
     readU16LE shape_leaf_tbl (leaf_blk * 64 + (c band 63))
 
-private binarySearchPair = fun tbl: ptr 'Constant slice U8, cp: U32 -> opt U32.
+private binarySearchPair = fun tbl: str 'Constant, cp: U32 -> opt U32.
     n = tbl.len / 8
     when n == 0. return null
     lo = local USize 0
@@ -120,7 +120,7 @@ public scriptIsoTag = fun sc: types/Script -> types/OtTag.
     types/OtTag.fromBytes script_tags_tbl[base] script_tags_tbl[base + 1] script_tags_tbl[base + 2] script_tags_tbl[base + 3]
 
 ;;; Borrowed slice of raw script IDs from `ScriptExtensions.txt` for a single codepoint.
-public scriptExtensionsRaw = fun cp: U32 -> ptr 'Constant slice U8.
+public scriptExtensionsRaw = fun cp: U32 -> str 'Constant.
     when lookupLbScRaw cp band (U16 1 bshl 15) == 0.
         return script_ext_data_tbl[0 ..< 0]
     n = script_ext_idx_tbl.len / 8

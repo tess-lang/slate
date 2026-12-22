@@ -155,7 +155,7 @@ public GlyphAtlas = fun R: Region -> Type. newtype struct {
         d
 
     ;;; Return the raw `R8` pixel buffer slice (`width * height` bytes).
-    pixelSlice = fun self: ptr $Rs Self -> ptr R slice U8 with [/mem/Read Rs].
+    pixelSlice = fun self: ptr $Rs Self -> str R with [/mem/Read Rs].
         self.pixels.slice ()
 
     ;;; Compute normalized `[u0, v0, u1, v1]` UV coordinates for `entry`.
@@ -317,7 +317,7 @@ public GlyphAtlas = fun R: Region -> Type. newtype struct {
         bearing_x: I32
         bearing_y: I32
         is_sdf: Bool
-        src_pixels: ptr $Rp slice U8
+        src_pixels: str $Rp
     -> opt AtlasEntry with [
         /mem/ReadWrite Rs
         /mem/Read Rp
@@ -382,7 +382,7 @@ public GlyphAtlas = fun R: Region -> Type. newtype struct {
         h: U32
         bearing_x: I32
         bearing_y: I32
-        src_pixels: ptr $Rp slice U8
+        src_pixels: str $Rp
     -> opt AtlasEntry with [
         /mem/ReadWrite Rs
         /mem/Read Rp

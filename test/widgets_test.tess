@@ -8,13 +8,13 @@ test_drv = ~/testing
 
 heap_buf = shared (array 2097152 U8) undefined
 
-private test_tab_labels : array 3 (ptr 'Constant slice U8) = [
+private test_tab_labels : array _ str 'Constant = [
     "General"
     "Shaders"
     "Plugins"
 ]
 
-private test_dd_items : array 3 (ptr 'Constant slice U8) = [
+private test_dd_items : array _ str 'Constant = [
     "Low"
     "Medium"
     "High"
@@ -379,7 +379,7 @@ test tight_bounds_preserve_widget_content_width_and_dropdown_expands_for_wide_op
 
         btn_id = core/ElementId.global "tight_btn"
         dd_id = core/ElementId.global "narrow_dd"
-        opts = local (array 2 (ptr 'Constant slice U8)) [
+        opts = local (array _ str 'Constant) [
             "Hi"
             "Extremely Wide Dropdown Menu Option Label"
         ]

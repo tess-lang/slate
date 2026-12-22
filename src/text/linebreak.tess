@@ -383,7 +383,7 @@ public findLineBreaksCodepoints = fun
 ;;; Compute all UAX #14 line-break opportunities (with UTF-8 byte offsets) across `text`.
 public findLineBreaks = fun
     R: Region
-    text: ptr $Rt slice U8
+    text: str $Rt
 -> /mem/ArrayList R BreakOpportunity with [/mem/Read Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     out = local (/mem/ArrayList R BreakOpportunity).empty
     unwind defer out.deinit ()

@@ -95,7 +95,7 @@ public BidiParagraph = fun R: Region -> Type. newtype struct {
         self.levels.len ()
 
     ;;; Return the resolved level slice across all codepoints.
-    levelSlice = fun self: ptr $Rs Self -> ptr R slice U8 with [/mem/Read Rs].
+    levelSlice = fun self: ptr $Rs Self -> str R with [/mem/Read Rs].
         self.levels.slice ()
 
 private isRemovedX9 = fun bc: types/BidiClass -> Bool.
@@ -265,7 +265,7 @@ private resolveIrs = fun
     cur_types: ptr $Rt slice types/BidiClass
     orig_types: ptr $Ro slice types/BidiClass
     cps: ptr $Rp slice U32
-    levels: ptr $Rl slice U8
+    levels: str $Rl
     emb_level: U8
     sos: types/BidiClass
     eos: types/BidiClass
@@ -620,7 +620,7 @@ public resolveClasses = fun
 ;;; falling back to `fallback_dir` when `base_dir == .auto` and `text` contains no strong characters.
 public resolveParagraphWithFallback = fun
     R: Region
-    text: ptr $Rt slice U8
+    text: str $Rt
     base_dir: types/Direction
     fallback_dir: types/ResolvedDirection
 -> BidiParagraph R with [/mem/Read Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
@@ -661,7 +661,7 @@ public resolveParagraphWithFallback = fun
 ;;; Decode UTF-8 paragraph `text` and resolve UAX #9 embedding levels across all codepoints.
 public resolveParagraph = fun
     R: Region
-    text: ptr $Rt slice U8
+    text: str $Rt
     base_dir: types/Direction
 -> BidiParagraph R with [/mem/Read Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     resolveParagraphWithFallback R text base_dir .ltr
@@ -671,7 +671,7 @@ public resolveLineLevels = fun
     para: ptr $Rp (BidiParagraph $R)
     line_start: USize
     line_end: USize
-    out_levels: ptr $Ro slice U8
+    out_levels: str $Ro
 -> () with [/mem/Read Rp, /mem/Read R, /mem/ReadWrite Ro].
     orig = para.orig_classes.slice ()
     base_lvls = para.levels.slice ()

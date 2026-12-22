@@ -46,7 +46,7 @@ private isCompatible = fun cp: U32, sc: types/Script -> Bool.
 ;;; Segment UTF-8 `text` into homogeneous UAX #24 `ScriptRun`s with paired-bracket script inheritance.
 public itemizeScripts = fun
     R: Region
-    text: ptr $Rt slice U8
+    text: str $Rt
 -> /mem/ArrayList R ScriptRun with [/mem/Read Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     out = local (/mem/ArrayList R ScriptRun).empty
     unwind defer out.deinit ()

@@ -58,7 +58,7 @@ public BakedFont = fun R: Region -> Type. newtype struct {
     ;;; Sorted kerning pair table (ascending by `(left_gid, right_gid)`).
     .kerns: ptr R slice BakedKern
     ;;; Row-major `R8` atlas pixel buffer (`atlas_width * atlas_height` bytes).
-    .pixels: ptr R slice U8
+    .pixels: str R
 } with
     ;;; Return scaled `FontMetrics` for target logical size `font_size`.
     metricsAt = fun self: ptr $Rs Self, font_size: F32 -> types/FontMetrics with [/mem/Read Rs].
@@ -130,7 +130,7 @@ public BakedFont = fun R: Region -> Type. newtype struct {
         self: ptr $Rs Self
         font_size: F32
         letter_spacing: F32
-        text: ptr $Rt slice U8
+        text: str $Rt
         cluster_base: U32
         out: ptr $Ro (/mem/ArrayList $Ra types/ShapedGlyph)
     -> () with [

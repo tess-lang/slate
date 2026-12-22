@@ -11,28 +11,28 @@ cbdt = ~/font/cbdt
 private max_paint_depth : U8 = 48
 private max_color_dim : U32 = 512
 
-private readU16BE = fun data: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
+private readU16BE = fun data: str $R, off: USize -> U16 with [/mem/Read R].
     (U16 data[off] bshl 8) bor U16 data[off + 1]
 
-private readI16BE = fun data: ptr $R slice U8, off: USize -> I16 with [/mem/Read R].
+private readI16BE = fun data: str $R, off: USize -> I16 with [/mem/Read R].
     /refl/bitCast I16 (readU16BE data off)
 
-private readU24BE = fun data: ptr $R slice U8, off: USize -> USize with [/mem/Read R].
+private readU24BE = fun data: str $R, off: USize -> USize with [/mem/Read R].
     (USize data[off] bshl 16) bor (USize data[off + 1] bshl 8) bor USize data[off + 2]
 
-private readU32BE = fun data: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+private readU32BE = fun data: str $R, off: USize -> U32 with [/mem/Read R].
     (U32 data[off] bshl 24)
         bor (U32 data[off + 1] bshl 16)
         bor (U32 data[off + 2] bshl 8)
         bor U32 data[off + 3]
 
-private readI32BE = fun data: ptr $R slice U8, off: USize -> I32 with [/mem/Read R].
+private readI32BE = fun data: str $R, off: USize -> I32 with [/mem/Read R].
     /refl/bitCast I32 (readU32BE data off)
 
-private readF2Dot14 = fun data: ptr $R slice U8, off: USize -> F32 with [/mem/Read R].
+private readF2Dot14 = fun data: str $R, off: USize -> F32 with [/mem/Read R].
     /refl/convert F32 (readI16BE data off) / 16384.0
 
-private readFixed1616 = fun data: ptr $R slice U8, off: USize -> F32 with [/mem/Read R].
+private readFixed1616 = fun data: str $R, off: USize -> F32 with [/mem/Read R].
     /refl/convert F32 (readI32BE data off) / 65536.0
 
 private ColorF = array 4 F32
@@ -42,7 +42,7 @@ private premulF = fun c: ColorF -> ColorF.
     [c[0] * a, c[1] * a, c[2] * a, a]
 
 private readPaletteColor = fun
-    cpal: ptr $Rc slice U8
+    cpal: str $Rc
     pal_idx: U16
     alpha_scale: F32
     fg_color: ColorF
@@ -141,7 +141,7 @@ private transformOutline = fun
             .close => out.cmds.append ttf/OutlineCmd{ .close }
         i <- i + 1
 
-private findColrV0Base = fun colr: ptr $Rc slice U8, gid: U32 -> opt struct { .first: U16, .count: U16 }
+private findColrV0Base = fun colr: str $Rc, gid: U32 -> opt struct { .first: U16, .count: U16 }
     with [/mem/Read Rc].
         when colr.len < 14. return null
         n_base = USize (readU16BE colr 2)
@@ -161,7 +161,7 @@ private findColrV0Base = fun colr: ptr $Rc slice U8, gid: U32 -> opt struct { .f
                 return { .first = readU16BE colr (rec + 2), .count = readU16BE colr (rec + 4) }
         null
 
-private findColrV1Base = fun colr: ptr $Rc slice U8, gid: U32 -> opt USize with [/mem/Read Rc].
+private findColrV1Base = fun colr: str $Rc, gid: U32 -> opt USize with [/mem/Read Rc].
     when colr.len < 34. return null
     ver = readU16BE colr 0
     when ver < 1. return null
@@ -185,7 +185,7 @@ private findColrV1Base = fun colr: ptr $Rc slice U8, gid: U32 -> opt USize with 
     null
 
 ;;; Return `true` when `colr` contains a `COLR` v0 or v1 color entry for `gid`.
-public hasColrGlyph = fun colr: ptr $Rc slice U8, gid: U32 -> Bool with [/mem/Read Rc].
+public hasColrGlyph = fun colr: str $Rc, gid: U32 -> Bool with [/mem/Read Rc].
     when findColrV1Base colr gid != null. return true
     findColrV0Base colr gid != null
 
@@ -248,7 +248,7 @@ private blendComposite = fun mode: U8, dst: ColorF, src: ColorF -> ColorF.
     else
         blendSrcOver dst src
 
-private loadCanvasPx = fun buf: ptr $Rb slice U8, off: USize -> ColorF with [/mem/Read Rb].
+private loadCanvasPx = fun buf: str $Rb, off: USize -> ColorF with [/mem/Read Rb].
     [
         /refl/convert F32 buf[off] / 255.0
         /refl/convert F32 buf[off + 1] / 255.0
@@ -256,7 +256,7 @@ private loadCanvasPx = fun buf: ptr $Rb slice U8, off: USize -> ColorF with [/me
         /refl/convert F32 buf[off + 3] / 255.0
     ]
 
-private storeCanvasPx = fun buf: ptr $Rb slice U8, off: USize, c: ColorF -> () with [/mem/Write Rb].
+private storeCanvasPx = fun buf: str $Rb, off: USize, c: ColorF -> () with [/mem/Write Rb].
     buf[off] <- /instr/floatToIntSat U8 (/math/clamp (/math/round (c[0] * 255.0)) 0.0 255.0)
     buf[off + 1] <- /instr/floatToIntSat U8 (/math/clamp (/math/round (c[1] * 255.0)) 0.0 255.0)
     buf[off + 2] <- /instr/floatToIntSat U8 (/math/clamp (/math/round (c[2] * 255.0)) 0.0 255.0)
@@ -273,8 +273,8 @@ private extendParam = fun t_in: F32, extend: U8 -> F32.
             if p > 1.0. 2.0 - p else p
 
 private evalColorLine = fun
-    colr: ptr $Rc slice U8
-    cpal: ptr $Rp slice U8
+    colr: str $Rc
+    cpal: str $Rp
     cl_off: USize
     t_in: F32
     fg_color: ColorF
@@ -314,8 +314,8 @@ private evalColorLine = fun
     prev_c
 
 private samplePaintColor = fun
-    colr: ptr $Rc slice U8
-    cpal: ptr $Rp slice U8
+    colr: str $Rc
+    cpal: str $Rp
     paint_off: USize
     gx: F32
     gy: F32
@@ -404,7 +404,7 @@ private samplePaintColor = fun
         [0.0, 0.0, 0.0, 0.0]
 
 private readTransformPaint = fun
-    colr: ptr $Rc slice U8
+    colr: str $Rc
     paint_off: USize
 -> opt struct { .child_off: USize, .xform: Affine } with [/mem/Read Rc].
     when paint_off + 4 > colr.len. return null
@@ -537,14 +537,14 @@ private PaintCanvas = struct {
 private evalColrV1Paint = fun
     R: Region
     face: ptr $Rf (ttf/FontFace $Rsrc)
-    colr: ptr $Rc slice U8
-    cpal: ptr $Rp slice U8
+    colr: str $Rc
+    cpal: str $Rp
     paint_off: USize
     xform: Affine
     canvas: PaintCanvas
     fg_color: ColorF
     depth: U8
-    dst_px: ptr $Rd slice U8
+    dst_px: str $Rd
 -> () with [
     /mem/Read Rf
     /mem/Read Rsrc
@@ -718,7 +718,7 @@ private evalColrV1Paint = fun
 private collectV1Bounds = fun
     R: Region
     face: ptr $Rf (ttf/FontFace $Rsrc)
-    colr: ptr $Rc slice U8
+    colr: str $Rc
     paint_off: USize
     xform: Affine
     depth: U8
@@ -798,7 +798,7 @@ private collectV1Bounds = fun
         collectV1Bounds R face colr bg_off xform (depth + 1) has_b min_x max_x min_y max_y
         collectV1Bounds R face colr src_off xform (depth + 1) has_b min_x max_x min_y max_y
 
-private findClipBox = fun colr: ptr $Rc slice U8, gid: U32 -> opt array 4 F32 with [/mem/Read Rc].
+private findClipBox = fun colr: str $Rc, gid: U32 -> opt array 4 F32 with [/mem/Read Rc].
     when colr.len < 26. return null
     clip_list_off = USize (readU32BE colr 22)
     when clip_list_off == 0 or clip_list_off + 5 > colr.len. return null

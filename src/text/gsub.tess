@@ -46,7 +46,7 @@ private findPrevNonSkipped = fun
 private matchBacktrackGlyphs = fun
     sl: ptr $R slice buf/ShapeGlyph
     pos: USize
-    data: ptr $Rd slice U8
+    data: str $Rd
     arr_off: USize
     count: USize
     mode: U8
@@ -76,7 +76,7 @@ private matchBacktrackGlyphs = fun
 private matchForwardGlyphs = fun
     sl: ptr $R slice buf/ShapeGlyph
     start: USize
-    data: ptr $Rd slice U8
+    data: str $Rd
     arr_off: USize
     count: USize
     mode: U8
@@ -110,7 +110,7 @@ private matchForwardGlyphs = fun
 private applySingle = fun
     sb: ptr $Rs (buf/ShapeBuffer $R)
     idx: USize
-    data: ptr $Rd slice U8
+    data: str $Rd
     sub_off: USize
     gdef: ptr $Rg (ot/GdefTable $Rsrc)
 -> Bool with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd, /mem/Read Rg, /mem/Read Rsrc].
@@ -139,7 +139,7 @@ private applySingle = fun
 private applyMultiple = fun
     sb: ptr $Rs (buf/ShapeBuffer $R)
     idx: USize
-    data: ptr $Rd slice U8
+    data: str $Rd
     sub_off: USize
     gdef: ptr $Rg (ot/GdefTable $Rsrc)
 -> opt USize with [
@@ -207,7 +207,7 @@ private applyMultiple = fun
 private applyAlternate = fun
     sb: ptr $Rs (buf/ShapeBuffer $R)
     idx: USize
-    data: ptr $Rd slice U8
+    data: str $Rd
     sub_off: USize
     gdef: ptr $Rg (ot/GdefTable $Rsrc)
 -> Bool with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd, /mem/Read Rg, /mem/Read Rsrc].
@@ -230,7 +230,7 @@ private applyAlternate = fun
 private applyLigature = fun
     sb: ptr $Rs (buf/ShapeBuffer $R)
     idx: USize
-    data: ptr $Rd slice U8
+    data: str $Rd
     sub_off: USize
     lookup_flag: U16
     mark_filter_set: U16
@@ -318,7 +318,7 @@ private applyLigature = fun
 private applyReverseChainSingle = fun
     sb: ptr $Rs (buf/ShapeBuffer $R)
     idx: USize
-    data: ptr $Rd slice U8
+    data: str $Rd
     sub_off: USize
     lookup_flag: U16
     mark_filter_set: U16
@@ -359,7 +359,7 @@ private applyNestedSeqLookups = fun
     sb: ptr $Rs (buf/ShapeBuffer $R)
     tbl: ptr $Rt (ot/LayoutTable $Rsrc)
     gdef: ptr $Rg (ot/GdefTable Rsrc)
-    data: ptr $Rd slice U8
+    data: str $Rd
     rec_off: USize
     rec_cnt: USize
     matched_pos: ptr $Rp slice USize

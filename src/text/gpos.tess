@@ -27,7 +27,7 @@ private valueRecordSize = fun vfmt: U16 -> USize.
     bits = U32 (vfmt band 0xFF)
     USize (/bits/popcnt bits) * 2
 
-private readValueRecord = fun data: ptr $R slice U8, off: USize, vfmt: U16 -> ValueRecord
+private readValueRecord = fun data: str $R, off: USize, vfmt: U16 -> ValueRecord
     with [/mem/Read R].
         vr = local ValueRecord{}
         p = local off
@@ -52,7 +52,7 @@ private applyValueRecord = fun g: ptr $R buf/ShapeGlyph, vr: ValueRecord -> ()
         g.x_advance <- g.x_advance + vr.x_adv
         g.y_advance <- g.y_advance + vr.y_adv
 
-private readAnchor = fun data: ptr $R slice U8, off: USize -> opt Anchor with [/mem/Read R].
+private readAnchor = fun data: str $R, off: USize -> opt Anchor with [/mem/Read R].
     when off == 0 or off + 6 > data.len. return null
     fmt = ttf/readU16BE data off
     when fmt < 1 or fmt > 3. return null
@@ -110,7 +110,7 @@ private findPrevBaseOrLig = fun
 private applySinglePos = fun
     sb: ptr $Rs (buf/ShapeBuffer $R)
     idx: USize
-    data: ptr $Rd slice U8
+    data: str $Rd
     sub_off: USize
 -> Bool with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd].
     when sub_off + 6 > data.len. return false
@@ -141,7 +141,7 @@ private applySinglePos = fun
 private applyPairPos = fun
     sb: ptr $Rs (buf/ShapeBuffer $R)
     idx: USize
-    data: ptr $Rd slice U8
+    data: str $Rd
     sub_off: USize
     lookup_flag: U16
     mark_filter_set: U16
@@ -219,7 +219,7 @@ private applyPairPos = fun
 private applyCursivePos = fun
     sb: ptr $Rs (buf/ShapeBuffer $R)
     idx: USize
-    data: ptr $Rd slice U8
+    data: str $Rd
     sub_off: USize
     lookup_flag: U16
     mark_filter_set: U16
@@ -274,7 +274,7 @@ private applyCursivePos = fun
 private applyMarkToBase = fun
     sb: ptr $Rs (buf/ShapeBuffer $R)
     idx: USize
-    data: ptr $Rd slice U8
+    data: str $Rd
     sub_off: USize
 -> Bool with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd].
     when sub_off + 12 > data.len. return false
@@ -321,7 +321,7 @@ private applyMarkToBase = fun
 private applyMarkToLigature = fun
     sb: ptr $Rs (buf/ShapeBuffer $R)
     idx: USize
-    data: ptr $Rd slice U8
+    data: str $Rd
     sub_off: USize
 -> Bool with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd].
     when sub_off + 12 > data.len. return false
@@ -381,7 +381,7 @@ private applyMarkToLigature = fun
 private applyMarkToMark = fun
     sb: ptr $Rs (buf/ShapeBuffer $R)
     idx: USize
-    data: ptr $Rd slice U8
+    data: str $Rd
     sub_off: USize
     lookup_flag: U16
     mark_filter_set: U16
@@ -439,7 +439,7 @@ private applyMarkToMark = fun
 private matchBacktrackPos = fun
     sl: ptr $R slice buf/ShapeGlyph
     pos: USize
-    data: ptr $Rd slice U8
+    data: str $Rd
     arr_off: USize
     count: USize
     mode: U8
@@ -469,7 +469,7 @@ private matchBacktrackPos = fun
 private matchForwardPos = fun
     sl: ptr $R slice buf/ShapeGlyph
     start: USize
-    data: ptr $Rd slice U8
+    data: str $Rd
     arr_off: USize
     count: USize
     mode: U8
@@ -504,7 +504,7 @@ private applyNestedPosLookups = fun
     sb: ptr $Rs (buf/ShapeBuffer $R)
     tbl: ptr $Rt (ot/LayoutTable $Rsrc)
     gdef: ptr $Rg (ot/GdefTable Rsrc)
-    data: ptr $Rd slice U8
+    data: str $Rd
     rec_off: USize
     rec_cnt: USize
     positions: ptr $Rp slice USize

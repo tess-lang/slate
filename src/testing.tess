@@ -206,7 +206,7 @@ public TestHarness = fun R: Region -> Type. newtype struct {
     ;;; Enqueue UTF-8 typed characters and run one frame.
     public typeUtf8 = fun
         self: ptr $Rs Self
-        text: ptr $Rt slice U8
+        text: str $Rt
         body: fun -> $O with [core/Ui, ...$Rest]
     -> () with [
         /mem/ReadWrite Rs

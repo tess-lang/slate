@@ -252,7 +252,7 @@ public StateStore = fun R: Region -> Type. newtype struct {
         self: ptr $Rs Self
         id: t/ElementId
         type_hash: U64
-        dst: ptr $Rd slice U8
+        dst: str $Rd
         frame: U64
     -> Bool with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Write Rd].
         key = StateSlotKey{ .id = id, .type_hash = type_hash }
@@ -269,7 +269,7 @@ public StateStore = fun R: Region -> Type. newtype struct {
         self: ptr $Rs Self
         id: t/ElementId
         type_hash: U64
-        src: ptr $Rx slice U8
+        src: str $Rx
         frame: U64
     -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /mem/Read Rx, /ctrl/Err].
         when id == t/ElementId.none. return

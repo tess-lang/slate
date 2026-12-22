@@ -143,7 +143,7 @@ public shapeFaceUnits = fun
     R: Region
     face: ptr $Rf (ttf/FontFace $Rsrc)
     req: types/ShapeRunRequest
-    text: ptr $Rt slice U8
+    text: str $Rt
     cluster_base: U32
     out: ptr $Ro (/mem/ArrayList $Ra types/ShapedGlyphUnits)
 -> () with [
@@ -243,7 +243,7 @@ public shapeFaceScaled = fun
     R: Region
     face: ptr $Rf (ttf/FontFace $Rsrc)
     req: types/ShapeRunRequest
-    text: ptr $Rt slice U8
+    text: str $Rt
     cluster_base: U32
     out: ptr $Ro (/mem/ArrayList $Ra types/ShapedGlyph)
 -> () with [
@@ -354,7 +354,7 @@ private FontCluster = struct {
 }
 
 ;;; Scan one cluster-atomic fallback unit (base + marks + variation selectors + skin-tone + RI pairs + ZWJ chains).
-private nextFontCluster = fun text: ptr $Rt slice U8, start: USize -> FontCluster
+private nextFontCluster = fun text: str $Rt, start: USize -> FontCluster
     with [/mem/Read Rt].
         when start >= text.len. return FontCluster{ .start = start, .end = start }
         d0 = match /unicode/decodeUtf8 text start.
@@ -412,7 +412,7 @@ private nextFontCluster = fun text: ptr $Rt slice U8, start: USize -> FontCluste
 ;;; Return `true` when `face` covers every non-ignorable codepoint (and any UVS pair) in `text[cl.start ..< cl.end]`.
 private faceCoversCluster = fun
     face: ptr $Rf (ttf/FontFace $Rface)
-    text: ptr $Rt slice U8
+    text: str $Rt
     cl: FontCluster
 -> Bool with [/mem/Read Rf, /mem/Read Rface, /mem/Read Rt].
     pos = local cl.start
@@ -441,7 +441,7 @@ private faceCoversCluster = fun
 ;;; Return `true` when baked font `bf` covers every non-ignorable codepoint in `text[cl.start ..< cl.end]`.
 private bakedCoversCluster = fun
     bf: ptr $Rb (baked/BakedFont $Rface)
-    text: ptr $Rt slice U8
+    text: str $Rt
     cl: FontCluster
 -> Bool with [/mem/Read Rb, /mem/Read Rface, /mem/Read Rt].
     pos = local cl.start
@@ -710,7 +710,7 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
     private fontCoversCluster = fun
         self: ptr $Rs Self
         idx: USize
-        text: ptr $Rt slice U8
+        text: str $Rt
         cl: FontCluster
     -> Bool with [/mem/Read Rs, /mem/Read R, /mem/Read Rsrc, /mem/Read Rt].
         sl = self.fonts.slice ()
@@ -730,7 +730,7 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
     private candidateMatches = fun
         self: ptr $Rs Self
         idx: USize
-        text: ptr $Rt slice U8
+        text: str $Rt
         cl: FontCluster
         want_emoji: Bool
         strict_pass: Bool
@@ -749,7 +749,7 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
         primary_idx: USize
         script: types/Script
         language: types/OtTag
-        text: ptr $Rt slice U8
+        text: str $Rt
         cl: FontCluster
     -> types/FontId with [/mem/Read Rs, /mem/Read R, /mem/Read Rsrc, /mem/Read Rt].
         want_emoji = not cl.has_fe0e and (cl.has_fe0f or cl.has_emoji)
@@ -826,7 +826,7 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
         primary_font: types/FontId
         script: types/Script
         language: types/OtTag
-        text: ptr $Rt slice U8
+        text: str $Rt
     -> types/FontRunSpan with [/mem/Read Rs, /mem/Read R, /mem/Read Rsrc, /mem/Read Rt].
         when text.len == 0.
             return types/FontRunSpan{ .font_id = primary_font, .byte_len = 0 }

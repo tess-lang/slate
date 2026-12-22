@@ -50,7 +50,7 @@ public ElementId = newtype U64 with
     isValid = fun self: Self -> Bool. U64 self != 0
 
     ;;; Hash a UTF-8 byte slice into a standalone global `ElementId`.
-    global = fun label: ptr $R slice U8 -> Self with [/mem/Read R].
+    global = fun label: str $R -> Self with [/mem/Read R].
         h = /hash/fnv1aBytes label
         Self (if h == 0. U64 1 else h)
 
@@ -60,7 +60,7 @@ public ElementId = newtype U64 with
         Self (if h == 0. U64 1 else h)
 
     ;;; Mix a UTF-8 label and optional index into a parent `ElementId`.
-    mixLabel = fun parent: Self, label: ptr $R slice U8, index: U64 -> Self with [/mem/Read R].
+    mixLabel = fun parent: Self, label: str $R, index: U64 -> Self with [/mem/Read R].
         h0 = /hash/mixU64 (U64 parent) (/hash/fnv1aBytes label)
         h1 = /hash/mixU64 h0 index
         Self (if h1 == 0. U64 1 else h1)
@@ -936,7 +936,7 @@ public Interaction = struct {
 ;;; Configuration descriptor for opening a UI container or box element (`Ui.openBox`).
 public BoxDesc = struct {
     ;;; Optional static string label mixed into the parent ID scope.
-    .id: opt ptr 'Constant slice U8 = null
+    .id: opt str 'Constant = null
     ;;; Optional explicit pre-hashed `ElementId` (takes precedence over `.id`).
     .id_raw: opt ElementId = null
     ;;; Optional numeric discriminator mixed with `.id` for indexed siblings.
@@ -986,7 +986,7 @@ public BoxDesc = struct {
 ;;; Descriptor for a standalone text leaf or styled span inside an `.inline_flow` container.
 public SpanDesc = struct {
     ;;; Optional static string label mixed into the parent ID scope.
-    .id: opt ptr 'Constant slice U8 = null
+    .id: opt str 'Constant = null
     ;;; Optional explicit pre-hashed `ElementId`.
     .id_raw: opt ElementId = null
     ;;; Optional semantic style class applied to this text element or span.
@@ -1018,7 +1018,7 @@ public SpanDesc = struct {
 ;;; Descriptor for emitting a textured image element (`Ui.emitImage`).
 public ImageDesc = struct {
     ;;; Optional static string label.
-    .id: opt ptr 'Constant slice U8 = null
+    .id: opt str 'Constant = null
     ;;; Optional explicit pre-hashed `ElementId`.
     .id_raw: opt ElementId = null
     ;;; Sizing policy for the image box.
@@ -1038,7 +1038,7 @@ public ImageDesc = struct {
 ;;; Descriptor for emitting a backend-defined custom draw command (`Ui.emitCustom`).
 public CustomDesc = struct {
     ;;; Optional static string label.
-    .id: opt ptr 'Constant slice U8 = null
+    .id: opt str 'Constant = null
     ;;; Optional explicit pre-hashed `ElementId`.
     .id_raw: opt ElementId = null
     ;;; Sizing policy for the custom viewport box.

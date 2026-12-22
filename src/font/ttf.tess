@@ -8,16 +8,16 @@ types = ~/text/types
 cff = ~/font/cff
 
 ;;; Read an unsigned big-endian 16-bit integer at byte offset `off`, returning `0` if out of bounds.
-public readU16BE = fun data: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
+public readU16BE = fun data: str $R, off: USize -> U16 with [/mem/Read R].
     when off + 2 > data.len. return 0
     (U16 data[off] bshl 8) bor U16 data[off + 1]
 
 ;;; Read a signed big-endian 16-bit integer at byte offset `off`.
-public readI16BE = fun data: ptr $R slice U8, off: USize -> I16 with [/mem/Read R].
+public readI16BE = fun data: str $R, off: USize -> I16 with [/mem/Read R].
     /refl/bitCast I16 (readU16BE data off)
 
 ;;; Read an unsigned big-endian 32-bit integer at byte offset `off`, returning `0` if out of bounds.
-public readU32BE = fun data: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+public readU32BE = fun data: str $R, off: USize -> U32 with [/mem/Read R].
     when off + 4 > data.len. return 0
     (U32 data[off] bshl 24)
         bor (U32 data[off + 1] bshl 16)
@@ -25,11 +25,11 @@ public readU32BE = fun data: ptr $R slice U8, off: USize -> U32 with [/mem/Read 
         bor U32 data[off + 3]
 
 ;;; Read a signed big-endian 32-bit integer at byte offset `off`.
-public readI32BE = fun data: ptr $R slice U8, off: USize -> I32 with [/mem/Read R].
+public readI32BE = fun data: str $R, off: USize -> I32 with [/mem/Read R].
     /refl/bitCast I32 (readU32BE data off)
 
 ;;; Return the number of font faces stored in an SFNT or TrueType Collection (`.ttc`) buffer.
-public ttcFaceCount = fun data: ptr $R slice U8 -> U32 with [/mem/Read R].
+public ttcFaceCount = fun data: str $R -> U32 with [/mem/Read R].
     when data.len < 12. return 0
     sfnt = readU32BE data 0
     when sfnt == (types/otTag "ttcf").raw ().
@@ -124,7 +124,7 @@ private RawPoint = struct {
 ;;; Zero-copy SFNT / TrueType / OpenType font face backed by borrowed bytes in region `R`.
 public FontFace = fun R: Region -> Type. newtype struct {
     ;;; Borrowed raw font file bytes.
-    .data: ptr R slice U8
+    .data: str R
     ;;; Byte offset of the SFNT table directory header (`0` for standalone fonts, non-zero inside `ttcf`).
     .face_offset: USize = 0
     ;;; Number of SFNT tables in the table directory.
@@ -187,7 +187,7 @@ public FontFace = fun R: Region -> Type. newtype struct {
     .cmap_fmt14_off: USize = 0
 } with
     ;;; Parse a zero-copy `FontFace R` from SFNT/TTC bytes `data` at collection index `face_index`.
-    parse = fun data: ptr R slice U8, face_index: U32 -> opt Self with [/mem/Read R].
+    parse = fun data: str R, face_index: U32 -> opt Self with [/mem/Read R].
         when data.len < 12. return null
         sfnt = readU32BE data 0
         face_off = local USize 0
@@ -357,7 +357,7 @@ public FontFace = fun R: Region -> Type. newtype struct {
         face
 
     ;;; Return a borrowed slice of the raw SFNT table matching `tag`, or `null` if absent.
-    tableSlice = fun self: ptr $Rs Self, tag: types/OtTag -> opt ptr R slice U8
+    tableSlice = fun self: ptr $Rs Self, tag: types/OtTag -> opt str R
         with [/mem/Read Rs, /mem/Read R].
             target = tag.raw ()
             dir_start = self.face_offset + 12
@@ -374,37 +374,37 @@ public FontFace = fun R: Region -> Type. newtype struct {
             null
 
     ;;; Return the cached raw `GDEF` table slice if present.
-    gdefSlice = fun self: ptr $Rs Self -> opt ptr R slice U8 with [/mem/Read Rs].
+    gdefSlice = fun self: ptr $Rs Self -> opt str R with [/mem/Read Rs].
         when self.gdef.length == 0. return null
         self.data[self.gdef.offset ..< self.gdef.offset + self.gdef.length]
 
     ;;; Return the cached raw `GSUB` table slice if present.
-    gsubSlice = fun self: ptr $Rs Self -> opt ptr R slice U8 with [/mem/Read Rs].
+    gsubSlice = fun self: ptr $Rs Self -> opt str R with [/mem/Read Rs].
         when self.gsub.length == 0. return null
         self.data[self.gsub.offset ..< self.gsub.offset + self.gsub.length]
 
     ;;; Return the cached raw `GPOS` table slice if present.
-    gposSlice = fun self: ptr $Rs Self -> opt ptr R slice U8 with [/mem/Read Rs].
+    gposSlice = fun self: ptr $Rs Self -> opt str R with [/mem/Read Rs].
         when self.gpos.length == 0. return null
         self.data[self.gpos.offset ..< self.gpos.offset + self.gpos.length]
 
     ;;; Return the cached raw `CPAL` color palette slice if present.
-    cpalSlice = fun self: ptr $Rs Self -> opt ptr R slice U8 with [/mem/Read Rs].
+    cpalSlice = fun self: ptr $Rs Self -> opt str R with [/mem/Read Rs].
         when self.cpal.length == 0. return null
         self.data[self.cpal.offset ..< self.cpal.offset + self.cpal.length]
 
     ;;; Return the cached raw `COLR` vector color glyph slice if present.
-    colrSlice = fun self: ptr $Rs Self -> opt ptr R slice U8 with [/mem/Read Rs].
+    colrSlice = fun self: ptr $Rs Self -> opt str R with [/mem/Read Rs].
         when self.colr.length == 0. return null
         self.data[self.colr.offset ..< self.colr.offset + self.colr.length]
 
     ;;; Return the cached raw `CBLC` color bitmap location slice if present.
-    cblcSlice = fun self: ptr $Rs Self -> opt ptr R slice U8 with [/mem/Read Rs].
+    cblcSlice = fun self: ptr $Rs Self -> opt str R with [/mem/Read Rs].
         when self.cblc.length == 0. return null
         self.data[self.cblc.offset ..< self.cblc.offset + self.cblc.length]
 
     ;;; Return the cached raw `CBDT` color bitmap data slice if present.
-    cbdtSlice = fun self: ptr $Rs Self -> opt ptr R slice U8 with [/mem/Read Rs].
+    cbdtSlice = fun self: ptr $Rs Self -> opt str R with [/mem/Read Rs].
         when self.cbdt.length == 0. return null
         self.data[self.cbdt.offset ..< self.cbdt.offset + self.cbdt.length]
 
@@ -414,7 +414,7 @@ public FontFace = fun R: Region -> Type. newtype struct {
             or (self.cblc.length >= 8 and self.cbdt.length >= 4)
 
     ;;; Return the number of faces in a `.ttc` / `.otc` collection (`1` for standalone fonts, `0` if invalid).
-    ttcFaceCount = fun data: ptr $Rd slice U8 -> U32 with [/mem/Read Rd].
+    ttcFaceCount = fun data: str $Rd -> U32 with [/mem/Read Rd].
         when data.len < 12. return 0
         tag = readU32BE data 0
         when tag == 0x74746366.

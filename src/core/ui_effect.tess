@@ -16,7 +16,7 @@ public Ui = effect.
     ;;; Close the topmost open box element on the active parent stack.
     closeBox : fun -> ()
     ;;; Emit a standalone text leaf or inline span inside the current `.inline_flow` container.
-    emitText : fun text: ptr $R slice U8, desc: t/SpanDesc -> t/ElementId with [/mem/Read R]
+    emitText : fun text: str $R, desc: t/SpanDesc -> t/ElementId with [/mem/Read R]
     ;;; Emit a textured image leaf element.
     emitImage : fun desc: t/ImageDesc -> t/ElementId
     ;;; Emit a backend-defined custom draw leaf element.
@@ -60,7 +60,7 @@ public Ui = effect.
     ;;; Request a platform cursor shape hint for this frame.
     setCursor : fun shape: t/CursorShape -> ()
     ;;; Request copying UTF-8 `text` to the host clipboard in `FrameOutput`.
-    copyToClipboard : fun text: ptr $R slice U8 -> () with [/mem/Read R]
+    copyToClipboard : fun text: str $R -> () with [/mem/Read R]
     ;;; Request host clipboard paste text on the next frame in `FrameOutput`.
     requestPaste : fun -> ()
     ;;; Return the currently focused `ElementId` (`ElementId.none` when unfocused).
@@ -72,9 +72,9 @@ public Ui = effect.
     ;;; Programmatically update persisted scroll offset `(sx, sy)` on scrollable container `id`.
     setScrollOffset : fun id: t/ElementId, sx: F32, sy: F32 -> ()
     ;;; Read raw bytes from persistent typed widget state slot `(id, type_hash)` into `dst`.
-    readStateRaw : fun id: t/ElementId, type_hash: U64, dst: ptr $Rd slice U8 -> Bool with [/mem/Write Rd]
+    readStateRaw : fun id: t/ElementId, type_hash: U64, dst: str $Rd -> Bool with [/mem/Write Rd]
     ;;; Write raw bytes `src` into persistent typed widget state slot `(id, type_hash)`.
-    writeStateRaw : fun id: t/ElementId, type_hash: U64, src: ptr $Rs slice U8 -> () with [/mem/Read Rs]
+    writeStateRaw : fun id: t/ElementId, type_hash: U64, src: str $Rs -> () with [/mem/Read Rs]
     ;;; Query scaled typographic vertical metrics for `(font_id, font_size)` via the active `TextShaper`.
     fontMetrics : fun font_id: t/FontId, font_size: F32 -> t/FontMetrics
     ;;; Resolve the maximal cluster-atomic prefix of `text` handled by one concrete `FontId`.
@@ -82,13 +82,13 @@ public Ui = effect.
         primary_font: t/FontId
         script: t/Script
         language: t/OtTag
-        text: ptr $Rt slice U8
+        text: str $Rt
     -> t/FontRunSpan with [/mem/Read Rt]
     ;;; Shape `text` (whose byte offsets begin at `cluster_base`) into caller-owned `out` storage
     ;;; via the active `TextShaper`, returning the total glyph count produced.
     shapeRun : fun
         req: t/ShapeRunRequest
-        text: ptr $Rt slice U8
+        text: str $Rt
         cluster_base: U32
         out: ptr $Ro slice t/ShapedGlyph
     -> U32 with [/mem/Read Rt, /mem/ReadWrite Ro, /ctrl/Err]
@@ -261,7 +261,7 @@ public UiContext = fun R: Region -> Type. newtype struct {
     ;;; Labelled elements do not increment `next_ordinal` so conditional labelled siblings never shift unlabelled IDs.
     private nextElementId = fun
         self: ptr $Rs Self
-        id_label: opt ptr 'Constant slice U8
+        id_label: opt str 'Constant
         id_raw: opt t/ElementId
         id_index: U64
     -> t/ElementId with [/mem/ReadWrite Rs, /mem/ReadWrite R].
@@ -610,7 +610,7 @@ public UiContext = fun R: Region -> Type. newtype struct {
     ;;; Emit either a styled span inside an `.inline_flow` parent or a standalone text leaf node.
     private opEmitText = fun
         self: ptr $Rs Self
-        text: ptr $Rt slice U8
+        text: str $Rt
         desc: ptr $Rd t/SpanDesc
     -> t/ElementId with [
         /mem/ReadWrite Rs
@@ -1052,14 +1052,14 @@ public spacerFixed = fun px: F32 -> () with [Ui].
 
 ;;; Emit a text leaf or inline span and return its `ElementId`.
 public text = fun
-    s: ptr $R slice U8
+    s: str $R
     desc: t/SpanDesc
 -> t/ElementId with [Ui, /mem/Read R].
     Ui.emitText s desc
 
 ;;; Emit a styled inline span inside an `.inline_flow` container and return its `Interaction`.
 public span = fun
-    s: ptr $R slice U8
+    s: str $R
     desc: t/SpanDesc
 -> t/Interaction with [Ui, /mem/Read R].
     id = Ui.emitText s desc
@@ -1088,7 +1088,7 @@ public idScope = fun
 
 ;;; Run `body` inside a UTF-8 string-keyed hierarchical `ElementId` scope.
 public idScopeStr = fun
-    key: ptr $R slice U8
+    key: str $R
     body: fun -> $O with [Ui, ...$Rest]
 -> O with [Ui, /mem/Read R, ...Rest].
     Ui.pushIdScope (/hash/fnv1aBytes key)
@@ -1179,7 +1179,7 @@ public readState = fun
 -> T with [Ui, isPodStateType T].
     :'H do
         val_loc = local default_val
-        dst: ptr 'H slice U8 = /unsafe/eraseAction (/mem/asBytes @val_loc)
+        dst: str 'H = /unsafe/eraseAction (/mem/asBytes @val_loc)
         found = Ui.readStateRaw id (stateTypeKey T) dst
         if found. val_loc else default_val
 
@@ -1191,13 +1191,13 @@ public writeState = fun
 -> () with [Ui, isPodStateType T].
     :'H do
         val_loc = local value
-        src: ptr 'H slice U8 = /unsafe/eraseAction (/mem/asBytes @val_loc)
+        src: str 'H = /unsafe/eraseAction (/mem/asBytes @val_loc)
         Ui.writeStateRaw id (stateTypeKey T) src
 
 ;;; Shape and UAX #9 L1/L2-reorder a single-line UTF-8 string into `out` using the active `Ui` shaper
 ;;; and the caller's concrete `Alloc Ra`.
 public layoutSingleLineUi = fun
-    text: ptr $Rt slice U8
+    text: str $Rt
     ts: t/TextStyle
     dir: t/Direction
     out: ptr $Ro (inline_mod/SingleLineLayout $Ra)

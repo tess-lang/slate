@@ -11,7 +11,7 @@ private runUcdGen = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nativ
 
 private runTestTarget = fun
     ctx: ptr $R (/build/BuildCtx R)
-    target: ptr $Rt slice U8
+    target: str $Rt
 -> () with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
     man_p = local ctx.path "package.tess"
     defer man_p.deinit ()
@@ -70,10 +70,10 @@ private testWasm = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Native
 
 private runNativeDriver = fun
     ctx: ptr $R (/build/BuildCtx R)
-    src_rel: ptr 'Constant slice U8
-    bin_rel: ptr 'Constant slice U8
-    arg1: ptr $Ra slice U8
-    err_msg: ptr 'Constant slice U8
+    src_rel: str 'Constant
+    bin_rel: str 'Constant
+    arg1: str $Ra
+    err_msg: str 'Constant
 -> () with [/mem/Read Ra, ...(/build/NativeBuildEffects R)].
     man_p = local ctx.path "package.tess"
     defer man_p.deinit ()
@@ -126,7 +126,7 @@ private testHbOracle = fun ctx: ptr $R (/build/BuildCtx R) -> ()
 
 private checkTarget = fun
     ctx: ptr $R (/build/BuildCtx R)
-    target: ptr $Rt slice U8
+    target: str $Rt
 -> () with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
     man_p = local ctx.path "package.tess"
     defer man_p.deinit ()

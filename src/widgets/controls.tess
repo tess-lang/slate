@@ -15,7 +15,7 @@ public ChangeResult = struct {
 ;;; Configuration descriptor for `label`.
 public LabelDesc = struct {
     ;;; Optional static string label ID.
-    .id: opt ptr 'Constant slice U8 = null
+    .id: opt str 'Constant = null
     ;;; Optional explicit pre-hashed ID.
     .id_raw: opt core/ElementId = null
     ;;; Optional style class (for example `core/class_heading` or `core/class_caption`).
@@ -36,7 +36,7 @@ public LabelDesc = struct {
 
 ;;; Render a non-interactive text label inheriting active tree typography.
 public label = fun
-    text: ptr $R slice U8
+    text: str $R
     desc: LabelDesc
 -> core/ElementId with [core/Ui, /mem/Read R].
     needs_wrap_box = desc.sizing != null or desc.text_align != .start
@@ -75,7 +75,7 @@ public richText = fun
 ;;; Configuration descriptor for an interactive inline `link`.
 public LinkDesc = struct {
     ;;; Optional static string label ID.
-    .id: opt ptr 'Constant slice U8 = null
+    .id: opt str 'Constant = null
     ;;; Optional explicit pre-hashed ID.
     .id_raw: opt core/ElementId = null
     ;;; Semantic style class (defaults to `core/class_link`).
@@ -90,7 +90,7 @@ public LinkDesc = struct {
 
 ;;; Render an interactive inline hyperlink supporting multi-line/BiDi fragment hit-testing and keyboard activation.
 public link = fun
-    text: ptr $R slice U8
+    text: str $R
     desc: LinkDesc
 -> core/Interaction with [core/Ui, /mem/Read R].
     st = local desc.style
@@ -117,7 +117,7 @@ public link = fun
 ;;; Configuration descriptor for `button` and `iconButton`.
 public ButtonDesc = struct {
     ;;; Optional static string label ID.
-    .id: opt ptr 'Constant slice U8 = null
+    .id: opt str 'Constant = null
     ;;; Optional explicit pre-hashed ID.
     .id_raw: opt core/ElementId = null
     ;;; Semantic style class (defaults to `core/class_button`; switchable to `class_button_primary`/`danger`).
@@ -134,7 +134,7 @@ public ButtonDesc = struct {
 
 ;;; Render a themed interactive push button with mouse click and keyboard `Enter`/`Space` activation.
 public button = fun
-    text: ptr $R slice U8
+    text: str $R
     desc: ButtonDesc
 -> core/Interaction with [core/Ui, /mem/Read R].
     inter = local core/boxInteract {
@@ -164,7 +164,7 @@ public button = fun
 
 ;;; Render a compact square icon button with custom glyph or icon text.
 public iconButton = fun
-    glyph_text: ptr $R slice U8
+    glyph_text: str $R
     desc_in: ButtonDesc
 -> core/Interaction with [core/Ui, /mem/Read R].
     desc = local desc_in
@@ -177,7 +177,7 @@ public iconButton = fun
 ;;; Configuration descriptor for a selectable filter `chip`.
 public ChipDesc = struct {
     ;;; Optional static string label ID.
-    .id: opt ptr 'Constant slice U8 = null
+    .id: opt str 'Constant = null
     ;;; Optional explicit pre-hashed ID.
     .id_raw: opt core/ElementId = null
     ;;; Semantic style class (defaults to `core/class_chip`).
@@ -192,7 +192,7 @@ public ChipDesc = struct {
 
 ;;; Render a selectable pill chip using `class_chip` and `.selected` variant styling.
 public chip = fun
-    text: ptr $R slice U8
+    text: str $R
     selected: Bool
     desc: ChipDesc
 -> core/Interaction with [core/Ui, /mem/Read R].
@@ -209,7 +209,7 @@ public chip = fun
 ;;; Configuration descriptor for `checkbox`, `toggle`, and `radio`.
 public CheckDesc = struct {
     ;;; Optional static string label ID.
-    .id: opt ptr 'Constant slice U8 = null
+    .id: opt str 'Constant = null
     ;;; Optional explicit pre-hashed ID.
     .id_raw: opt core/ElementId = null
     ;;; Optional local style override applied to the indicator box.
@@ -242,7 +242,7 @@ private mirroredIndicatorStyle = fun
 
 ;;; Render a labeled checkbox mutating `checked` and returning `ChangeResult`.
 public checkbox = fun
-    text: ptr $Rt slice U8
+    text: str $Rt
     checked: ptr $Rb Bool
     desc: CheckDesc
 -> ChangeResult with [core/Ui, /mem/Read Rt, /mem/ReadWrite Rb].
@@ -293,7 +293,7 @@ public checkbox = fun
 
 ;;; Render a pill toggle switch mutating `on` and returning `ChangeResult`.
 public toggle = fun
-    text: ptr $Rt slice U8
+    text: str $Rt
     on: ptr $Rb Bool
     desc: CheckDesc
 -> ChangeResult with [core/Ui, /mem/Read Rt, /mem/ReadWrite Rb].
@@ -344,7 +344,7 @@ public toggle = fun
 
 ;;; Render a radio option selecting `option_value` into `selected` and returning `ChangeResult`.
 public radio = fun
-    text: ptr $Rt slice U8
+    text: str $Rt
     selected: ptr $Rs U32
     option_value: U32
     desc: CheckDesc
@@ -398,7 +398,7 @@ public radio = fun
 ;;; Configuration descriptor for `slider`.
 public SliderDesc = struct {
     ;;; Optional static string label ID.
-    .id: opt ptr 'Constant slice U8 = null
+    .id: opt str 'Constant = null
     ;;; Optional explicit pre-hashed ID.
     .id_raw: opt core/ElementId = null
     ;;; Minimum slider value.
@@ -520,7 +520,7 @@ public slider = fun
 ;;; Configuration descriptor for `progressBar`.
 public ProgressBarDesc = struct {
     ;;; Optional static string label ID.
-    .id: opt ptr 'Constant slice U8 = null
+    .id: opt str 'Constant = null
     ;;; Optional explicit pre-hashed ID.
     .id_raw: opt core/ElementId = null
     ;;; Sizing policy (defaults to full width, 8px height).

@@ -7,7 +7,7 @@ types = ~/text/types
 bidi = ~/text/bidi
 lb = ~/text/linebreak
 
-private nextLine = fun data: ptr $R slice U8, pos: ptr $Rp USize -> opt ptr R slice U8
+private nextLine = fun data: str $R, pos: ptr $Rp USize -> opt str R
     with [/mem/Read R, /mem/ReadWrite Rp].
         p = pos.*
         when p >= data.len. return null
@@ -18,7 +18,7 @@ private nextLine = fun data: ptr $R slice U8, pos: ptr $Rp USize -> opt ptr R sl
         pos.* <- if end < data.len. end + 1 else end
         data[p ..< line_end]
 
-private parseHexU32 = fun s_in: ptr $R slice U8 -> opt U32 with [/mem/Read R].
+private parseHexU32 = fun s_in: str $R -> opt U32 with [/mem/Read R].
     s = /str/trim s_in
     when s.len == 0 or s.len > 6. return null
     acc = local U32 0
@@ -33,7 +33,7 @@ private parseHexU32 = fun s_in: ptr $R slice U8 -> opt U32 with [/mem/Read R].
         i <- i + 1
     acc
 
-private parseBidiClassToken = fun s: ptr $R slice U8 -> opt types/BidiClass with [/mem/Read R].
+private parseBidiClassToken = fun s: str $R -> opt types/BidiClass with [/mem/Read R].
     when /str/eql s "L". return .l
     when /str/eql s "R". return .r
     when /str/eql s "AL". return .al
@@ -75,7 +75,7 @@ private appendDec = fun out: ptr $Ro (/mem/ArrayList $R U8), v_in: USize -> ()
             n <- n - 1
             out.append tmp[n]
 
-private printSummary = fun name: ptr 'Constant slice U8, cases: USize, failures: USize -> ()
+private printSummary = fun name: str 'Constant, cases: USize, failures: USize -> ()
     with [/mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
         b = local (/mem/ArrayList 'C U8).empty
         defer b.deinit ()
@@ -88,10 +88,10 @@ private printSummary = fun name: ptr 'Constant slice U8, cases: USize, failures:
         /io/stdout.println (b.slice ())
 
 private printFail = fun
-    name: ptr 'Constant slice U8
+    name: str 'Constant
     line_no: USize
     extra: USize
-    line: ptr $R slice U8
+    line: str $R
 -> () with [/mem/Read R, /mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
     b = local (/mem/ArrayList 'C U8).empty
     defer b.deinit ()
@@ -105,7 +105,7 @@ private printFail = fun
     b.appendSlice line
     /io/stderr.println (b.slice ())
 
-private fieldAt = fun line: ptr $R slice U8, idx: USize -> ptr R slice U8 with [/mem/Read R].
+private fieldAt = fun line: str $R, idx: USize -> str R with [/mem/Read R].
     cur = local USize 0
     start = local USize 0
     i = local USize 0
@@ -120,7 +120,7 @@ private fieldAt = fun line: ptr $R slice U8, idx: USize -> ptr R slice U8 with [
 private verifyBidiReorder = fun
     R: Region
     para: ptr $Rp (bidi/BidiParagraph R)
-    expected_levels: ptr $Re slice U8
+    expected_levels: str $Re
     expected_order: ptr $Ro slice U32
 -> Bool with [/mem/Read Rp, /mem/Read Re, /mem/Read Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     n = para.len ()
@@ -156,7 +156,7 @@ private verifyBidiReorder = fun
         i <- i + 1
     true
 
-private runBidiTestTxt = fun dir: ptr $Rd slice U8 -> ()
+private runBidiTestTxt = fun dir: str $Rd -> ()
     with [/mem/Read Rd, /mem/ReadWrite 'C, /mem/Alloc 'C, /fs/FsRead 'C, /host/Interop, /ctrl/Err].
         p = /fs/pathJoin 'C dir "BidiTest.txt"
         defer when p.len > 0. /mem/free p
@@ -241,7 +241,7 @@ private runBidiTestTxt = fun dir: ptr $Rd slice U8 -> ()
         when failures > 0.
             /ctrl/fail 'ConformanceFailure "BidiTest.txt conformance failed"
 
-private runBidiCharacterTestTxt = fun dir: ptr $Rd slice U8 -> ()
+private runBidiCharacterTestTxt = fun dir: str $Rd -> ()
     with [/mem/Read Rd, /mem/ReadWrite 'C, /mem/Alloc 'C, /fs/FsRead 'C, /host/Interop, /ctrl/Err].
         p = /fs/pathJoin 'C dir "BidiCharacterTest.txt"
         defer when p.len > 0. /mem/free p
@@ -325,7 +325,7 @@ private runBidiCharacterTestTxt = fun dir: ptr $Rd slice U8 -> ()
         when failures > 0.
             /ctrl/fail 'ConformanceFailure "BidiCharacterTest.txt conformance failed"
 
-private runLineBreakTestTxt = fun dir: ptr $Rd slice U8 -> ()
+private runLineBreakTestTxt = fun dir: str $Rd -> ()
     with [/mem/Read Rd, /mem/ReadWrite 'C, /mem/Alloc 'C, /fs/FsRead 'C, /host/Interop, /ctrl/Err].
         p = /fs/pathJoin 'C dir "LineBreakTest.txt"
         defer when p.len > 0. /mem/free p

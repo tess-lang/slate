@@ -169,7 +169,7 @@ private nextWordByte = fun text: str $R, caret: USize -> USize with [/mem/Read R
 ;;; Render a single-line BiDi-aware editable text field mutating `buf`.
 public textInput = fun
     buf: ptr $Rb (/mem/ArrayList $Ra U8)
-    desc: TextInputDesc
+    desc: TextInputDesc = {}
 -> TextInputResult with [core/Ui, /mem/ReadWrite Rb, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
     inherited_dir = core/Ui.currentDirection ()
     box_dir: core/ResolvedDirection = if inherited_dir == .rtl. .rtl else .ltr

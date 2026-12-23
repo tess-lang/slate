@@ -1053,14 +1053,14 @@ public spacerFixed = fun px: F32 -> () with [Ui].
 ;;; Emit a text leaf or inline span and return its `ElementId`.
 public text = fun
     s: str $R
-    desc: t/SpanDesc
+    desc: t/SpanDesc = {}
 -> t/ElementId with [Ui, /mem/Read R].
     Ui.emitText s desc
 
 ;;; Emit a styled inline span inside an `.inline_flow` container and return its `Interaction`.
 public span = fun
     s: str $R
-    desc: t/SpanDesc
+    desc: t/SpanDesc = {}
 -> t/Interaction with [Ui, /mem/Read R].
     id = Ui.emitText s desc
     Ui.queryInteraction id

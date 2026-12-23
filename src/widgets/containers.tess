@@ -175,7 +175,7 @@ public TabBarDesc = struct {
 public tabBar = fun
     labels: ptr $Rl slice str $Rs
     active_idx: ptr $Ra USize
-    desc: TabBarDesc
+    desc: TabBarDesc = {}
 -> controls/ChangeResult with [core/Ui, /mem/Read Rl, /mem/Read Rs, /mem/ReadWrite Ra].
     changed = local false
     n = labels.len

@@ -30,7 +30,7 @@ private TooltipState = struct {
 public tooltip = fun
     target: core/Interaction
     text: str $R
-    desc: TooltipDesc
+    desc: TooltipDesc = {}
 -> Bool with [core/Ui, /mem/Read R].
     tt_id = core/ElementId.mixKey target.id 0x544F_4F4C_5449_5000
     st = local core/readState TooltipState tt_id TooltipState{}
@@ -199,7 +199,7 @@ private DropdownState = struct {
 public dropdown = fun
     items: ptr $Ri slice str $Rs
     selected: ptr $Ra USize
-    desc: DropdownDesc
+    desc: DropdownDesc = {}
 -> controls/ChangeResult with [core/Ui, /mem/Read Ri, /mem/Read Rs, /mem/ReadWrite Ra].
     when items.len == 0. return controls/ChangeResult{}
     cur_sel = /math/min selected.* (items.len - 1)

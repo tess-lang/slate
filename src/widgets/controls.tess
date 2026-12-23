@@ -37,7 +37,7 @@ public LabelDesc = struct {
 ;;; Render a non-interactive text label inheriting active tree typography.
 public label = fun
     text: str $R
-    desc: LabelDesc
+    desc: LabelDesc = {}
 -> core/ElementId with [core/Ui, /mem/Read R].
     needs_wrap_box = desc.sizing != null or desc.text_align != .start
     when needs_wrap_box.
@@ -91,7 +91,7 @@ public LinkDesc = struct {
 ;;; Render an interactive inline hyperlink supporting multi-line/BiDi fragment hit-testing and keyboard activation.
 public link = fun
     text: str $R
-    desc: LinkDesc
+    desc: LinkDesc = {}
 -> core/Interaction with [core/Ui, /mem/Read R].
     st = local desc.style
     when desc.disabled and st.opacity == null.
@@ -135,7 +135,7 @@ public ButtonDesc = struct {
 ;;; Render a themed interactive push button with mouse click and keyboard `Enter`/`Space` activation.
 public button = fun
     text: str $R
-    desc: ButtonDesc
+    desc: ButtonDesc = {}
 -> core/Interaction with [core/Ui, /mem/Read R].
     inter = local core/boxInteract {
         .id = desc.id
@@ -165,7 +165,7 @@ public button = fun
 ;;; Render a compact square icon button with custom glyph or icon text.
 public iconButton = fun
     glyph_text: str $R
-    desc_in: ButtonDesc
+    desc_in: ButtonDesc = {}
 -> core/Interaction with [core/Ui, /mem/Read R].
     desc = local desc_in
     when desc.class == core/class_button.
@@ -194,7 +194,7 @@ public ChipDesc = struct {
 public chip = fun
     text: str $R
     selected: Bool
-    desc: ChipDesc
+    desc: ChipDesc = {}
 -> core/Interaction with [core/Ui, /mem/Read R].
     button text {
         .id = desc.id
@@ -244,7 +244,7 @@ private mirroredIndicatorStyle = fun
 public checkbox = fun
     text: str $Rt
     checked: ptr $Rb Bool
-    desc: CheckDesc
+    desc: CheckDesc = {}
 -> ChangeResult with [core/Ui, /mem/Read Rt, /mem/ReadWrite Rb].
     is_checked = checked.*
     id = core/Ui.openBox {
@@ -295,7 +295,7 @@ public checkbox = fun
 public toggle = fun
     text: str $Rt
     on: ptr $Rb Bool
-    desc: CheckDesc
+    desc: CheckDesc = {}
 -> ChangeResult with [core/Ui, /mem/Read Rt, /mem/ReadWrite Rb].
     is_on = on.*
     id = core/Ui.openBox {
@@ -347,7 +347,7 @@ public radio = fun
     text: str $Rt
     selected: ptr $Rs U32
     option_value: U32
-    desc: CheckDesc
+    desc: CheckDesc = {}
 -> ChangeResult with [core/Ui, /mem/Read Rt, /mem/ReadWrite Rs].
     is_sel = selected.* == option_value
     id = core/Ui.openBox {
@@ -416,7 +416,7 @@ public SliderDesc = struct {
 ;;; Render an RTL-aware horizontal slider with pointer-capture dragging and keyboard stepping.
 public slider = fun
     value: ptr $Rv F32
-    desc: SliderDesc
+    desc: SliderDesc = {}
 -> ChangeResult with [core/Ui, /mem/ReadWrite Rv].
     lo = desc.min_val
     hi = if desc.max_val > lo. desc.max_val else lo
@@ -534,7 +534,7 @@ public ProgressBarDesc = struct {
 ;;; Render a horizontal progress bar displaying `fraction` clamped to `[0.0, 1.0]`.
 public progressBar = fun
     fraction: F32
-    desc: ProgressBarDesc
+    desc: ProgressBarDesc = {}
 -> () with [core/Ui].
     f = if fraction == fraction. /math/clamp fraction (F32 0.0) (F32 1.0) else F32 0.0
     core/box {
@@ -553,7 +553,7 @@ public progressBar = fun
         } fun. ()
 
 ;;; Render a thin horizontal (`vertical = false`) or vertical (`vertical = true`) divider line.
-public divider = fun vertical: Bool -> () with [core/Ui].
+public divider = fun vertical: Bool = false -> () with [core/Ui].
     sz = if vertical. core/sizing (core/fixed 1.0) (core/grow ())
         else core/sizing (core/grow ()) (core/fixed 1.0)
     core/box {

@@ -390,9 +390,11 @@ private runLineBreakTestTxt = fun dir: str $Rd -> ()
             /ctrl/fail 'ConformanceFailure "LineBreakTest.txt conformance failed"
 
 public main = fun -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
-    /c/c_allocator.run fun.
-        (/fs/hostFsRead 'C).run fun.
-            dir = if /host/argsCount () > 1. /host/arg 1 else ".tess-cache/ucd/18.0.0"
-            runBidiTestTxt dir
-            runBidiCharacterTestTxt dir
-            runLineBreakTestTxt dir
+    do
+        dir = if /host/argsCount () > 1. /host/arg 1 else ".tess-cache/ucd/18.0.0"
+        runBidiTestTxt dir
+        runBidiCharacterTestTxt dir
+        runLineBreakTestTxt dir
+    where
+        /c/c_allocator
+        /fs/hostFsRead 'C

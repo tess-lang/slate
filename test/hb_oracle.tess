@@ -531,152 +531,154 @@ private verifyColorEmojiCbdt = fun
         i <- i + 1
 
 public main = fun -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
-    /c/c_allocator.run fun.
-        (/fs/hostFsRead 'C).run fun.
-            hb = local loadHarfBuzz ()
-            defer _ = /host/dlClose hb.handle
+    do
+        hb = local loadHarfBuzz ()
+        defer _ = /host/dlClose hb.handle
 
-            cases_n = local USize 0
-            fails_n = local USize 0
+        cases_n = local USize 0
+        fails_n = local USize 0
 
-            latin_cases = local [
-                OracleCase{ .label = "latin_basic", .text = "Hello, World! 0123456789" }
-                OracleCase{ .label = "latin_ligatures", .text = "office waffle efficient fly" }
-                OracleCase{ .label = "latin_kerning", .text = "AVATAR To Yo We Va LT" }
-                OracleCase{ .label = "latin_diacritics", .text = "cafe\u{0301} re\u{0301}sume\u{0301} nai\u{0308}ve" }
-                OracleCase{ .label = "latin_precomposed", .text = "caf\u{00E9} r\u{00E9}sum\u{00E9} na\u{00EF}ve" }
-                OracleCase{ .label = "greek_polytonic", .text = "\u{0391}\u{03BB}\u{03C6}\u{03B1} \u{03B5}\u{03BB}\u{03BB}\u{03B7}\u{03BD}\u{03B9}\u{03BA}\u{03AC}" }
-                OracleCase{ .label = "cyrillic", .text = "\u{041F}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442} \u{043C}\u{0438}\u{0440}" }
-            ]
-            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf" types/Script.latin .ltr latin_cases[0 ..< 7] @cases_n @fails_n
-            runFontSuite @hb "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf" types/Script.latin .ltr latin_cases[0 ..< 7] @cases_n @fails_n
+        latin_cases = local [
+            OracleCase{ .label = "latin_basic", .text = "Hello, World! 0123456789" }
+            OracleCase{ .label = "latin_ligatures", .text = "office waffle efficient fly" }
+            OracleCase{ .label = "latin_kerning", .text = "AVATAR To Yo We Va LT" }
+            OracleCase{ .label = "latin_diacritics", .text = "cafe\u{0301} re\u{0301}sume\u{0301} nai\u{0308}ve" }
+            OracleCase{ .label = "latin_precomposed", .text = "caf\u{00E9} r\u{00E9}sum\u{00E9} na\u{00EF}ve" }
+            OracleCase{ .label = "greek_polytonic", .text = "\u{0391}\u{03BB}\u{03C6}\u{03B1} \u{03B5}\u{03BB}\u{03BB}\u{03B7}\u{03BD}\u{03B9}\u{03BA}\u{03AC}" }
+            OracleCase{ .label = "cyrillic", .text = "\u{041F}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442} \u{043C}\u{0438}\u{0440}" }
+        ]
+        runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf" types/Script.latin .ltr latin_cases[0 ..< 7] @cases_n @fails_n
+        runFontSuite @hb "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf" types/Script.latin .ltr latin_cases[0 ..< 7] @cases_n @fails_n
 
-            arabic_cases = local [
-                OracleCase{ .label = "arabic_salam", .text = "\u{0633}\u{0644}\u{0627}\u{0645}" }
-                OracleCase{ .label = "arabic_marhaba", .text = "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627} \u{0628}\u{0627}\u{0644}\u{0639}\u{0627}\u{0644}\u{0645}" }
-                OracleCase{ .label = "arabic_lam_alef", .text = "\u{0644}\u{0627} \u{0625}\u{0644}\u{0647} \u{0625}\u{0644}\u{0627} \u{0627}\u{0644}\u{0644}\u{0647}" }
-                OracleCase{ .label = "arabic_diacritics", .text = "\u{0627}\u{0644}\u{0639}\u{064E}\u{0631}\u{064E}\u{0628}\u{0650}\u{064A}\u{0651}\u{064E}\u{0629}" }
-                OracleCase{ .label = "arabic_shadda_order", .text = "\u{0628}\u{064E}\u{0651} \u{0628}\u{0651}\u{064E}" }
-                OracleCase{ .label = "arabic_parens", .text = "(\u{0633}\u{0644}\u{0627}\u{0645})" }
-                OracleCase{ .label = "arabic_zwnj_zwj", .text = "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645} \u{0628}\u{200D}" }
-                OracleCase{ .label = "arabic_lam_alef_marks", .text = "\u{0644}\u{064E}\u{0627} \u{0644}\u{064E}\u{0623}\u{064E}" }
-            ]
-            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf" types/Script.arabic .rtl arabic_cases[0 ..< 8] @cases_n @fails_n
+        arabic_cases = local [
+            OracleCase{ .label = "arabic_salam", .text = "\u{0633}\u{0644}\u{0627}\u{0645}" }
+            OracleCase{ .label = "arabic_marhaba", .text = "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627} \u{0628}\u{0627}\u{0644}\u{0639}\u{0627}\u{0644}\u{0645}" }
+            OracleCase{ .label = "arabic_lam_alef", .text = "\u{0644}\u{0627} \u{0625}\u{0644}\u{0647} \u{0625}\u{0644}\u{0627} \u{0627}\u{0644}\u{0644}\u{0647}" }
+            OracleCase{ .label = "arabic_diacritics", .text = "\u{0627}\u{0644}\u{0639}\u{064E}\u{0631}\u{064E}\u{0628}\u{0650}\u{064A}\u{0651}\u{064E}\u{0629}" }
+            OracleCase{ .label = "arabic_shadda_order", .text = "\u{0628}\u{064E}\u{0651} \u{0628}\u{0651}\u{064E}" }
+            OracleCase{ .label = "arabic_parens", .text = "(\u{0633}\u{0644}\u{0627}\u{0645})" }
+            OracleCase{ .label = "arabic_zwnj_zwj", .text = "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645} \u{0628}\u{200D}" }
+            OracleCase{ .label = "arabic_lam_alef_marks", .text = "\u{0644}\u{064E}\u{0627} \u{0644}\u{064E}\u{0623}\u{064E}" }
+        ]
+        runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf" types/Script.arabic .rtl arabic_cases[0 ..< 8] @cases_n @fails_n
 
-            hebrew_cases = local [
-                OracleCase{ .label = "hebrew_shalom", .text = "\u{05E9}\u{05DC}\u{05D5}\u{05DD} \u{05E2}\u{05D5}\u{05DC}\u{05DD}" }
-                OracleCase{ .label = "hebrew_nikud", .text = "\u{05E9}\u{05C1}\u{05B8}\u{05DC}\u{05D5}\u{05B9}\u{05DD}" }
-                OracleCase{ .label = "hebrew_dagesh_order", .text = "\u{05D1}\u{05B8}\u{05BC} \u{05D1}\u{05BC}\u{05B8}" }
-            ]
-            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf" types/Script.hebrew .rtl hebrew_cases[0 ..< 3] @cases_n @fails_n
+        hebrew_cases = local [
+            OracleCase{ .label = "hebrew_shalom", .text = "\u{05E9}\u{05DC}\u{05D5}\u{05DD} \u{05E2}\u{05D5}\u{05DC}\u{05DD}" }
+            OracleCase{ .label = "hebrew_nikud", .text = "\u{05E9}\u{05C1}\u{05B8}\u{05DC}\u{05D5}\u{05B9}\u{05DD}" }
+            OracleCase{ .label = "hebrew_dagesh_order", .text = "\u{05D1}\u{05B8}\u{05BC} \u{05D1}\u{05BC}\u{05B8}" }
+        ]
+        runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf" types/Script.hebrew .rtl hebrew_cases[0 ..< 3] @cases_n @fails_n
 
-            deva_cases = local [
-                OracleCase{ .label = "deva_namaste", .text = "\u{0928}\u{092E}\u{0938}\u{094D}\u{0924}\u{0947}" }
-                OracleCase{ .label = "deva_hindi", .text = "\u{0939}\u{093F}\u{0928}\u{094D}\u{0926}\u{0940}" }
-                OracleCase{ .label = "deva_reph", .text = "\u{0915}\u{0930}\u{094D}\u{092E} \u{0927}\u{0930}\u{094D}\u{092E}" }
-                OracleCase{ .label = "deva_ksha", .text = "\u{0915}\u{094D}\u{0937}\u{0924}\u{094D}\u{0930}\u{093F}\u{092F}" }
-                OracleCase{ .label = "deva_nukta_rakar", .text = "\u{092A}\u{094D}\u{0930}\u{0915}\u{093E}\u{0936} \u{0958}\u{0932}\u{092E}" }
-            ]
-            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf" types/Script.devanagari .ltr deva_cases[0 ..< 5] @cases_n @fails_n
+        deva_cases = local [
+            OracleCase{ .label = "deva_namaste", .text = "\u{0928}\u{092E}\u{0938}\u{094D}\u{0924}\u{0947}" }
+            OracleCase{ .label = "deva_hindi", .text = "\u{0939}\u{093F}\u{0928}\u{094D}\u{0926}\u{0940}" }
+            OracleCase{ .label = "deva_reph", .text = "\u{0915}\u{0930}\u{094D}\u{092E} \u{0927}\u{0930}\u{094D}\u{092E}" }
+            OracleCase{ .label = "deva_ksha", .text = "\u{0915}\u{094D}\u{0937}\u{0924}\u{094D}\u{0930}\u{093F}\u{092F}" }
+            OracleCase{ .label = "deva_nukta_rakar", .text = "\u{092A}\u{094D}\u{0930}\u{0915}\u{093E}\u{0936} \u{0958}\u{0932}\u{092E}" }
+        ]
+        runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf" types/Script.devanagari .ltr deva_cases[0 ..< 5] @cases_n @fails_n
 
-            beng_cases = local [
-                OracleCase{ .label = "beng_bangla", .text = "\u{09AC}\u{09BE}\u{0982}\u{09B2}\u{09BE}" }
-                OracleCase{ .label = "beng_split_o", .text = "\u{0995}\u{09CB} \u{0995}\u{09CC}" }
-            ]
-            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf" types/Script.bengali .ltr beng_cases[0 ..< 2] @cases_n @fails_n
+        beng_cases = local [
+            OracleCase{ .label = "beng_bangla", .text = "\u{09AC}\u{09BE}\u{0982}\u{09B2}\u{09BE}" }
+            OracleCase{ .label = "beng_split_o", .text = "\u{0995}\u{09CB} \u{0995}\u{09CC}" }
+        ]
+        runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf" types/Script.bengali .ltr beng_cases[0 ..< 2] @cases_n @fails_n
 
-            taml_cases = local [
-                OracleCase{ .label = "taml_tamil", .text = "\u{0BA4}\u{0BAE}\u{0BBF}\u{0BB4}\u{0BCD}" }
-                OracleCase{ .label = "taml_split_o", .text = "\u{0B95}\u{0BCA} \u{0B95}\u{0BCB}" }
-            ]
-            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf" types/Script.tamil .ltr taml_cases[0 ..< 2] @cases_n @fails_n
+        taml_cases = local [
+            OracleCase{ .label = "taml_tamil", .text = "\u{0BA4}\u{0BAE}\u{0BBF}\u{0BB4}\u{0BCD}" }
+            OracleCase{ .label = "taml_split_o", .text = "\u{0B95}\u{0BCA} \u{0B95}\u{0BCB}" }
+        ]
+        runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf" types/Script.tamil .ltr taml_cases[0 ..< 2] @cases_n @fails_n
 
-            telu_cases = local [
-                OracleCase{ .label = "telu_basic", .text = "\u{0C24}\u{0C46}\u{0C32}\u{0C41}\u{0C17}\u{0C41}" }
-                OracleCase{ .label = "telu_conjunct", .text = "\u{0C15}\u{0C4D}\u{0C37} \u{0C38}\u{0C4D}\u{0C24}" }
-            ]
-            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansTelugu-Regular.ttf" types/Script.telugu .ltr telu_cases[0 ..< 2] @cases_n @fails_n
+        telu_cases = local [
+            OracleCase{ .label = "telu_basic", .text = "\u{0C24}\u{0C46}\u{0C32}\u{0C41}\u{0C17}\u{0C41}" }
+            OracleCase{ .label = "telu_conjunct", .text = "\u{0C15}\u{0C4D}\u{0C37} \u{0C38}\u{0C4D}\u{0C24}" }
+        ]
+        runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansTelugu-Regular.ttf" types/Script.telugu .ltr telu_cases[0 ..< 2] @cases_n @fails_n
 
-            knda_cases = local [
-                OracleCase{ .label = "knda_basic", .text = "\u{0C95}\u{0CA8}\u{0CCD}\u{0CA8}\u{0CA1}" }
-            ]
-            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansKannada-Regular.ttf" types/Script.kannada .ltr knda_cases[0 ..< 1] @cases_n @fails_n
+        knda_cases = local [
+            OracleCase{ .label = "knda_basic", .text = "\u{0C95}\u{0CA8}\u{0CCD}\u{0CA8}\u{0CA1}" }
+        ]
+        runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansKannada-Regular.ttf" types/Script.kannada .ltr knda_cases[0 ..< 1] @cases_n @fails_n
 
-            mlym_cases = local [
-                OracleCase{ .label = "mlym_basic", .text = "\u{0D2E}\u{0D32}\u{0D2F}\u{0D3E}\u{0D33}\u{0D02}" }
-                OracleCase{ .label = "mlym_split_o", .text = "\u{0D15}\u{0D4A} \u{0D15}\u{0D4B}" }
-            ]
-            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansMalayalam-Regular.ttf" types/Script.malayalam .ltr mlym_cases[0 ..< 2] @cases_n @fails_n
+        mlym_cases = local [
+            OracleCase{ .label = "mlym_basic", .text = "\u{0D2E}\u{0D32}\u{0D2F}\u{0D3E}\u{0D33}\u{0D02}" }
+            OracleCase{ .label = "mlym_split_o", .text = "\u{0D15}\u{0D4A} \u{0D15}\u{0D4B}" }
+        ]
+        runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansMalayalam-Regular.ttf" types/Script.malayalam .ltr mlym_cases[0 ..< 2] @cases_n @fails_n
 
-            thai_cases = local [
-                OracleCase{ .label = "thai_sawasdee", .text = "\u{0E2A}\u{0E27}\u{0E31}\u{0E2A}\u{0E14}\u{0E35}" }
-                OracleCase{ .label = "thai_sara_am", .text = "\u{0E19}\u{0E49}\u{0E33} \u{0E17}\u{0E33}" }
-            ]
-            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf" types/Script.thai .ltr thai_cases[0 ..< 2] @cases_n @fails_n
+        thai_cases = local [
+            OracleCase{ .label = "thai_sawasdee", .text = "\u{0E2A}\u{0E27}\u{0E31}\u{0E2A}\u{0E14}\u{0E35}" }
+            OracleCase{ .label = "thai_sara_am", .text = "\u{0E19}\u{0E49}\u{0E33} \u{0E17}\u{0E33}" }
+        ]
+        runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf" types/Script.thai .ltr thai_cases[0 ..< 2] @cases_n @fails_n
 
-            khmr_cases = local [
-                OracleCase{ .label = "khmer_basic", .text = "\u{1781}\u{17D2}\u{1798}\u{17C2}\u{179A}" }
-            ]
-            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf" types/Script.khmer .ltr khmr_cases[0 ..< 1] @cases_n @fails_n
+        khmr_cases = local [
+            OracleCase{ .label = "khmer_basic", .text = "\u{1781}\u{17D2}\u{1798}\u{17C2}\u{179A}" }
+        ]
+        runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansKhmer-Regular.ttf" types/Script.khmer .ltr khmr_cases[0 ..< 1] @cases_n @fails_n
 
-            mymr_cases = local [
-                OracleCase{ .label = "myanmar_basic", .text = "\u{1019}\u{103C}\u{1014}\u{103A}\u{1019}\u{102C}" }
-            ]
-            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansMyanmar-Regular.ttf" types/Script.myanmar .ltr mymr_cases[0 ..< 1] @cases_n @fails_n
+        mymr_cases = local [
+            OracleCase{ .label = "myanmar_basic", .text = "\u{1019}\u{103C}\u{1014}\u{103A}\u{1019}\u{102C}" }
+        ]
+        runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansMyanmar-Regular.ttf" types/Script.myanmar .ltr mymr_cases[0 ..< 1] @cases_n @fails_n
 
-            syrc_cases = local [
-                OracleCase{ .label = "syriac_basic", .text = "\u{072B}\u{0720}\u{0721}\u{0710}" }
-            ]
-            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansSyriac-Regular.ttf" types/Script.syriac .rtl syrc_cases[0 ..< 1] @cases_n @fails_n
+        syrc_cases = local [
+            OracleCase{ .label = "syriac_basic", .text = "\u{072B}\u{0720}\u{0721}\u{0710}" }
+        ]
+        runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansSyriac-Regular.ttf" types/Script.syriac .rtl syrc_cases[0 ..< 1] @cases_n @fails_n
 
-            nko_cases = local [
-                OracleCase{ .label = "nko_basic", .text = "\u{07D2}\u{07DE}\u{07CF}" }
-            ]
-            runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansNKo-Regular.ttf" types/Script.nko .rtl nko_cases[0 ..< 1] @cases_n @fails_n
+        nko_cases = local [
+            OracleCase{ .label = "nko_basic", .text = "\u{07D2}\u{07DE}\u{07CF}" }
+        ]
+        runFontSuite @hb "/usr/share/fonts/truetype/noto/NotoSansNKo-Regular.ttf" types/Script.nko .rtl nko_cases[0 ..< 1] @cases_n @fails_n
 
-            ;; Real system CFF `.otf` fonts: verify both OpenType shaping parity and CFF outline/raster parity!
-            otf_latin_cases = local [
-                OracleCase{ .label = "otf_basic", .text = "Hello, World! 0123456789" }
-                OracleCase{ .label = "otf_ligatures", .text = "office waffle efficient fly" }
-                OracleCase{ .label = "otf_kerning", .text = "AVATAR To Yo We Va LT" }
-            ]
-            runFontSuite @hb "/usr/share/fonts/opentype/urw-base35/P052-Roman.otf" types/Script.latin .ltr otf_latin_cases[0 ..< 3] @cases_n @fails_n
-            runFontSuite @hb "/usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf" types/Script.latin .ltr otf_latin_cases[0 ..< 3] @cases_n @fails_n
-            runFontSuite @hb "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Regular.otf" types/Script.latin .ltr otf_latin_cases[0 ..< 3] @cases_n @fails_n
-            runFontSuite @hb "/usr/share/fonts/opentype/urw-base35/C059-Roman.otf" types/Script.latin .ltr otf_latin_cases[0 ..< 3] @cases_n @fails_n
-            verifyCffOutlinesWithHb @hb "/usr/share/fonts/opentype/urw-base35/P052-Roman.otf" @cases_n @fails_n
-            verifyCffOutlinesWithHb @hb "/usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf" @cases_n @fails_n
-            verifyCffOutlinesWithHb @hb "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Regular.otf" @cases_n @fails_n
-            verifyCffOutlinesWithHb @hb "/usr/share/fonts/opentype/urw-base35/C059-Roman.otf" @cases_n @fails_n
-            verifyCffOutlinesWithHb @hb "/usr/share/fonts/opentype/font-awesome/FontAwesome.otf" @cases_n @fails_n
+        ;; Real system CFF `.otf` fonts: verify both OpenType shaping parity and CFF outline/raster parity!
+        otf_latin_cases = local [
+            OracleCase{ .label = "otf_basic", .text = "Hello, World! 0123456789" }
+            OracleCase{ .label = "otf_ligatures", .text = "office waffle efficient fly" }
+            OracleCase{ .label = "otf_kerning", .text = "AVATAR To Yo We Va LT" }
+        ]
+        runFontSuite @hb "/usr/share/fonts/opentype/urw-base35/P052-Roman.otf" types/Script.latin .ltr otf_latin_cases[0 ..< 3] @cases_n @fails_n
+        runFontSuite @hb "/usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf" types/Script.latin .ltr otf_latin_cases[0 ..< 3] @cases_n @fails_n
+        runFontSuite @hb "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Regular.otf" types/Script.latin .ltr otf_latin_cases[0 ..< 3] @cases_n @fails_n
+        runFontSuite @hb "/usr/share/fonts/opentype/urw-base35/C059-Roman.otf" types/Script.latin .ltr otf_latin_cases[0 ..< 3] @cases_n @fails_n
+        verifyCffOutlinesWithHb @hb "/usr/share/fonts/opentype/urw-base35/P052-Roman.otf" @cases_n @fails_n
+        verifyCffOutlinesWithHb @hb "/usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf" @cases_n @fails_n
+        verifyCffOutlinesWithHb @hb "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Regular.otf" @cases_n @fails_n
+        verifyCffOutlinesWithHb @hb "/usr/share/fonts/opentype/urw-base35/C059-Roman.otf" @cases_n @fails_n
+        verifyCffOutlinesWithHb @hb "/usr/share/fonts/opentype/font-awesome/FontAwesome.otf" @cases_n @fails_n
 
-            ;; Real Pan-CJK CID-CFF `.ttc` faces (JP=0, SC=2) and Noto Color Emoji `GSUB` `ccmp` + `CBDT` PNG decoding.
-            cjk_cases = local [
-                OracleCase{ .label = "cjk_han_unification", .text = "\u{76F4}\u{9AA8}\u{6D77}\u{4E16}\u{754C}" }
-                OracleCase{ .label = "cjk_hiragana_katakana", .text = "\u{3053}\u{3093}\u{306B}\u{3061}\u{306F}\u{30AB}\u{30BF}\u{30AB}\u{30CA}" }
-            ]
-            runFontSuiteFace @hb "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc" 0 types/Script.han .ltr cjk_cases[0 ..< 2] @cases_n @fails_n
-            runFontSuiteFace @hb "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc" 2 types/Script.han .ltr cjk_cases[0 ..< 1] @cases_n @fails_n
-            verifyCffOutlinesFace @hb "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc" 0 @cases_n @fails_n
-            verifyCffOutlinesFace @hb "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc" 2 @cases_n @fails_n
+        ;; Real Pan-CJK CID-CFF `.ttc` faces (JP=0, SC=2) and Noto Color Emoji `GSUB` `ccmp` + `CBDT` PNG decoding.
+        cjk_cases = local [
+            OracleCase{ .label = "cjk_han_unification", .text = "\u{76F4}\u{9AA8}\u{6D77}\u{4E16}\u{754C}" }
+            OracleCase{ .label = "cjk_hiragana_katakana", .text = "\u{3053}\u{3093}\u{306B}\u{3061}\u{306F}\u{30AB}\u{30BF}\u{30AB}\u{30CA}" }
+        ]
+        runFontSuiteFace @hb "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc" 0 types/Script.han .ltr cjk_cases[0 ..< 2] @cases_n @fails_n
+        runFontSuiteFace @hb "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc" 2 types/Script.han .ltr cjk_cases[0 ..< 1] @cases_n @fails_n
+        verifyCffOutlinesFace @hb "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc" 0 @cases_n @fails_n
+        verifyCffOutlinesFace @hb "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc" 2 @cases_n @fails_n
 
-            emoji_cases = local [
-                OracleCase{ .label = "emoji_rocket", .text = "\u{1F680}" }
-                OracleCase{ .label = "emoji_heart_fe0f", .text = "\u{2764}\u{FE0F}" }
-                OracleCase{ .label = "emoji_flag_us", .text = "\u{1F1FA}\u{1F1F8}" }
-                OracleCase{ .label = "emoji_wave_skin_tone", .text = "\u{1F44B}\u{1F3FD}" }
-                OracleCase{ .label = "emoji_family_zwj", .text = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}" }
-            ]
-            runFontSuiteFace @hb "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf" 0 types/Script.common .ltr emoji_cases[0 ..< 5] @cases_n @fails_n
-            verifyColorEmojiCbdt "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf" @cases_n @fails_n
+        emoji_cases = local [
+            OracleCase{ .label = "emoji_rocket", .text = "\u{1F680}" }
+            OracleCase{ .label = "emoji_heart_fe0f", .text = "\u{2764}\u{FE0F}" }
+            OracleCase{ .label = "emoji_flag_us", .text = "\u{1F1FA}\u{1F1F8}" }
+            OracleCase{ .label = "emoji_wave_skin_tone", .text = "\u{1F44B}\u{1F3FD}" }
+            OracleCase{ .label = "emoji_family_zwj", .text = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}" }
+        ]
+        runFontSuiteFace @hb "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf" 0 types/Script.common .ltr emoji_cases[0 ..< 5] @cases_n @fails_n
+        verifyColorEmojiCbdt "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf" @cases_n @fails_n
 
-            summary = local (/mem/ArrayList 'C U8).empty
-            defer summary.deinit ()
-            summary.appendSlice "HarfBuzz oracle: "
-            appendI64 @summary (/refl/convert I64 cases_n)
-            summary.appendSlice " cases, "
-            appendI64 @summary (/refl/convert I64 fails_n)
-            summary.appendSlice " diffs"
-            /io/stdout.println (summary.slice ())
-            when fails_n > 0.
-                /ctrl/fail 'HbOracleDiff "Slate shaper differed from libharfbuzz.so.0"
+        summary = local (/mem/ArrayList 'C U8).empty
+        defer summary.deinit ()
+        summary.appendSlice "HarfBuzz oracle: "
+        appendI64 @summary (/refl/convert I64 cases_n)
+        summary.appendSlice " cases, "
+        appendI64 @summary (/refl/convert I64 fails_n)
+        summary.appendSlice " diffs"
+        /io/stdout.println (summary.slice ())
+        when fails_n > 0.
+            /ctrl/fail 'HbOracleDiff "Slate shaper differed from libharfbuzz.so.0"
+    where
+        /c/c_allocator
+        /fs/hostFsRead 'C

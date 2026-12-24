@@ -506,7 +506,7 @@ private verifyColorEmojiCbdt = fun
     face = local (ttf/FontFace 'C).parse bytes 0 orelse /ctrl/fail 'FontParse "failed to parse NotoColorEmoji.ttf"
     cblc = face.cblcSlice () orelse /ctrl/fail 'MissingCblc "missing CBLC"
     cbdt = face.cbdtSlice () orelse /ctrl/fail 'MissingCbdt "missing CBDT"
-    cps = local [U32 0x1F680, 0x1F600, 0x1F44B, 0x2764]
+    cps = [U32 0x1F680, 0x1F600, 0x1F44B, 0x2764]
     i = local USize 0
     while i < 4.
         gid = face.glyphIndex cps[i]

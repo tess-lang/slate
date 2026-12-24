@@ -67,6 +67,7 @@ jobs:
         working-directory: slate
         run: |
           tess build fmt-check
+          tess build lint
           tess build check
           tess build test-native
           tess build test-wasm
@@ -94,6 +95,7 @@ jobs:
           CC: gcc
         run: |
           tess build fmt-check
+          tess build lint
           tess build check
           tess build test-native
           tess build test-wasm

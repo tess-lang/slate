@@ -38,20 +38,15 @@ private ic_ra : U8 = 11 ;; Script Ra consonant
 private ic_cm : U8 = 12 ;; Consonant medial
 
 ;;; Indic ordering positions stored in `ShapeGlyph.var2`.
-private ip_start : U8 = 0
 private ip_ra_to_reph : U8 = 1
 private ip_pre_m : U8 = 2
 private ip_pre_c : U8 = 3
 private ip_base_c : U8 = 4
 private ip_after_main : U8 = 5
 private ip_above_c : U8 = 6
-private ip_before_sub : U8 = 7
 private ip_below_c : U8 = 8
-private ip_after_sub : U8 = 9
-private ip_before_post : U8 = 10
 private ip_post_c : U8 = 11
 private ip_after_post : U8 = 12
-private ip_final_c : U8 = 13
 private ip_smvd : U8 = 14
 private ip_end : U8 = 15
 
@@ -191,18 +186,6 @@ private decomposeSplitMatras = fun
 
     sb.glyphs.clear ()
     sb.glyphs.appendSlice (out.slice ())
-
-private stableSortByPos = fun sl: ptr $R slice buf/ShapeGlyph, start: USize, end: USize -> ()
-    with [/mem/ReadWrite R].
-        k = local start + 1
-        while k < end.
-            cur = sl[k]
-            j = local k
-            while j > start and sl[j - 1].var2 > cur.var2.
-                sl[j] <- sl[j - 1]
-                j <- j - 1
-            sl[j] <- cur
-            k <- k + 1
 
 ;;; Segment buffer into Indic syllables and perform OpenType Indic initial reordering.
 private initialReorderSyllable = fun

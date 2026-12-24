@@ -159,7 +159,7 @@ private flattenOneClass = fun
     ci: USize
 -> () with [/mem/Read Ra, /mem/ReadWrite Rb].
     sp = @specs_sl[ci]
-    when not sp.defined. return
+    unless sp.defined. return
     dst = @res_sl[ci]
     clearResolved dst
     dst.defined <- true
@@ -207,7 +207,7 @@ public StyleSheet = fun R: Region -> Type. newtype struct {
     empty = Self{}
 
     ;;; Release all backing collections owned by this stylesheet.
-    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
         self.specs.deinit ()
         self.resolved.deinit ()
         self.names.deinit ()
@@ -370,7 +370,7 @@ public StyleSheet = fun R: Region -> Type. newtype struct {
             while cur is val cid, steps < 64.
                 idx = USize (cid.raw ())
                 when idx >= res_sl.len. return false
-                when not res_sl[idx].defined. return false
+                unless res_sl[idx].defined. return false
                 if res_sl[idx].parent is val pid.
                     when pid == ancestor. return true
                     cur <- pid

@@ -113,7 +113,7 @@ public ShapeBuffer = fun R: Region -> Type. newtype struct {
         Self{ .direction = dir, .next_lig_id = 1 }
 
     ;;; Release buffer memory.
-    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
         self.glyphs.deinit ()
 
     ;;; Return the number of glyphs currently in the buffer.

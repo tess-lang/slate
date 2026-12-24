@@ -232,7 +232,7 @@ public expectApprox = fun actual: F32, expected: F32, eps: F32 -> () with [/ctrl
 public expectValidCommands = fun
     cmd_sl: ptr $Rc slice cmds/RenderCommand
     glyphs: ptr $Rg slice t/ShapedGlyph
--> () with [/mem/Read Rc, /mem/Read Rg, /ctrl/Err].
+-> () with [/mem/Read Rc, /ctrl/Err].
     /testing/expect. cmds/validateCommandStream cmd_sl glyphs.len
 
 ;;; Assert that `inner` lies completely inside `outer` within tolerance `eps`.

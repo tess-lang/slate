@@ -762,8 +762,8 @@ private collectV1Bounds = fun
         defer ol.deinit ()
         when ol.isEmpty (). return
         ;; Transform the 4 corners of the glyph outline bounds.
-        xs = local [ol.x_min, ol.x_max]
-        ys = local [ol.y_min, ol.y_max]
+        xs = [ol.x_min, ol.x_max]
+        ys = [ol.y_min, ol.y_max]
         xi = local USize 0
         while xi < 2.
             yi = local USize 0

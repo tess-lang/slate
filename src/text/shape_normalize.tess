@@ -214,7 +214,7 @@ public normalizeAndMapGlyphs = fun
 public hideDefaultIgnorables = fun
     sb: ptr $Rs (buf/ShapeBuffer $R)
     face: ptr $Rf (ttf/FontFace $Rsrc)
--> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rf, /mem/Read Rsrc].
+-> () with [/mem/Read Rs, /mem/ReadWrite R, /mem/Read Rf, /mem/Read Rsrc].
     space_gid = face.glyphIndex ' '
     sl = sb.glyphSlice ()
     i = local USize 0

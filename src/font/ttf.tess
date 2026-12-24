@@ -78,7 +78,7 @@ public GlyphOutline = fun R: Region -> Type. newtype struct {
     empty = Self{}
 
     ;;; Release memory owned by this outline.
-    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
         self.cmds.deinit ()
 
     ;;; Return `true` when the outline contains no drawing commands.

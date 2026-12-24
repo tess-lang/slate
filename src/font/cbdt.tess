@@ -23,7 +23,7 @@ public RasterizedColorGlyph = fun R: Region -> Type. newtype struct {
     empty = Self{}
 
     ;;; Release owned pixel storage.
-    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
         self.pixels.deinit ()
 
 private readU16BE = fun data: str $R, off: USize -> U16 with [/mem/Read R].

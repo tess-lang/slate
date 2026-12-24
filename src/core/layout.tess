@@ -401,7 +401,7 @@ private resolveChildrenX = fun
 private computeNodeFitY = fun
     arena: ptr $Ra (arena_mod/FrameArena $R)
     n_idx: U32
--> () with [/mem/ReadWrite Ra, /mem/ReadWrite R].
+-> () with [/mem/Read Ra, /mem/ReadWrite R].
     nd_copy = @(arena.nodes.slice ())[USize n_idx]
     pad_y = nd_copy.style.padding.vertical ()
     pad_top = nd_copy.style.padding.block_start
@@ -604,7 +604,7 @@ private runPass3ForSubtree = fun
                     while sub_i < ib_pre_end.
                         sub_idx = (arena.scratch_ib_pre.slice ())[sub_i]
                         sub_slice = (arena.scratch_ib_pre.slice ())[sub_i ..< sub_i + 1]
-                        when not (arena.nodes.slice ())[USize sub_idx].pass3_done.
+                        unless (arena.nodes.slice ())[USize sub_idx].pass3_done.
                             runPass3ForSubtree R arena sub_slice
                         sub_i <- sub_i + 1
                     pi = local ib_post_start
@@ -623,7 +623,7 @@ private runPass3ForSubtree = fun
                         _ = arena.scratch_ib_post.pop ()
                 c <- c_next
             inline_mod/layoutInlineParagraph R arena nd.para_idx inner_w
-        else if isRowMode nd.layout and nd.wrap.
+        else when isRowMode nd.layout and nd.wrap.
             ;; Partition children into horizontal `FlexLine`s and run per-line grow/shrink.
             fl_start = /instr/castWrap U32 (arena.flex_lines.len ())
             line_ch_start = local /instr/castWrap U32 (arena.flex_line_children.len ())
@@ -683,8 +683,6 @@ private runPass3ForSubtree = fun
                     ci <- ci + 1
                 (arena.flex_lines.slice ())[li].main_size <- mw
                 li <- li + 1
-        else
-            ()
         i <- i + 1
 
 ;;; Pass 5: resolve vertical height for a container's direct children given parent's final `resolved_h`.
@@ -743,7 +741,7 @@ private updateScrollContainer = fun
     arena: ptr $Ra (arena_mod/FrameArena $R)
     store: ptr $Rs (state_mod/StateStore R)
     n_idx: U32
--> () with [/mem/ReadWrite Ra, /mem/ReadWrite Rs, /mem/ReadWrite R].
+-> () with [/mem/Read Ra, /mem/Read Rs, /mem/ReadWrite R].
     nd = @(arena.nodes.slice ())[USize n_idx]
     when not nd.clip.scroll_x and not nd.clip.scroll_y. return
 

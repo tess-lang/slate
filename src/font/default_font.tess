@@ -3,7 +3,6 @@
 ;;; Compiles a crisp 95-glyph printable ASCII + fallback `.notdef` bitmap font directly
 ;;; into Slate so debug overlays, zero-asset demos, and headless tests work immediately.
 
-types = ~/text/types
 baked = ~/font/baked
 
 ;;; Pixel cell width of the embedded default bitmap font (`8 px`).
@@ -177,7 +176,7 @@ public DefaultFontStorage = fun R: Region -> Type. newtype struct {
         st
 
     ;;; Release owned atlas and glyph storage.
-    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
         self.glyphs.deinit ()
         self.kerns.deinit ()
         self.pixels.deinit ()

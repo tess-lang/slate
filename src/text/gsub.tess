@@ -5,7 +5,6 @@
 ;;; Reverse Chaining Contextual Single substitutions with cluster merging and
 ;;; `unsafe_to_break` propagation.
 
-types = ~/text/types
 ttf = ~/font/ttf
 ot = ~/text/ot_tables
 buf = ~/text/buffer
@@ -113,7 +112,7 @@ private applySingle = fun
     data: str $Rd
     sub_off: USize
     gdef: ptr $Rg (ot/GdefTable $Rsrc)
--> Bool with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd, /mem/Read Rg, /mem/Read Rsrc].
+-> Bool with [/mem/Read Rs, /mem/ReadWrite R, /mem/Read Rd, /mem/Read Rg, /mem/Read Rsrc].
     when sub_off + 6 > data.len. return false
     sl = sb.glyphSlice ()
     gid16 = /instr/castWrap U16 sl[idx].glyph_id
@@ -210,7 +209,7 @@ private applyAlternate = fun
     data: str $Rd
     sub_off: USize
     gdef: ptr $Rg (ot/GdefTable $Rsrc)
--> Bool with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd, /mem/Read Rg, /mem/Read Rsrc].
+-> Bool with [/mem/Read Rs, /mem/ReadWrite R, /mem/Read Rd, /mem/Read Rg, /mem/Read Rsrc].
     when sub_off + 6 > data.len. return false
     sl = sb.glyphSlice ()
     gid16 = /instr/castWrap U16 sl[idx].glyph_id
@@ -323,7 +322,7 @@ private applyReverseChainSingle = fun
     lookup_flag: U16
     mark_filter_set: U16
     gdef: ptr $Rg (ot/GdefTable $Rsrc)
--> Bool with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd, /mem/Read Rg, /mem/Read Rsrc].
+-> Bool with [/mem/Read Rs, /mem/ReadWrite R, /mem/Read Rd, /mem/Read Rg, /mem/Read Rsrc].
     when sub_off + 6 > data.len. return false
     when ttf/readU16BE data sub_off != 1. return false
     sl = sb.glyphSlice ()

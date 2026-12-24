@@ -60,7 +60,7 @@ public scrollView = fun
     pad_x = rstyle.padding.horizontal ()
     pad_y = rstyle.padding.vertical ()
     is_rtl = core/Ui.currentDirection () == .rtl
-    fi = local core/Ui.frameInput ()
+    fi = core/Ui.frameInput ()
     sb_id = core/ElementId.mixKey inter.id 0x5343_524F_4C4C_4252
     st = local core/readState ScrollDragState sb_id ScrollDragState{}
     cur_sx = local inter.scroll_offset[0]
@@ -228,11 +228,9 @@ public tabBar = fun
                         next_cur <- n - 1
                         move_focus_to <- n - 1
                         changed <- true
-                    else if (fi.keyPressed core/key_enter or fi.keyPressed core/key_space) and i != next_cur.
+                    else when (fi.keyPressed core/key_enter or fi.keyPressed core/key_space) and i != next_cur.
                         next_cur <- i
                         changed <- true
-                    else
-                        ()
                 i <- i + 1
 
         when move_focus_to is val fi_idx.

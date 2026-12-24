@@ -561,7 +561,7 @@ public FrameArena = fun R: Region -> Type. newtype struct {
         self.scratch_temp_spans.clear ()
 
     ;;; Release all backing pool memory.
-    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
         self.nodes.deinit ()
         self.pre_order.deinit ()
         self.post_order.deinit ()

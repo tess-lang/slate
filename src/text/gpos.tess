@@ -4,7 +4,6 @@
 ;;; Mark-to-Ligature (matching ligature IDs and component indices), Mark-to-Mark,
 ;;; Contextual, Chaining Contextual, and Extension positioning lookups.
 
-types = ~/text/types
 ttf = ~/font/ttf
 ot = ~/text/ot_tables
 buf = ~/text/buffer
@@ -112,7 +111,7 @@ private applySinglePos = fun
     idx: USize
     data: str $Rd
     sub_off: USize
--> Bool with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd].
+-> Bool with [/mem/Read Rs, /mem/ReadWrite R, /mem/Read Rd].
     when sub_off + 6 > data.len. return false
     sl = sb.glyphSlice ()
     gid16 = /instr/castWrap U16 sl[idx].glyph_id
@@ -146,7 +145,7 @@ private applyPairPos = fun
     lookup_flag: U16
     mark_filter_set: U16
     gdef: ptr $Rg (ot/GdefTable $Rsrc)
--> opt USize with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd, /mem/Read Rg, /mem/Read Rsrc].
+-> opt USize with [/mem/Read Rs, /mem/ReadWrite R, /mem/Read Rd, /mem/Read Rg, /mem/Read Rsrc].
     when sub_off + 10 > data.len. return null
     sl = sb.glyphSlice ()
     gid1 = /instr/castWrap U16 sl[idx].glyph_id
@@ -224,7 +223,7 @@ private applyCursivePos = fun
     lookup_flag: U16
     mark_filter_set: U16
     gdef: ptr $Rg (ot/GdefTable $Rsrc)
--> opt USize with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd, /mem/Read Rg, /mem/Read Rsrc].
+-> opt USize with [/mem/Read Rs, /mem/ReadWrite R, /mem/Read Rd, /mem/Read Rg, /mem/Read Rsrc].
     when sub_off + 6 > data.len. return null
     when ttf/readU16BE data sub_off != 1. return null
     sl = sb.glyphSlice ()
@@ -276,7 +275,7 @@ private applyMarkToBase = fun
     idx: USize
     data: str $Rd
     sub_off: USize
--> Bool with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd].
+-> Bool with [/mem/Read Rs, /mem/ReadWrite R, /mem/Read Rd].
     when sub_off + 12 > data.len. return false
     when ttf/readU16BE data sub_off != 1. return false
     sl = sb.glyphSlice ()
@@ -323,7 +322,7 @@ private applyMarkToLigature = fun
     idx: USize
     data: str $Rd
     sub_off: USize
--> Bool with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd].
+-> Bool with [/mem/Read Rs, /mem/ReadWrite R, /mem/Read Rd].
     when sub_off + 12 > data.len. return false
     when ttf/readU16BE data sub_off != 1. return false
     sl = sb.glyphSlice ()
@@ -386,7 +385,7 @@ private applyMarkToMark = fun
     lookup_flag: U16
     mark_filter_set: U16
     gdef: ptr $Rg (ot/GdefTable $Rsrc)
--> Bool with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Read Rd, /mem/Read Rg, /mem/Read Rsrc].
+-> Bool with [/mem/Read Rs, /mem/ReadWrite R, /mem/Read Rd, /mem/Read Rg, /mem/Read Rsrc].
     when sub_off + 12 > data.len. return false
     when ttf/readU16BE data sub_off != 1. return false
     sl = sb.glyphSlice ()

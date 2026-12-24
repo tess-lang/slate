@@ -37,7 +37,7 @@ private isCompatible = fun cp: U32, sc: types/Script -> Bool.
     when isNeutralScript sc. return true
     base_sc = ucd/scriptOf cp
     when base_sc == sc. return true
-    when not isNeutralScript base_sc.
+    unless isNeutralScript base_sc.
         return ucd/scriptHasExtension cp sc
     exts = ucd/scriptExtensionsRaw cp
     when exts.len == 0. return true

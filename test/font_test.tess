@@ -222,7 +222,7 @@ private buildSyntheticCffOtf = fun out: ptr $Ro (/mem/ArrayList 'Shared U8) -> (
         g1 = local [U8 139, 22, 239, 6, 32, 29, 39, 6, 14]
         cff.appendSlice (@g1)[0 ..< 9]
         ;; GID 2 ('B'): 0 100 hstem, hintmask 0x80, 0 0 rmoveto, 100 hlineto, -107 callsubr, endchar (15 bytes).
-        g2 = local [U8 139, 239, 1, 19, 0x80, 139, 139, 21, 239, 6, 32, 10, 14, 139, 14]
+        _g2 = local [U8 139, 239, 1, 19, 0x80, 139, 139, 21, 239, 6, 32, 10, 14, 139, 14]
         ;; Exact 13-byte CharString (plus 2 harmless trailing bytes? No, keep exact 13 bytes -> off[3]=24).
         cff.truncate (cff.len () - 1)
         g2_exact = local [U8 139, 239, 1, 19, 0x80, 139, 139, 21, 239, 6, 32, 10, 14]

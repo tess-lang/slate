@@ -609,7 +609,7 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
     empty = Self{}
 
     ;;; Release registry table memory (does not free borrowed font bytes in `Rsrc`).
-    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
         self.fonts.deinit ()
         self.metas.deinit ()
         self.per_font_fallbacks.deinit ()
@@ -618,7 +618,7 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
         self.global_fallbacks.deinit ()
 
     ;;; Return the number of registered font faces.
-    fontCount = fun self: ptr $Rs Self -> USize with [/mem/Read Rs, /mem/Read R].
+    fontCount = fun self: ptr $Rs Self -> USize with [/mem/Read Rs].
         self.fonts.len ()
 
     ;;; Register a parsed TrueType/OpenType `FontFace` and return its assigned `FontId`.
@@ -651,7 +651,7 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
 
     ;;; Update fallback classification metadata (`is_emoji`, `language`) for `font_id`.
     setFontMeta = fun self: ptr $Rs Self, font_id: types/FontId, meta: FontEntryMeta -> ()
-        with [/mem/ReadWrite Rs, /mem/ReadWrite R].
+        with [/mem/Read Rs, /mem/ReadWrite R].
             idx = USize (font_id.raw ())
             when idx < self.metas.len ().
                 (self.metas.slice ())[idx] <- meta
@@ -700,7 +700,7 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
 
     ;;; Resolve an index in `fonts`, falling back cleanly to `FontId.default` (`0`) if out of range.
     private resolveFontIndex = fun self: ptr $Rs Self, font_id: types/FontId -> opt USize
-        with [/mem/Read Rs, /mem/Read R].
+        with [/mem/Read Rs].
             n = self.fonts.len ()
             when n == 0. return null
             idx = USize (font_id.raw ())

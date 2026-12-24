@@ -40,12 +40,12 @@ public SingleLineLayout = fun R: Region -> Type. newtype struct {
     empty = Self{}
 
     ;;; Release owned run and glyph buffers.
-    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
         self.runs.deinit ()
         self.glyphs.deinit ()
 
     ;;; Reset run and glyph buffers while retaining capacity.
-    clear = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R].
+    clear = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs].
         self.base_dir <- .ltr
         self.para_level <- 0
         self.total_w <- 0.0
@@ -581,11 +581,9 @@ private emitWrappedLine = fun
         else if vis_end >= line_b_start + 2 and pb[USize (vis_end - 2)] == 0xC2 and b_last == 0x85.
             vis_end <- vis_end - 2
             trimmed <- true
-        else if vis_end >= line_b_start + 3 and pb[USize (vis_end - 3)] == 0xE2 and pb[USize (vis_end - 2)] == 0x80 and (b_last == 0xA8 or b_last == 0xA9).
+        else when vis_end >= line_b_start + 3 and pb[USize (vis_end - 3)] == 0xE2 and pb[USize (vis_end - 2)] == 0x80 and (b_last == 0xA8 or b_last == 0xA9).
             vis_end <- vis_end - 3
             trimmed <- true
-        else
-            ()
     ;; On soft-wrapped lines, trim hanging trailing spaces so `.center`/`.right`/RTL `.start` align accurately.
     when trim_trailing_ws.
         while

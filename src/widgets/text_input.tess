@@ -353,7 +353,7 @@ public textInput = fun
                             st.anchor_byte <- st.caret_byte
                             changed <- true
                             unless desc.password. core/layoutSingleLineUi (buf.slice ()) ts dir_pref @line
-                        else if st.caret_byte > 0.
+                        else when st.caret_byte > 0.
                             pb = if ev.mods.ctrl (). prevWordByte (buf.slice ()) (USize st.caret_byte)
                                 else prevGraphemeByte (buf.slice ()) (USize st.caret_byte)
                             deleteRange buf pb (USize st.caret_byte)
@@ -361,8 +361,6 @@ public textInput = fun
                             st.anchor_byte <- st.caret_byte
                             changed <- true
                             unless desc.password. core/layoutSingleLineUi (buf.slice ()) ts dir_pref @line
-                        else
-                            ()
                     else if ev.key == core/key_delete and editable.
                         if has_sel.
                             deleteRange buf sel_lo sel_hi
@@ -370,18 +368,14 @@ public textInput = fun
                             st.anchor_byte <- st.caret_byte
                             changed <- true
                             unless desc.password. core/layoutSingleLineUi (buf.slice ()) ts dir_pref @line
-                        else if USize st.caret_byte < buf.len ().
+                        else when USize st.caret_byte < buf.len ().
                             nb = if ev.mods.ctrl (). nextWordByte (buf.slice ()) (USize st.caret_byte)
                                 else nextGraphemeByte (buf.slice ()) (USize st.caret_byte)
                             deleteRange buf (USize st.caret_byte) nb
                             changed <- true
                             unless desc.password. core/layoutSingleLineUi (buf.slice ()) ts dir_pref @line
-                        else
-                            ()
-                    else if ev.key == core/key_enter and not ev.repeat.
+                    else when ev.key == core/key_enter and not ev.repeat.
                         submitted <- true
-                    else
-                        ()
                 ki <- ki + 1
 
             ;; Handle asynchronous host paste text arriving on a subsequent frame (even if another edit ran).
@@ -457,10 +451,8 @@ public textInput = fun
         else
             if caret_pos.x < st.scroll_x.
                 st.scroll_x <- caret_pos.x
-            else if caret_pos.x > st.scroll_x + inner_w - 2.0.
+            else when caret_pos.x > st.scroll_x + inner_w - 2.0.
                 st.scroll_x <- /math/max (F32 0.0) (caret_pos.x - inner_w + 2.0)
-            else
-                ()
             st.scroll_x <- /math/clamp st.scroll_x (F32 0.0) (/math/max (F32 0.0) (line.total_w - inner_w))
         core/Ui.setScrollOffset id st.scroll_x 0.0
 

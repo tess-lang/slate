@@ -17,7 +17,7 @@ public RgbaBitmap = fun R: Region -> Type. newtype struct {
     empty = Self{}
 
     ;;; Release owned pixel storage.
-    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
         self.pixels.deinit ()
 
 private max_png_dim : U32 = 4096

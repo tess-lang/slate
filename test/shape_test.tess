@@ -88,7 +88,7 @@ test vietnamese_multi_mark_nfc_recomposition = fun -> () with [
 private makeSingleGlyphBaked = fun
     glyphs: ptr $Rg slice ~/font/baked/BakedGlyph
     pixels: str Rg
--> ~/font/baked/BakedFont Rg with [/mem/Read Rg].
+-> ~/font/baked/BakedFont Rg.
     (~/font/baked/BakedFont Rg){
         .base_size = 16.0
         .ascent = 14.0

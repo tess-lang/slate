@@ -4,7 +4,6 @@
 ;;; subpixel_bin)`, grows dynamically up to `max_size`, and tracks per-frame dirty rectangles for
 ;;; minimal GPU texture uploads.
 
-types = ~/text/types
 raster = ~/font/raster
 
 ;;; Integer pixel rectangle used for atlas regions and dirty-upload tracking.
@@ -125,7 +124,7 @@ public GlyphAtlas = fun R: Region -> Type. newtype struct {
         initWithBpp initial_size max_size 4
 
     ;;; Release all memory owned by this atlas.
-    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
         self.pixels.deinit ()
         self.skyline.deinit ()
         self.entries.deinit ()

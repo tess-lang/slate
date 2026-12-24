@@ -80,7 +80,7 @@ public BidiParagraph = fun R: Region -> Type. newtype struct {
     .levels: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
 } with
     ;;; Release all backing buffers owned by this paragraph.
-    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
         self.cps.deinit ()
         self.byte_offsets.deinit ()
         self.orig_classes.deinit ()

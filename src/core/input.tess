@@ -412,7 +412,7 @@ public resolveHitTest = fun
                 when e.scroll_y and res.scroll_y_target_id == t/ElementId.none.
                     res.scroll_y_target_id <- e.id
 
-            when not hover_resolved.
+            unless hover_resolved.
                 if e.disabled.
                     res.hovered_disabled_id <- e.id
                     res.pointer_captured_by_ui <- true

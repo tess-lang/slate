@@ -201,7 +201,7 @@ public UiContext = fun R: Region -> Type. newtype struct {
         self: ptr $Rs Self
         id: t/StyleSheetId
         sheet_in: style_mod/StyleSheet R
-    -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    -> () with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         idx = USize (id.raw ())
         when idx >= self.stylesheets.len ().
             /ctrl/fail 'InvalidStyleSheet "StyleSheetId out of range"
@@ -213,25 +213,25 @@ public UiContext = fun R: Region -> Type. newtype struct {
 
     ;;; Return the active compiled `StyleSheetId` from the top of `sheet_stack`.
     private activeSheetIndex = fun self: ptr $Rs Self -> USize with [/mem/Read Rs, /mem/Read R].
-        n = self.sheet_stack.len ()
-        sid = if n > 0. (self.sheet_stack.slice ())[n - 1] else t/StyleSheetId.default
+        sl = self.sheet_stack.slice ()
+        sid = if sl.len > 0. sl[sl.len - 1] else t/StyleSheetId.default
         idx = USize (sid.raw ())
         if idx < self.stylesheets.len (). idx else USize 0
 
     ;;; Return the active inherited `Direction` preference.
     private topDirection = fun self: ptr $Rs Self -> t/Direction with [/mem/Read Rs, /mem/Read R].
-        n = self.dir_stack.len ()
-        if n > 0. (self.dir_stack.slice ())[n - 1] else .ltr
+        sl = self.dir_stack.slice ()
+        if sl.len > 0. sl[sl.len - 1] else .ltr
 
     ;;; Return the active inherited `TextStyle`.
     private topTextStyle = fun self: ptr $Rs Self -> t/TextStyle with [/mem/Read Rs, /mem/Read R].
-        n = self.text_style_stack.len ()
-        if n > 0. (self.text_style_stack.slice ())[n - 1] else t/TextStyle{}
+        sl = self.text_style_stack.slice ()
+        if sl.len > 0. sl[sl.len - 1] else t/TextStyle{}
 
     ;;; Return the active inherited opacity multiplier.
     private topOpacity = fun self: ptr $Rs Self -> F32 with [/mem/Read Rs, /mem/Read R].
-        n = self.opacity_stack.len ()
-        if n > 0. (self.opacity_stack.slice ())[n - 1] else 1.0
+        sl = self.opacity_stack.slice ()
+        if sl.len > 0. sl[sl.len - 1] else 1.0
 
     ;;; Return `true` when `child_id` is equal to or nested under floating root `ancestor_id`.
     private isFloatingDescendantOf = fun
@@ -264,7 +264,7 @@ public UiContext = fun R: Region -> Type. newtype struct {
         id_label: opt str 'Constant
         id_raw: opt t/ElementId
         id_index: U64
-    -> t/ElementId with [/mem/ReadWrite Rs, /mem/ReadWrite R].
+    -> t/ElementId with [/mem/Read Rs, /mem/ReadWrite R].
         when id_raw is val raw_id, raw_id.isValid ().
             return raw_id
         n = self.id_stack.len ()
@@ -359,7 +359,7 @@ public UiContext = fun R: Region -> Type. newtype struct {
 
     ;;; Attach child node index `child_idx` to parent node index `parent_idx`.
     private attachChildNode = fun self: ptr $Rs Self, parent_idx: U32, child_idx: U32 -> ()
-        with [/mem/ReadWrite Rs, /mem/ReadWrite R].
+        with [/mem/Read Rs, /mem/ReadWrite R].
             pn = @(self.arena.nodes.slice ())[USize parent_idx]
             if pn.first_child == arena_mod/no_idx.
                 pn.first_child <- child_idx
@@ -595,7 +595,7 @@ public UiContext = fun R: Region -> Type. newtype struct {
             id
 
     ;;; Close the topmost open box node and unwind its scoped stacks.
-    private opCloseBox = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R].
+    private opCloseBox = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Read R].
         when self.box_stack.len () <= 1. return
         when self.box_stack.pop () is val fr.
             when fr.pushed_dir and self.dir_stack.len () > 1.
@@ -928,12 +928,12 @@ public UiContext = fun R: Region -> Type. newtype struct {
 
     ;;; Return the slice of visual left-to-right `ShapedGlyph`s referenced by this frame's `GlyphRunCmd`s.
     public shapedGlyphs = fun self: ptr $Rs Self -> ptr R slice t/ShapedGlyph
-        with [/mem/Read Rs, /mem/Read R].
+        with [/mem/Read Rs].
             self.arena.shaped_glyphs.slice ()
 
     ;;; Return the frame's `RenderCommand` slice produced by `endFrame ()`.
     public commands = fun self: ptr $Rs Self -> ptr R slice cmds/RenderCommand
-        with [/mem/Read Rs, /mem/Read R].
+        with [/mem/Read Rs].
             self.arena.commands.slice ()
 
     ;;; Return the host output hints (`cursor_shape`, capture flags, clipboard) for the completed frame.
@@ -951,12 +951,12 @@ public UiContext = fun R: Region -> Type. newtype struct {
 
     ;;; Return the current frame's resolved `LineBox` slice for layout assertions and testing.
     public lineBoxes = fun self: ptr $Rs Self -> ptr R slice arena_mod/LineBox
-        with [/mem/Read Rs, /mem/Read R].
+        with [/mem/Read Rs].
             self.arena.line_boxes.slice ()
 
     ;;; Return the current frame's resolved `VisualRun` slice for layout assertions and testing.
     public visualRuns = fun self: ptr $Rs Self -> ptr R slice arena_mod/VisualRun
-        with [/mem/Read Rs, /mem/Read R].
+        with [/mem/Read Rs].
             self.arena.visual_runs.slice ()
 
 ;;; Open a general container box, run `body`, and close the box cleanly even on early return or unwind.

@@ -235,13 +235,13 @@ private breakBetween = fun toks: ptr $R slice LbToken, cur_i: USize -> types/Bre
 
         ;; LB19a: Unless surrounded by East Asian characters, do not break either side of any unresolved quotation marks.
         when b == .qu.
-            when not lt.ea_fwh. return .none
+            unless lt.ea_fwh. return .none
             after_non_ea = match nextBaseAfter toks cur_i.
                 null => true
                 val nb => not (effectiveToken toks nb).ea_fwh
             when after_non_ea. return .none
         when a == .qu.
-            when not rt.ea_fwh. return .none
+            unless rt.ea_fwh. return .none
             before_non_ea = match prevBaseBefore toks prev_b.
                 null => true
                 val pb => not (effectiveToken toks pb).ea_fwh

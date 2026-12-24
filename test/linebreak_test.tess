@@ -1,7 +1,6 @@
 ;;; Freestanding unit tests for UAX #14 Line Breaking (`~/text/linebreak`).
 
 lb = ~/text/linebreak
-types = ~/text/types
 
 private test_heap = shared (array 262144 U8) undefined
 

@@ -81,10 +81,8 @@ test inline_flow_bidi_reordering_and_inline_block_baseline = fun -> () with [
                 badge_x <- vr.x
             else if vr.id == heb_id and vr.width > 0.0.
                 hebrew_x <- vr.x
-            else if vr.id == lat_id and vr.bidi_level band 1 == 0 and vr.width > 0.0.
+            else when vr.id == lat_id and vr.bidi_level band 1 == 0 and vr.width > 0.0.
                 latin_x <- vr.x
-            else
-                ()
             i <- i + 1
         /testing/expect. latin_x >= 0.0 and badge_x > latin_x and hebrew_x > badge_x
 

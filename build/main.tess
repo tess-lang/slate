@@ -2,7 +2,7 @@
 ;;;
 ;;; Usage:
 ;;;   tess build --list-steps
-;;;   tess build [ucd-gen|test-native|test-wasm|test-conformance|test-hb-oracle|check|fmt-check|test]
+;;;   tess build [ucd-gen|test-native|test-wasm|test-conformance|test-hb-oracle|check|fmt-check|lint|test]
 
 ucd_gen = ~/ucd_gen
 
@@ -162,6 +162,20 @@ private runFmtCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nat
     cmd.setCwd (ctx.rootDir ())
     ctx.runChecked @cmd "slate formatting check failed"
 
+private runLint = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Running tess lint -Werror across slate/"
+    man_p = local ctx.path "package.tess"
+    defer man_p.deinit ()
+    cmd = local ctx.tessCmd ()
+    defer cmd.deinit ()
+    cmd.arg "lint"
+    cmd.arg "-Werror"
+    cmd.arg "--manifest"
+    cmd.arg (man_p.slice ())
+    ctx.addStdlibFlag @cmd
+    cmd.setCwd (ctx.rootDir ())
+    ctx.runChecked @cmd "slate lint failed"
+
 public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEffects R).
     _ = b.addNamedTask "ucd-gen" "Download Unicode 18.0.0 UCD files and regenerate src/text/ucd_data/*.bin" runUcdGen
     s_native = b.addNamedTask "test-native" "Run slate freestanding unit tests on native" testNative
@@ -170,13 +184,15 @@ public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEf
     s_hb = b.addNamedTask "test-hb-oracle" "Run differential shaping oracle against libharfbuzz.so.0" testHbOracle
     s_check = b.addNamedTask "check" "Typecheck and lower slate/src/lib.tess (native & wasm32)" runCheck
     s_fmt = b.addNamedTask "fmt-check" "Verify canonical Tess formatting across slate/" runFmtCheck
+    s_lint = b.addNamedTask "lint" "Run tess lint -Werror across slate/" runLint
 
-    s_test = b.step "test" "Run full slate verification suite (native, wasm32, conformance, hb-oracle, check, fmt)"
+    s_test = b.step "test" "Run full slate verification suite (native, wasm32, conformance, hb-oracle, check, fmt, lint)"
     b.dependOn s_test s_native
     b.dependOn s_test s_wasm
     b.dependOn s_test s_conf
     b.dependOn s_test s_hb
     b.dependOn s_test s_check
     b.dependOn s_test s_fmt
+    b.dependOn s_test s_lint
 
     _ = b.aliasStep "default" "Default step (runs full slate verification suite)" s_test

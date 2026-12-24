@@ -361,9 +361,7 @@ private runLineBreakTestTxt = fun dir: str $Rd -> ()
                     ;; UTF-8 for '÷' is 0xC3 0xB7, '×' is 0xC3 0x97.
                     if tok.len == 2 and tok[0] == 0xC3 and tok[1] == 0xB7.
                         exp_breaks.append (cps.len ())
-                    else if tok.len == 2 and tok[0] == 0xC3 and tok[1] == 0x97.
-                        ()
-                    else
+                    else unless tok.len == 2 and tok[0] == 0xC3 and tok[1] == 0x97.
                         when parseHexU32 tok is val cp.
                             cps.append cp
 

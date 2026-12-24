@@ -23,7 +23,7 @@ public RasterizedGlyph = fun R: Region -> Type. newtype struct {
     empty = Self{}
 
     ;;; Release pixel buffer memory.
-    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
         self.pixels.deinit ()
 
 private Edge = struct {

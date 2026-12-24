@@ -481,7 +481,7 @@ public slider = fun
         prev: F32 = cur
         when (inter.pressed or inter.dragging) and inter.rect.w > 0.001.
             core/Ui.setCursor .grabbing
-            fi = local core/Ui.frameInput ()
+            fi = core/Ui.frameInput ()
             raw_t = /math/clamp ((fi.pointer_x - inter.rect.x) / inter.rect.w) (F32 0.0) (F32 1.0)
             t_val = if is_rtl. 1.0 - raw_t else raw_t
             next_v = local lo + t_val * range
@@ -536,7 +536,7 @@ public progressBar = fun
     fraction: F32
     desc: ProgressBarDesc = {}
 -> () with [core/Ui].
-    f = if fraction == fraction. /math/clamp fraction (F32 0.0) (F32 1.0) else F32 0.0
+    f = if not /math/isNan fraction. /math/clamp fraction (F32 0.0) (F32 1.0) else F32 0.0
     core/box {
         .id = desc.id
         .id_raw = desc.id_raw

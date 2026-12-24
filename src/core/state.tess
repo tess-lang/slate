@@ -64,7 +64,7 @@ public FocusManager = fun R: Region -> Type. newtype struct {
     empty = Self{}
 
     ;;; Release owned focus ring memory.
-    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
         self.focus_ring.deinit ()
 
     ;;; Queue a focus transition to `id` (takes effect immediately for the current frame).
@@ -172,7 +172,7 @@ public StateStore = fun R: Region -> Type. newtype struct {
     empty = Self{}
 
     ;;; Release all persistent tables and slot buffers.
-    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
         self.elements.deinit ()
         self.element_keys.deinit ()
         self.slot_map.deinit ()
@@ -231,7 +231,7 @@ public StateStore = fun R: Region -> Type. newtype struct {
 
     ;;; Accumulate a scroll delta `(dx, dy)` onto element `id` (clamped during Pass 5).
     scrollBy = fun self: ptr $Rs Self, id: t/ElementId, dx: F32, dy: F32 -> ()
-        with [/mem/ReadWrite Rs, /mem/ReadWrite R].
+        with [/mem/Read Rs, /mem/ReadWrite R].
             when self.elements.getPtr id is val ep.
                 ep.scroll_x <- /math/max (F32 0.0) (ep.scroll_x + dx)
                 ep.scroll_y <- /math/max (F32 0.0) (ep.scroll_y + dy)
@@ -254,7 +254,7 @@ public StateStore = fun R: Region -> Type. newtype struct {
         type_hash: U64
         dst: str $Rd
         frame: U64
-    -> Bool with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Write Rd].
+    -> Bool with [/mem/Read Rs, /mem/ReadWrite R, /mem/Write Rd].
         key = StateSlotKey{ .id = id, .type_hash = type_hash }
         when self.slot_map.getPtr key is val ep.
             when ep.len != dst.len. return false

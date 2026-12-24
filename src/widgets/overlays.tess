@@ -34,7 +34,7 @@ public tooltip = fun
 -> Bool with [core/Ui, /mem/Read R].
     tt_id = core/ElementId.mixKey target.id 0x544F_4F4C_5449_5000
     st = local core/readState TooltipState tt_id TooltipState{}
-    fi = local core/Ui.frameInput ()
+    fi = core/Ui.frameInput ()
     active_hover = target.hovered and not target.pressed
     if active_hover.
         st.hover_time <- st.hover_time + fi.dt
@@ -115,7 +115,7 @@ public popover = fun
             st.closed_by_trigger_press <- false
             core/writeState PopoverState pop_id st
             return false
-        else when not anchor_inter.pressed.
+        else unless anchor_inter.pressed.
             st.closed_by_trigger_press <- false
 
     unless open.*.

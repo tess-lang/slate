@@ -336,15 +336,56 @@ public measureInlineParagraph = fun
         pp.para_level <- if pp.resolved_dir == .rtl. 1 else 0
         return
 
-    ensureTextScratch arena (USize para_copy.assembled_len * 160 + 32768)
+    p_len = p_e - p_s
+    r_s_chk = USize para_copy.range_start
+    r_e_chk = r_s_chk + USize para_copy.range_count
 
-    ;; Run UAX #9 BiDi inside the reusable FixedBufferAllocator scratch slab (0 heap allocs after warmup).
+    ;; Detect pure printable single-line ASCII LTR paragraphs to skip UAX #9 BiDi and UAX #24 Script tries.
+    is_ascii_ltr = local para_copy.dir_pref == .ltr or (para_copy.dir_pref == .auto and para_copy.layout_dir == .ltr)
+    has_ascii_alpha = local false
+    when is_ascii_ltr.
+        sri = local r_s_chk
+        while sri < r_e_chk.
+            sr0 = (arena.span_ranges.slice ())[sri]
+            when sr0.is_inline_block or sr0.is_control.
+                is_ascii_ltr <- false
+                break
+            sri <- sri + 1
+    when is_ascii_ltr.
+        pbytes_chk = (arena.para_bytes.slice ())[p_s ..< p_e]
+        bi0 = local USize 0
+        while bi0 < p_len.
+            b0 = pbytes_chk[bi0]
+            when b0 < 0x20 or b0 >= 0x80.
+                is_ascii_ltr <- false
+                break
+            when (b0 >= 0x41 and b0 <= 0x5A) or (b0 >= 0x61 and b0 <= 0x7A).
+                has_ascii_alpha <- true
+            bi0 <- bi0 + 1
+
+    unless is_ascii_ltr and not para_copy.wrap.
+        ensureTextScratch arena (USize para_copy.assembled_len * 160 + 32768)
+
+    ;; Run UAX #9 BiDi (fast-pathed for pure printable ASCII LTR).
     bidi_cp_start = /instr/castWrap U32 (arena.para_bidi_levels.len ())
     bidi_off_start = /instr/castWrap U32 (arena.para_bidi_byte_offs.len ())
     para_lvl = local U8 0
     resolved_dir = local t/ResolvedDirection .ltr
     bidi_cp_count = local U32 0
-    do
+    if is_ascii_ltr.
+        bidi_cp_count <- /instr/castWrap U32 p_len
+        arena.para_bidi_levels.ensureCapacity (arena.para_bidi_levels.len () + p_len)
+        arena.para_bidi_orig.ensureCapacity (arena.para_bidi_orig.len () + p_len)
+        arena.para_bidi_byte_offs.ensureCapacity (arena.para_bidi_byte_offs.len () + p_len + 1)
+        pbytes_a = (arena.para_bytes.slice ())[p_s ..< p_e]
+        ai = local USize 0
+        while ai < p_len.
+            arena.para_bidi_levels.append (U8 0)
+            arena.para_bidi_orig.append (if pbytes_a[ai] == 0x20. .ws else .l)
+            arena.para_bidi_byte_offs.append (/instr/castWrap U32 ai)
+            ai <- ai + 1
+        arena.para_bidi_byte_offs.append (/instr/castWrap U32 p_len)
+    else
         fba = local /mem/fixedBufferAllocator (arena.text_scratch.slice ())
         pbytes = (arena.para_bytes.slice ())[p_s ..< p_e]
         bp = local fba.run (fun. bidi/resolveParagraphWithFallback R pbytes para_copy.dir_pref para_copy.layout_dir)
@@ -359,19 +400,66 @@ public measureInlineParagraph = fun
             arena.para_bidi_byte_offs.append (/instr/castWrap U32 offs_sl[oi])
             oi <- oi + 1
 
-    ;; Run UAX #14 LineBreak inside the same reusable scratch slab.
+    ;; Run UAX #14 LineBreak (skipped for non-wrapping single-line ASCII).
     break_start = /instr/castWrap U32 (arena.para_breaks.len ())
     break_count = local U32 0
-    do
+    if is_ascii_ltr and not para_copy.wrap.
+        arena.para_breaks.append { .byte_offset = p_len, .kind = .mandatory }
+        break_count <- 1
+    else
         fba = local /mem/fixedBufferAllocator (arena.text_scratch.slice ())
         pbytes = (arena.para_bytes.slice ())[p_s ..< p_e]
         brks = local fba.run (fun. lb/findLineBreaks R pbytes)
         break_count <- /instr/castWrap U32 (brks.len ())
         arena.para_breaks.appendSlice (brks.slice ())
 
-    ;; Run UAX #24 Script Itemization inside the scratch slab and split into homogeneous UnwrappedRuns.
+    ;; Run UAX #24 Script Itemization (fast-pathed for pure printable ASCII LTR) and shape UnwrappedRuns.
     unwrapped_start = /instr/castWrap U32 (arena.unwrapped_runs.len ())
-    do
+    if is_ascii_ltr.
+        cur_sc = if has_ascii_alpha. t/Script.latin else t/Script.common
+        ri = local r_s_chk
+        while ri < r_e_chk.
+            sr = (arena.span_ranges.slice ())[ri]
+            it = (arena.inline_items.slice ())[USize sr.item_idx]
+            fpos = local sr.byte_start
+            while fpos < sr.byte_end.
+                sub_s = p_s + USize fpos
+                sub_e = p_s + USize sr.byte_end
+                fr = t/TextShaper.resolveFontRun it.text_style.font_id cur_sc it.text_style.language ((arena.para_bytes.slice ())[sub_s ..< sub_e])
+                flen = if fr.byte_len == 0. sr.byte_end - fpos else /math/min (sr.byte_end - fpos) fr.byte_len
+                f_end = fpos + flen
+                g_start = /instr/castWrap U32 (arena.unwrapped_glyphs.len ())
+                req = t/ShapeRunRequest{
+                    .font_id = fr.font_id
+                    .font_size = it.text_style.font_size
+                    .letter_spacing = it.text_style.letter_spacing
+                    .script = cur_sc
+                    .language = it.text_style.language
+                    .direction = .ltr
+                    .start_of_line = fpos == 0
+                    .end_of_line = f_end == para_copy.assembled_len
+                }
+                text_types/shapeRunInto req ((arena.para_bytes.slice ())[p_s + USize fpos ..< p_s + USize f_end]) fpos @arena.unwrapped_glyphs
+                g_cnt = /instr/castWrap U32 (arena.unwrapped_glyphs.len ()) - g_start
+                rw = local F32 0.0
+                gi = local USize g_start
+                while gi < USize g_start + USize g_cnt.
+                    rw <- rw + (arena.unwrapped_glyphs.slice ())[gi].x_advance
+                    gi <- gi + 1
+                arena.unwrapped_runs.append arena_mod/UnwrappedRun{
+                    .byte_start = fpos
+                    .byte_end = f_end
+                    .item_idx = sr.item_idx
+                    .bidi_level = 0
+                    .script = cur_sc
+                    .font_id = fr.font_id
+                    .glyph_start = g_start
+                    .glyph_count = g_cnt
+                    .width = rw
+                }
+                fpos <- f_end
+            ri <- ri + 1
+    else
         fba = local /mem/fixedBufferAllocator (arena.text_scratch.slice ())
         pbytes = (arena.para_bytes.slice ())[p_s ..< p_e]
         sruns = local fba.run (fun. script_mod/itemizeScripts R pbytes)
@@ -821,11 +909,17 @@ public layoutInlineParagraph = fun
     ;; Refresh unwrapped inline-block widths from Pass 2 resolved widths before wrapping.
     u_s = USize para.unwrapped_start
     u_e = u_s + USize para.unwrapped_count
+    total_unwrapped_w = local F32 0.0
+    has_hard_break = local false
     ui = local u_s
     while ui < u_e.
         ur = @(arena.unwrapped_runs.slice ())[ui]
-        when ur.is_inline_block.
-            ur.width <- (arena.nodes.slice ())[USize ur.node_idx].resolved_w
+        if ur.is_line_break.
+            has_hard_break <- true
+        else
+            when ur.is_inline_block.
+                ur.width <- (arena.nodes.slice ())[USize ur.node_idx].resolved_w
+            total_unwrapped_w <- total_unwrapped_w + ur.width
         ui <- ui + 1
 
     when para.assembled_len == 0.
@@ -842,6 +936,27 @@ public layoutInlineParagraph = fun
     p_e = p_s + USize para.assembled_len
     brk_s = USize para.break_start
     brk_e = brk_s + USize para.break_count
+
+    ;; Fast single-line path: when no mandatory break occurs before end and the full paragraph fits,
+    ;; skip per-segment break width accumulation and emit the single line directly.
+    when not has_hard_break and (not para.wrap or total_unwrapped_w <= max_width + 0.001).
+        has_mid_mandatory = local false
+        bchk = local brk_s
+        while bchk < brk_e.
+            bo0 = (arena.para_breaks.slice ())[bchk]
+            when bo0.kind == .mandatory and bo0.byte_offset < USize para.assembled_len.
+                has_mid_mandatory <- true
+                break
+            bchk <- bchk + 1
+        unless has_mid_mandatory.
+            lh0 = emitWrappedLine R arena para_idx 0 para.assembled_len max_width 0.0 false
+            first_bl0 = (arena.line_boxes.slice ())[USize line_start].baseline_offset
+            pp0 = @(arena.inline_paras.slice ())[USize para_idx]
+            pp0.line_start <- line_start
+            pp0.line_count <- 1
+            pp0.total_h <- lh0
+            pp0.first_baseline <- first_bl0
+            return
 
     y_cur = local F32 0.0
     line_b_s = local U32 0

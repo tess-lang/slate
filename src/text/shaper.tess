@@ -580,6 +580,496 @@ private ensureTtfGlyphInR8 = fun
         .px_scale = 1.0 / sf
     }
 
+private shape_cache_sets : USize = 512
+private shape_cache_slots : USize = 1024
+private shape_cache_max_text : USize = 256
+private shape_cache_pool_text_cap : USize = 262144
+private shape_cache_pool_glyph_cap : USize = 32768
+private ot_plan_cache_cap : USize = 16
+
+private ShapeCacheEntry = struct {
+    .valid: Bool = false
+    .hash: U64 = 0
+    .font_id: U32 = 0
+    .font_size_bits: U32 = 0
+    .letter_spacing_bits: U32 = 0
+    .script: types/Script = types/Script.unknown
+    .language: U32 = 0
+    .direction: types/ResolvedDirection = .ltr
+    .line_flags: U8 = 0
+    .text_off: U32 = 0
+    .text_len: U32 = 0
+    .glyph_off: U32 = 0
+    .glyph_len: U32 = 0
+}
+
+private OtPlanCacheEntry = fun R: Region -> Type. newtype struct {
+    .font_id: U32 = 0
+    .script: types/Script = types/Script.unknown
+    .language: U32 = 0
+    .direction: types/ResolvedDirection = .ltr
+    .has_gsub_plan: Bool = false
+    .gsub_plan: /mem/ArrayList R ot/PlannedLookup = (/mem/ArrayList R ot/PlannedLookup).empty
+    .has_gpos_plan: Bool = false
+    .has_gpos_kern: Bool = false
+    .gpos_plan: /mem/ArrayList R ot/PlannedLookup = (/mem/ArrayList R ot/PlannedLookup).empty
+} with
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
+        self.gsub_plan.deinit ()
+        self.gpos_plan.deinit ()
+
+private hashShapeKey = fun
+    eff_fid: U32
+    fsz_bits: U32
+    ls_bits: U32
+    script: types/Script
+    lang_raw: U32
+    dir: types/ResolvedDirection
+    line_flags: U8
+    text: str $Rt
+-> U64 with [/mem/Read Rt].
+    h0 = /hash/fnvMixU32 /hash/fnv_offset eff_fid
+    h1 = /hash/fnvMixU32 h0 fsz_bits
+    h2 = /hash/fnvMixU32 h1 ls_bits
+    h3 = /hash/fnvMixU32 h2 (/instr/castWrap U32 script)
+    h4 = /hash/fnvMixU32 h3 lang_raw
+    h5 = /hash/fnvMixU32 h4 ((if dir == .rtl. U32 1 else U32 0) bor (U32 line_flags bshl 1))
+    /hash/fnvMixU64 h5 (/hash/fnv1aBytes text)
+
+private ShapeCache = fun R: Region -> Type. newtype struct {
+    .entries: /mem/ArrayList R ShapeCacheEntry = (/mem/ArrayList R ShapeCacheEntry).empty
+    .next_way: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    .text_pool: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    .glyph_pool: /mem/ArrayList R types/ShapedGlyph = (/mem/ArrayList R types/ShapedGlyph).empty
+    .ot_plans: /mem/ArrayList R (OtPlanCacheEntry R) = (/mem/ArrayList R (OtPlanCacheEntry R)).empty
+    .tmp_units: /mem/ArrayList R types/ShapedGlyphUnits = (/mem/ArrayList R types/ShapedGlyphUnits).empty
+    .tmp_glyphs: /mem/ArrayList R types/ShapedGlyph = (/mem/ArrayList R types/ShapedGlyph).empty
+} with
+    init = fun -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        sc = local Self{}
+        unwind defer sc.deinit ()
+        sc.entries.resizeFill shape_cache_slots ShapeCacheEntry{}
+        sc.next_way.resizeFill shape_cache_sets (U8 0)
+        sc
+
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+        psl = self.ot_plans.slice ()
+        i = local USize 0
+        while i < psl.len.
+            psl[i].deinit ()
+            i <- i + 1
+        self.ot_plans.deinit ()
+        self.entries.deinit ()
+        self.next_way.deinit ()
+        self.text_pool.deinit ()
+        self.glyph_pool.deinit ()
+        self.tmp_units.deinit ()
+        self.tmp_glyphs.deinit ()
+
+    clearRuns = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R].
+        esl = self.entries.slice ()
+        i = local USize 0
+        while i < esl.len.
+            esl[i].valid <- false
+            i <- i + 1
+        self.text_pool.clear ()
+        self.glyph_pool.clear ()
+
+    lookupRun = fun
+        self: ptr $Rs Self
+        h: U64
+        eff_fid: U32
+        fsz_bits: U32
+        ls_bits: U32
+        script: types/Script
+        lang_raw: U32
+        dir: types/ResolvedDirection
+        line_flags: U8
+        text: str $Rt
+        cluster_base: U32
+        out: ptr $Ro slice types/ShapedGlyph
+    -> opt U32 with [/mem/Read Rs, /mem/Read R, /mem/Read Rt, /mem/Write Ro].
+        when self.entries.len () < shape_cache_slots. return null
+        base = /instr/castWrap USize (h band U64 (shape_cache_sets - 1)) * 2
+        esl = self.entries.slice ()
+        tpool = self.text_pool.slice ()
+        gpool = self.glyph_pool.slice ()
+        tlen32 = /instr/castWrap U32 text.len
+
+        way = local USize 0
+        while way < 2.
+            e = esl[base + way]
+            when e.valid
+                and e.hash == h
+                and e.font_id == eff_fid
+                and e.font_size_bits == fsz_bits
+                and e.letter_spacing_bits == ls_bits
+                and e.script == script
+                and e.language == lang_raw
+                and e.direction == dir
+                and e.line_flags == line_flags
+                and e.text_len == tlen32
+            .
+                ts = USize e.text_off
+                te = ts + USize e.text_len
+                when te <= tpool.len and /str/eql tpool[ts ..< te] text.
+                    gs = USize e.glyph_off
+                    gn = USize e.glyph_len
+                    copy_n = /math/min gn out.len
+                    if cluster_base == 0.
+                        when copy_n > 0.
+                            /mem/move out[0 ..< copy_n] gpool[gs ..< gs + copy_n]
+                    else
+                        gi = local USize 0
+                        while gi < copy_n.
+                            g = local gpool[gs + gi]
+                            g.cluster <- g.cluster + cluster_base
+                            out[gi] <- g
+                            gi <- gi + 1
+                    return e.glyph_len
+            way <- way + 1
+        null
+
+    insertRun = fun
+        self: ptr $Rs Self
+        h: U64
+        eff_fid: U32
+        fsz_bits: U32
+        ls_bits: U32
+        script: types/Script
+        lang_raw: U32
+        dir: types/ResolvedDirection
+        line_flags: U8
+        text: str $Rt
+        glyphs: ptr $Rg slice types/ShapedGlyph
+    -> () with [
+        /mem/ReadWrite Rs
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /mem/Read Rt
+        /mem/Read Rg
+        /ctrl/Err
+    ].
+        when self.entries.len () < shape_cache_slots or text.len > shape_cache_max_text. return
+        when self.text_pool.len () + text.len > shape_cache_pool_text_cap
+            or self.glyph_pool.len () + glyphs.len > shape_cache_pool_glyph_cap
+        .
+            self.clearRuns ()
+
+        set_idx = /instr/castWrap USize (h band U64 (shape_cache_sets - 1))
+        base = set_idx * 2
+        esl = self.entries.slice ()
+        nw = self.next_way.slice ()
+        way = if not esl[base].valid. USize 0
+            else if not esl[base + 1].valid. USize 1
+            else do
+                w = USize (nw[set_idx] band 1)
+                nw[set_idx] <- nw[set_idx] bxor 1
+                w
+
+        t_off = /instr/castWrap U32 (self.text_pool.len ())
+        self.text_pool.appendSlice text
+        g_off = /instr/castWrap U32 (self.glyph_pool.len ())
+        self.glyph_pool.appendSlice glyphs
+
+        esl[base + way] <- ShapeCacheEntry{
+            .valid = true
+            .hash = h
+            .font_id = eff_fid
+            .font_size_bits = fsz_bits
+            .letter_spacing_bits = ls_bits
+            .script = script
+            .language = lang_raw
+            .direction = dir
+            .line_flags = line_flags
+            .text_off = t_off
+            .text_len = /instr/castWrap U32 text.len
+            .glyph_off = g_off
+            .glyph_len = /instr/castWrap U32 glyphs.len
+        }
+
+    getOrCompileOtPlan = fun
+        self: ptr $Rs Self
+        eff_fid: U32
+        face: ptr $Rf (ttf/FontFace $Rsrc)
+        script: types/Script
+        lang: types/OtTag
+        dir: types/ResolvedDirection
+        tags: ptr $Rt slice types/OtTag
+        need_default_gsub: Bool
+    -> USize with [
+        /mem/ReadWrite Rs
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /mem/Read Rf
+        /mem/Read Rsrc
+        /mem/Read Rt
+        /ctrl/Err
+    ].
+        lang_raw = lang.raw ()
+        psl = self.ot_plans.slice ()
+        i = local USize 0
+        while i < psl.len.
+            pe = @psl[i]
+            when pe.font_id == eff_fid
+                and pe.script == script
+                and pe.language == lang_raw
+                and pe.direction == dir
+            .
+                return i
+            i <- i + 1
+
+        ;; Compile default GSUB + GPOS plans once per `(font_id, script, language, direction)`.
+        entry = local (OtPlanCacheEntry R){
+            .font_id = eff_fid
+            .script = script
+            .language = lang_raw
+            .direction = dir
+        }
+        unwind defer entry.deinit ()
+
+        when need_default_gsub, face.gsubSlice () is val gsub_bytes.
+            when (ot/LayoutTable Rsrc).parse gsub_bytes is val gsub_tbl_val.
+                gsub_tbl = local gsub_tbl_val
+                when gsub_tbl.selectScript tags is val sel.
+                    when gsub_tbl.selectLangSys sel.offset lang is val ls_off.
+                        dir_a = if dir == .rtl. types/otTag "rtla" else types/otTag "ltra"
+                        dir_m = if dir == .rtl. types/otTag "rtlm" else types/otTag "ltrm"
+                        gfeats = local [
+                            ot/FeatureRequest{ .tag = types/otTag "rvrn", .mask = 0, .is_global = true }
+                            ot/FeatureRequest{ .tag = dir_a, .mask = 0, .is_global = true }
+                            ot/FeatureRequest{ .tag = dir_m, .mask = 0, .is_global = true }
+                            ot/FeatureRequest{ .tag = types/otTag "ccmp", .mask = 0, .is_global = true }
+                            ot/FeatureRequest{ .tag = types/otTag "locl", .mask = 0, .is_global = true }
+                            ot/FeatureRequest{ .tag = types/otTag "rlig", .mask = 0, .is_global = true }
+                            ot/FeatureRequest{ .tag = types/otTag "rclt", .mask = 0, .is_global = true }
+                            ot/FeatureRequest{ .tag = types/otTag "calt", .mask = 0, .is_global = true }
+                            ot/FeatureRequest{ .tag = types/otTag "liga", .mask = 0, .is_global = true }
+                            ot/FeatureRequest{ .tag = types/otTag "clig", .mask = 0, .is_global = true }
+                            ot/FeatureRequest{ .tag = types/otTag "ljmo", .mask = 0, .is_global = true }
+                            ot/FeatureRequest{ .tag = types/otTag "vjmo", .mask = 0, .is_global = true }
+                            ot/FeatureRequest{ .tag = types/otTag "tjmo", .mask = 0, .is_global = true }
+                        ]
+                        entry.gsub_plan <- ot/compileLookups R @gsub_tbl ls_off gfeats[0 ..< 13] true
+                        entry.has_gsub_plan <- true
+
+        when face.gposSlice () is val gpos_bytes.
+            when (ot/LayoutTable Rsrc).parse gpos_bytes is val gpos_tbl_val.
+                gpos_tbl = local gpos_tbl_val
+                when gpos_tbl.selectScript tags is val sel.
+                    when gpos_tbl.selectLangSys sel.offset lang is val ls_off.
+                        kern_feats = local [
+                            ot/FeatureRequest{ .tag = types/otTag "dist", .mask = 0, .is_global = true }
+                            ot/FeatureRequest{ .tag = types/otTag "kern", .mask = 0, .is_global = true }
+                        ]
+                        kern_plan = local ot/compileLookups R @gpos_tbl ls_off kern_feats[0 ..< 2] true
+                        defer kern_plan.deinit ()
+                        entry.has_gpos_kern <- kern_plan.len () > 0
+
+                        pfeats = local [
+                            ot/FeatureRequest{ .tag = types/otTag "curs", .mask = 0, .is_global = true }
+                            ot/FeatureRequest{ .tag = types/otTag "dist", .mask = 0, .is_global = true }
+                            ot/FeatureRequest{ .tag = types/otTag "kern", .mask = 0, .is_global = true }
+                            ot/FeatureRequest{ .tag = types/otTag "mark", .mask = 0, .is_global = true }
+                            ot/FeatureRequest{ .tag = types/otTag "mkmk", .mask = 0, .is_global = true }
+                            ot/FeatureRequest{ .tag = types/otTag "abvm", .mask = 0, .is_global = true }
+                            ot/FeatureRequest{ .tag = types/otTag "blwm", .mask = 0, .is_global = true }
+                        ]
+                        entry.gpos_plan <- ot/compileLookups R @gpos_tbl ls_off pfeats[0 ..< 7] true
+                        entry.has_gpos_plan <- true
+
+        when self.ot_plans.len () >= ot_plan_cache_cap.
+            old = @(self.ot_plans.slice ())[0]
+            old.deinit ()
+            (self.ot_plans.slice ())[0] <- entry
+            return 0
+        idx = self.ot_plans.len ()
+        self.ot_plans.append entry
+        idx
+
+private shapeFaceUnitsWithCache = fun
+    R: Region
+    cache: ptr $Rc (ShapeCache R)
+    eff_fid: U32
+    face: ptr $Rf (ttf/FontFace $Rsrc)
+    req: types/ShapeRunRequest
+    text: str $Rt
+    cluster_base: U32
+    out: ptr $Ro (/mem/ArrayList $Ra types/ShapedGlyphUnits)
+-> () with [
+    /mem/ReadWrite Rc
+    /mem/Read Rf
+    /mem/Read Rsrc
+    /mem/Read Rt
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when text.len == 0. return
+
+    sb = local (buf/ShapeBuffer R).init req.direction
+    defer sb.deinit ()
+    sb.addUtf8 text cluster_base
+
+    gdef_val = match face.gdefSlice ().
+        val gd => (ot/GdefTable Rsrc).parse gd
+        null => (ot/GdefTable Rsrc).empty face.data[0 ..< 0]
+    gdef = local gdef_val
+
+    norm/mirrorRtlChars @sb
+    sb.formGraphemeClusters ()
+
+    prefer_comp = not indic/isIndicScript req.script and not use_shaper/isUseScript req.script
+    norm/normalizeAndMapGlyphs @sb face req.script prefer_comp
+    sb.refreshAllProps @gdef
+
+    ot_tags = script_mod/otScriptTags req.script
+    tag_sl = ot_tags.tags[0 ..< USize ot_tags.len]
+
+    is_special_gsub = isArabicJoiningScript req.script
+        or indic/isIndicScript req.script
+        or use_shaper/isUseScript req.script
+
+    plan_idx = cache.getOrCompileOtPlan eff_fid face req.script req.language req.direction tag_sl (not is_special_gsub)
+
+    if is_special_gsub.
+        when face.gsubSlice () is val gsub_bytes.
+            when (ot/LayoutTable Rsrc).parse gsub_bytes is val gsub_tbl_val.
+                gsub_tbl = local gsub_tbl_val
+                when gsub_tbl.selectScript tag_sl is val sel.
+                    when gsub_tbl.selectLangSys sel.offset req.language is val ls_off.
+                        if isArabicJoiningScript req.script.
+                            arabic/applyArabicGsub R @sb @gsub_tbl @gdef ls_off req.script
+                        else if indic/isIndicScript req.script.
+                            is_v2 = sel.tag == ot_tags.tags[0] and ot_tags.len >= 3
+                            indic/applyIndicGsub R @sb face @gsub_tbl @gdef ls_off req.script is_v2
+                        else
+                            use_shaper/applyUseGsub R @sb face @gsub_tbl @gdef ls_off req.script
+    else
+        plan_ref = @(cache.ot_plans.slice ())[plan_idx]
+        when plan_ref.has_gsub_plan, face.gsubSlice () is val gsub_bytes.
+            when (ot/LayoutTable Rsrc).parse gsub_bytes is val gsub_tbl_val.
+                gsub_tbl = local gsub_tbl_val
+                psl = plan_ref.gsub_plan.slice ()
+                gi = local USize 0
+                while gi < psl.len.
+                    gsub/applyLookup @sb @gsub_tbl @gdef psl[gi]
+                    gi <- gi + 1
+
+    sl = sb.glyphSlice ()
+    i = local USize 0
+    while i < sl.len.
+        hm = face.hMetric sl[i].glyph_id
+        sl[i].x_advance <- hm.advance
+        sl[i].y_advance <- 0
+        sl[i].x_offset <- 0
+        sl[i].y_offset <- 0
+        i <- i + 1
+
+    unless indic/isIndicScript req.script.
+        i <- 0
+        while i < sl.len.
+            when sl[i].glyph_props band buf/gp_mark != 0.
+                sl[i].x_advance <- 0
+            i <- i + 1
+
+    norm/hideDefaultIgnorables @sb face
+
+    plan_ref2 = @(cache.ot_plans.slice ())[plan_idx]
+    has_gpos_kern = plan_ref2.has_gpos_kern
+    when plan_ref2.has_gpos_plan, face.gposSlice () is val gpos_bytes.
+        when (ot/LayoutTable Rsrc).parse gpos_bytes is val gpos_tbl_val.
+            gpos_tbl = local gpos_tbl_val
+            psl = plan_ref2.gpos_plan.slice ()
+            pi = local USize 0
+            while pi < psl.len.
+                gpos/applyLookup @sb @gpos_tbl @gdef psl[pi]
+                pi <- pi + 1
+
+    unless has_gpos_kern.
+        gsl = sb.glyphSlice ()
+        ki = local USize 0
+        while ki < gsl.len.
+            when gsl[ki].glyph_props band buf/gp_mark == 0.
+                kj = local ki + 1
+                while kj < gsl.len and gsl[kj].glyph_props band buf/gp_mark != 0.
+                    kj <- kj + 1
+                when kj < gsl.len.
+                    left_g = if sb.direction == .rtl. gsl[kj].glyph_id else gsl[ki].glyph_id
+                    right_g = if sb.direction == .rtl. gsl[ki].glyph_id else gsl[kj].glyph_id
+                    k = face.kernPair left_g right_g
+                    when k != 0.
+                        if sb.direction == .rtl.
+                            gsl[kj].x_advance <- gsl[kj].x_advance + k
+                        else
+                            gsl[ki].x_advance <- gsl[ki].x_advance + k
+                        sb.markUnsafe ki (kj + 1)
+            ki <- ki + 1
+
+    when req.direction == .rtl.
+        sb.reverse ()
+        rsl = sb.glyphSlice ()
+        ri = local USize 0
+        while ri < rsl.len.
+            when rsl[ri].attach_chain != 0.
+                rsl[ri].attach_chain <- -rsl[ri].attach_chain
+            ri <- ri + 1
+
+    sb.resolveAttachments ()
+    sb.emitUnits out
+
+private shapeFaceScaledWithCache = fun
+    R: Region
+    cache: ptr $Rc (ShapeCache R)
+    eff_fid: U32
+    face: ptr $Rf (ttf/FontFace $Rsrc)
+    req: types/ShapeRunRequest
+    text: str $Rt
+    out: ptr $Ro (/mem/ArrayList R types/ShapedGlyph)
+-> () with [
+    /mem/ReadWrite Rc
+    /mem/Read Rf
+    /mem/Read Rsrc
+    /mem/Read Rt
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    cache.tmp_units.clear ()
+    shapeFaceUnitsWithCache R cache eff_fid face req text 0 @cache.tmp_units
+    scale = req.font_size / /refl/convert F32 face.units_per_em
+    usl = cache.tmp_units.slice ()
+    out.ensureCapacity (out.len () + usl.len)
+    i = local USize 0
+    while i < usl.len.
+        u = usl[i]
+        extra_ls = if u.x_advance > 0. req.letter_spacing else F32 0.0
+        out.append types/ShapedGlyph{
+            .glyph_id = u.glyph_id
+            .cluster = u.cluster
+            .x_advance = /refl/convert F32 u.x_advance * scale + extra_ls
+            .y_advance = /refl/convert F32 u.y_advance * scale
+            .x_offset = /refl/convert F32 u.x_offset * scale
+            .y_offset = /refl/convert F32 u.y_offset * scale
+            .flags = u.flags
+        }
+        i <- i + 1
+
+private FontKind = enum {
+    .ttf
+    .ttf_const
+    .baked
+}
+
+private FontSlot = struct {
+    .kind: FontKind = .baked
+    .slot: U32 = 0
+}
+
 ;;; Registered font entry storing a runtime TTF/OTF face, zero-copy embedded face, or baked atlas.
 public RegisteredFont = fun Rsrc: Region -> Type. union [/attr/tagged] {
     ;;; Borrowed runtime TrueType / OpenType font face.
@@ -592,9 +1082,17 @@ public RegisteredFont = fun Rsrc: Region -> Type. union [/attr/tagged] {
 
 ;;; Registry mapping `FontId` handles to loaded font faces, fallback chains, and `effect TextShaper`.
 public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
-    ;;; Registered fonts indexed by `FontId.raw ()`.
-    .fonts: /mem/ArrayList R (RegisteredFont Rsrc) = (/mem/ArrayList R (RegisteredFont Rsrc)).empty
-    ;;; Per-font fallback classification metadata parallel to `fonts`.
+    ;;; Compact 8-byte slot index per registered `FontId` avoiding large union copies on lookup.
+    .slots: /mem/ArrayList R FontSlot = (/mem/ArrayList R FontSlot).empty
+    ;;; Runtime-borrowed TrueType/OpenType faces referenced by `.ttf` slots.
+    .ttf_faces: /mem/ArrayList R (ttf/FontFace Rsrc) = (/mem/ArrayList R (ttf/FontFace Rsrc)).empty
+    ;;; Zero-copy `'Constant` TrueType/OpenType faces referenced by `.ttf_const` slots.
+    .ttf_const_faces: /mem/ArrayList R (ttf/FontFace 'Constant) = (/mem/ArrayList R (ttf/FontFace 'Constant)).empty
+    ;;; Baked bitmap/SDF fonts referenced by `.baked` slots.
+    .baked_fonts: /mem/ArrayList R (baked/BakedFont Rsrc) = (/mem/ArrayList R (baked/BakedFont Rsrc)).empty
+    ;;; Heap-owned shaped-run and OpenType lookup-plan cache (allocated on first registration so `run` stays read-only on `Self`).
+    .shape_cache: opt ptr R (ShapeCache R) = null
+    ;;; Per-font fallback classification metadata parallel to `slots`.
     .metas: /mem/ArrayList R FontEntryMeta = (/mem/ArrayList R FontEntryMeta).empty
     ;;; Explicit per-primary fallback links tried before global fallbacks.
     .per_font_fallbacks: /mem/ArrayList R PerFontFallbackLink = (/mem/ArrayList R PerFontFallbackLink).empty
@@ -608,9 +1106,28 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
     ;;; Empty font registry.
     empty = Self{}
 
+    private ensureShapeCache = fun self: ptr $Rs Self -> () with [
+        /mem/ReadWrite Rs
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        when self.shape_cache != null. return
+        cp = /mem/createZeroed R (ShapeCache R)
+        unwind defer /mem/destroy cp
+        cp.* <- (ShapeCache R).init ()
+        self.shape_cache <- cp
+
     ;;; Release registry table memory (does not free borrowed font bytes in `Rsrc`).
-    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
-        self.fonts.deinit ()
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+        when self.shape_cache is val cp.
+            cp.deinit ()
+            /mem/destroy cp
+            self.shape_cache <- null
+        self.slots.deinit ()
+        self.ttf_faces.deinit ()
+        self.ttf_const_faces.deinit ()
+        self.baked_fonts.deinit ()
         self.metas.deinit ()
         self.per_font_fallbacks.deinit ()
         self.script_fallbacks.deinit ()
@@ -619,33 +1136,42 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
 
     ;;; Return the number of registered font faces.
     fontCount = fun self: ptr $Rs Self -> USize with [/mem/Read Rs].
-        self.fonts.len ()
+        self.slots.len ()
 
     ;;; Register a parsed TrueType/OpenType `FontFace` and return its assigned `FontId`.
     registerTtf = fun self: ptr $Rs Self, face: ttf/FontFace Rsrc -> types/FontId
         with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            self.ensureShapeCache ()
             lf = local face
             is_col = lf.isColorFont ()
-            id = types/FontId (/instr/castWrap U32 (self.fonts.len ()))
-            self.fonts.append (RegisteredFont Rsrc){ .ttf = lf }
+            id = types/FontId (/instr/castWrap U32 (self.slots.len ()))
+            s_idx = /instr/castWrap U32 (self.ttf_faces.len ())
+            self.ttf_faces.append lf
+            self.slots.append FontSlot{ .kind = .ttf, .slot = s_idx }
             self.metas.append FontEntryMeta{ .is_emoji = is_col }
             id
 
     ;;; Register a zero-copy `'Constant` TrueType/OpenType `FontFace` and return its assigned `FontId`.
     registerStaticTtf = fun self: ptr $Rs Self, face: ttf/FontFace 'Constant -> types/FontId
         with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            self.ensureShapeCache ()
             lf = local face
             is_col = lf.isColorFont ()
-            id = types/FontId (/instr/castWrap U32 (self.fonts.len ()))
-            self.fonts.append (RegisteredFont Rsrc){ .ttf_const = lf }
+            id = types/FontId (/instr/castWrap U32 (self.slots.len ()))
+            s_idx = /instr/castWrap U32 (self.ttf_const_faces.len ())
+            self.ttf_const_faces.append lf
+            self.slots.append FontSlot{ .kind = .ttf_const, .slot = s_idx }
             self.metas.append FontEntryMeta{ .is_emoji = is_col }
             id
 
     ;;; Register a `BakedFont` and return its assigned `FontId`.
     registerBaked = fun self: ptr $Rs Self, bf: baked/BakedFont Rsrc -> types/FontId
         with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-            id = types/FontId (/instr/castWrap U32 (self.fonts.len ()))
-            self.fonts.append (RegisteredFont Rsrc){ .baked = bf }
+            self.ensureShapeCache ()
+            id = types/FontId (/instr/castWrap U32 (self.slots.len ()))
+            s_idx = /instr/castWrap U32 (self.baked_fonts.len ())
+            self.baked_fonts.append bf
+            self.slots.append FontSlot{ .kind = .baked, .slot = s_idx }
             self.metas.append FontEntryMeta{}
             id
 
@@ -698,10 +1224,10 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
                 i <- i + 1
             self.global_fallbacks.append fallback
 
-    ;;; Resolve an index in `fonts`, falling back cleanly to `FontId.default` (`0`) if out of range.
+    ;;; Resolve an index in `slots`, falling back cleanly to `FontId.default` (`0`) if out of range.
     private resolveFontIndex = fun self: ptr $Rs Self, font_id: types/FontId -> opt USize
         with [/mem/Read Rs].
-            n = self.fonts.len ()
+            n = self.slots.len ()
             when n == 0. return null
             idx = USize (font_id.raw ())
             if idx < n. idx else USize 0
@@ -713,18 +1239,13 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
         text: str $Rt
         cl: FontCluster
     -> Bool with [/mem/Read Rs, /mem/Read R, /mem/Read Rsrc, /mem/Read Rt].
-        sl = self.fonts.slice ()
+        sl = self.slots.slice ()
         when idx >= sl.len. return false
-        match sl[idx].
-            .ttf f => do
-                lf = local f
-                faceCoversCluster @lf text cl
-            .ttf_const f => do
-                lf = local f
-                faceCoversCluster @lf text cl
-            .baked b => do
-                lb = local b
-                bakedCoversCluster @lb text cl
+        ent = sl[idx]
+        match ent.kind.
+            .ttf => faceCoversCluster (@(self.ttf_faces.slice ())[USize ent.slot]) text cl
+            .ttf_const => faceCoversCluster (@(self.ttf_const_faces.slice ())[USize ent.slot]) text cl
+            .baked => bakedCoversCluster (@(self.baked_fonts.slice ())[USize ent.slot]) text cl
 
     ;;; Return `true` when candidate `idx` matches emoji/text presentation preference and covers `cl`.
     private candidateMatches = fun
@@ -735,7 +1256,7 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
         want_emoji: Bool
         strict_pass: Bool
     -> Bool with [/mem/Read Rs, /mem/Read R, /mem/Read Rsrc, /mem/Read Rt].
-        when idx >= self.fonts.len (). return false
+        when idx >= self.slots.len (). return false
         when strict_pass.
             is_em = if idx < self.metas.len (). (self.metas.slice ())[idx].is_emoji else false
             when want_emoji and not is_em. return false
@@ -830,7 +1351,7 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
     -> types/FontRunSpan with [/mem/Read Rs, /mem/Read R, /mem/Read Rsrc, /mem/Read Rt].
         when text.len == 0.
             return types/FontRunSpan{ .font_id = primary_font, .byte_len = 0 }
-        when self.fonts.len () <= 1.
+        when self.slots.len () <= 1.
             return types/FontRunSpan{
                 .font_id = primary_font
                 .byte_len = /instr/castWrap U32 text.len
@@ -838,6 +1359,17 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
         primary_idx = self.resolveFontIndex primary_font orelse
             return types/FontRunSpan{ .font_id = primary_font, .byte_len = /instr/castWrap U32 text.len }
         eff_primary = types/FontId (/instr/castWrap U32 primary_idx)
+
+        ;; When no fallback chains are registered, `chooseFontForCluster` always returns `eff_primary`.
+        when self.per_font_fallbacks.len () == 0
+            and self.script_fallbacks.len () == 0
+            and self.lang_fallbacks.len () == 0
+            and self.global_fallbacks.len () == 0
+        .
+            return types/FontRunSpan{
+                .font_id = eff_primary
+                .byte_len = /instr/castWrap U32 text.len
+            }
 
         cl0 = nextFontCluster text 0
         active_font = if cl0.is_ignorable_or_space.
@@ -869,17 +1401,11 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
     metrics = fun self: ptr $Rs Self, font_id: types/FontId, font_size: F32 -> types/FontMetrics
         with [/mem/Read Rs, /mem/Read R].
             idx = self.resolveFontIndex font_id orelse return types/FontMetrics{}
-            sl = self.fonts.slice ()
-            match sl[idx].
-                .ttf f => do
-                    lf = local f
-                    lf.metricsAt font_size
-                .ttf_const f => do
-                    lf = local f
-                    lf.metricsAt font_size
-                .baked b => do
-                    lb = local b
-                    lb.metricsAt font_size
+            ent = (self.slots.slice ())[idx]
+            match ent.kind.
+                .ttf => (@(self.ttf_faces.slice ())[USize ent.slot]).metricsAt font_size
+                .ttf_const => (@(self.ttf_const_faces.slice ())[USize ent.slot]).metricsAt font_size
+                .baked => (@(self.baked_fonts.slice ())[USize ent.slot]).metricsAt font_size
 
     ;;; Return `true` when `font_id` refers to a baked bitmap or SDF font atlas.
     isBaked = fun self: ptr $Rs Self, font_id: types/FontId -> Bool with [
@@ -887,11 +1413,7 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
         /mem/Read R
     ].
         idx = self.resolveFontIndex font_id orelse return false
-        sl = self.fonts.slice ()
-        match sl[idx].
-            .ttf _ => false
-            .ttf_const _ => false
-            .baked _ => true
+        (self.slots.slice ())[idx].kind == .baked
 
     ;;; Return `true` when `font_id` refers to a baked SDF font atlas.
     isSdfFont = fun self: ptr $Rs Self, font_id: types/FontId -> Bool with [
@@ -899,11 +1421,8 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
         /mem/Read R
     ].
         idx = self.resolveFontIndex font_id orelse return false
-        sl = self.fonts.slice ()
-        match sl[idx].
-            .ttf _ => false
-            .ttf_const _ => false
-            .baked b => b.is_sdf
+        ent = (self.slots.slice ())[idx]
+        ent.kind == .baked and (self.baked_fonts.slice ())[USize ent.slot].is_sdf
 
     ;;; Return `true` when `font_id` contains `COLR`/`CPAL` or `CBLC`/`CBDT` color glyph tables.
     isColorFont = fun self: ptr $Rs Self, font_id: types/FontId -> Bool with [
@@ -911,15 +1430,11 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
         /mem/Read R
     ].
         idx = self.resolveFontIndex font_id orelse return false
-        sl = self.fonts.slice ()
-        match sl[idx].
-            .ttf f => do
-                lf = local f
-                lf.isColorFont ()
-            .ttf_const f => do
-                lf = local f
-                lf.isColorFont ()
-            .baked _ => false
+        ent = (self.slots.slice ())[idx]
+        match ent.kind.
+            .ttf => (@(self.ttf_faces.slice ())[USize ent.slot]).isColorFont ()
+            .ttf_const => (@(self.ttf_const_faces.slice ())[USize ent.slot]).isColorFont ()
+            .baked => false
 
     ;;; Look up or lazily rasterize `(font_id, glyph_id)` into either `r8_atlas` (monochrome/SDF)
     ;;; or `rgba_atlas` (`COLR` v0/v1 and `CBDT`/`CBLC` premultiplied `RGBA8` color glyphs).
@@ -943,18 +1458,14 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
         /ctrl/Err
     ].
         idx = self.resolveFontIndex font_id orelse return null
-        sl = self.fonts.slice ()
+        ent = (self.slots.slice ())[idx]
         eff_fid = /instr/castWrap U32 idx
         sf = if scale_factor > 0.0. scale_factor else 1.0
         sub_b = subpixel_bin band 3
-        match sl[idx].
-            .ttf f => do
-                lf = local f
-                ensureTtfGlyphInAtlases R @lf r8_atlas rgba_atlas eff_fid glyph_id font_size sf sub_b fg_color
-            .ttf_const f => do
-                lf = local f
-                ensureTtfGlyphInAtlases R @lf r8_atlas rgba_atlas eff_fid glyph_id font_size sf sub_b fg_color
-            .baked _ => self.ensureGlyphInAtlasSubpixel r8_atlas font_id glyph_id font_size scale_factor subpixel_bin
+        match ent.kind.
+            .ttf => ensureTtfGlyphInAtlases R (@(self.ttf_faces.slice ())[USize ent.slot]) r8_atlas rgba_atlas eff_fid glyph_id font_size sf sub_b fg_color
+            .ttf_const => ensureTtfGlyphInAtlases R (@(self.ttf_const_faces.slice ())[USize ent.slot]) r8_atlas rgba_atlas eff_fid glyph_id font_size sf sub_b fg_color
+            .baked => self.ensureGlyphInAtlasSubpixel r8_atlas font_id glyph_id font_size scale_factor subpixel_bin
 
     ;;; Look up or lazily rasterize/insert `(font_id, glyph_id)` into `atlas` with quarter-pixel
     ;;; horizontal `subpixel_bin` (`0..=3`), returning UVs and logical-pixel scale.
@@ -975,19 +1486,16 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
         /ctrl/Err
     ].
         idx = self.resolveFontIndex font_id orelse return null
-        sl = self.fonts.slice ()
+        ent = (self.slots.slice ())[idx]
         eff_fid = /instr/castWrap U32 idx
         sf = if scale_factor > 0.0. scale_factor else 1.0
         sub_b = subpixel_bin band 3
-        match sl[idx].
-            .ttf f => do
-                lf = local f
-                ensureTtfGlyphInR8 R @lf atlas eff_fid glyph_id font_size sf sub_b
-            .ttf_const f => do
-                lf = local f
-                ensureTtfGlyphInR8 R @lf atlas eff_fid glyph_id font_size sf sub_b
-            .baked b => do
-                px_scale = if b.base_size > 0.0. font_size / b.base_size else 1.0
+        match ent.kind.
+            .ttf => ensureTtfGlyphInR8 R (@(self.ttf_faces.slice ())[USize ent.slot]) atlas eff_fid glyph_id font_size sf sub_b
+            .ttf_const => ensureTtfGlyphInR8 R (@(self.ttf_const_faces.slice ())[USize ent.slot]) atlas eff_fid glyph_id font_size sf sub_b
+            .baked => do
+                bp = @(self.baked_fonts.slice ())[USize ent.slot]
+                px_scale = if bp.base_size > 0.0. font_size / bp.base_size else 1.0
                 key = atlas_mod/GlyphKey{
                     .font_id = eff_fid
                     .glyph_id = glyph_id
@@ -997,29 +1505,28 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
                 entry = match atlas.get key.
                     val e => e
                     null => do
-                        lb = local b
-                        bg = lb.lookupByGlyphId glyph_id orelse return null
+                        bg = bp.lookupByGlyphId glyph_id orelse return null
                         gw = U32 bg.w
                         gh = U32 bg.h
                         if gw == 0 or gh == 0.
                             empty_px = /mem/emptySlice 'Constant U8
-                            atlas.insertBitmap key 0 0 (I32 bg.bearing_x) (I32 bg.bearing_y) b.is_sdf empty_px orelse return null
+                            atlas.insertBitmap key 0 0 (I32 bg.bearing_x) (I32 bg.bearing_y) bp.is_sdf empty_px orelse return null
                         else do
                             ;; Extract glyph sub-rectangle from the baked atlas into a temporary contiguous buffer.
                             sub = local (/mem/ArrayList R U8).empty
                             defer sub.deinit ()
                             sub.ensureCapacity (USize gw * USize gh)
-                            src_aw = USize b.atlas_width
+                            src_aw = USize bp.atlas_width
                             row = local USize 0
                             while row < USize gh.
                                 src_row = (USize bg.y + row) * src_aw + USize bg.x
                                 col = local USize 0
                                 while col < USize gw.
-                                    px = if src_row + col < b.pixels.len. b.pixels[src_row + col] else U8 0
+                                    px = if src_row + col < bp.pixels.len. bp.pixels[src_row + col] else U8 0
                                     sub.append px
                                     col <- col + 1
                                 row <- row + 1
-                            atlas.insertBitmap key gw gh (I32 bg.bearing_x) (I32 bg.bearing_y) b.is_sdf (sub.slice ()) orelse return null
+                            atlas.insertBitmap key gw gh (I32 bg.bearing_x) (I32 bg.bearing_y) bp.is_sdf (sub.slice ()) orelse return null
                 ResolvedAtlasGlyph{
                     .entry = entry
                     .uv = atlas.uvRect entry
@@ -1054,23 +1561,50 @@ public FontRegistry = fun R: Region, Rsrc: Region -> Type. newtype struct {
             types/TextShaper.resolveFontRun fid sc lang text => self.resolveFontRun fid sc lang text
             types/TextShaper.shapeRun req text cluster_base out => do
                 idx = self.resolveFontIndex req.font_id orelse return 0
-                sl = self.fonts.slice ()
+                ent = (self.slots.slice ())[idx]
+                eff_fid = /instr/castWrap U32 idx
+
+                when self.shape_cache is val cp.
+                    fsz_bits = /refl/bitCast U32 req.font_size
+                    ls_bits = /refl/bitCast U32 req.letter_spacing
+                    lang_raw = req.language.raw ()
+                    lflags: U8 = (if req.start_of_line. U8 1 else U8 0) bor (if req.end_of_line. U8 2 else U8 0)
+                    h = hashShapeKey eff_fid fsz_bits ls_bits req.script lang_raw req.direction lflags text
+                    when text.len <= shape_cache_max_text.
+                        when cp.lookupRun h eff_fid fsz_bits ls_bits req.script lang_raw req.direction lflags text cluster_base out is val hit_n.
+                            return hit_n
+
+                    cp.tmp_glyphs.clear ()
+                    match ent.kind.
+                        .ttf => shapeFaceScaledWithCache R cp eff_fid (@(self.ttf_faces.slice ())[USize ent.slot]) req text @cp.tmp_glyphs
+                        .ttf_const => shapeFaceScaledWithCache R cp eff_fid (@(self.ttf_const_faces.slice ())[USize ent.slot]) req text @cp.tmp_glyphs
+                        .baked => (@(self.baked_fonts.slice ())[USize ent.slot]).shapeText req.font_size req.letter_spacing text 0 @cp.tmp_glyphs
+
+                    tsl = cp.tmp_glyphs.slice ()
+                    when text.len <= shape_cache_max_text.
+                        cp.insertRun h eff_fid fsz_bits ls_bits req.script lang_raw req.direction lflags text tsl
+
+                    copy_n = /math/min tsl.len out.len
+                    if cluster_base == 0.
+                        when copy_n > 0.
+                            /mem/move out[0 ..< copy_n] tsl[0 ..< copy_n]
+                    else
+                        gi = local USize 0
+                        while gi < copy_n.
+                            g = local tsl[gi]
+                            g.cluster <- g.cluster + cluster_base
+                            out[gi] <- g
+                            gi <- gi + 1
+                    return /instr/castWrap U32 tsl.len
+
                 tmp = local (/mem/ArrayList R types/ShapedGlyph).empty
                 defer tmp.deinit ()
-                match sl[idx].
-                    .ttf f => do
-                        lf = local f
-                        shapeFaceScaled R @lf req text cluster_base @tmp
-                    .ttf_const f => do
-                        lf = local f
-                        shapeFaceScaled R @lf req text cluster_base @tmp
-                    .baked b => do
-                        lb = local b
-                        lb.shapeText req.font_size req.letter_spacing text cluster_base @tmp
+                match ent.kind.
+                    .ttf => shapeFaceScaled R (@(self.ttf_faces.slice ())[USize ent.slot]) req text cluster_base @tmp
+                    .ttf_const => shapeFaceScaled R (@(self.ttf_const_faces.slice ())[USize ent.slot]) req text cluster_base @tmp
+                    .baked => (@(self.baked_fonts.slice ())[USize ent.slot]).shapeText req.font_size req.letter_spacing text cluster_base @tmp
                 tsl = tmp.slice ()
                 copy_n = /math/min tsl.len out.len
-                i = local USize 0
-                while i < copy_n.
-                    out[i] <- tsl[i]
-                    i <- i + 1
+                when copy_n > 0.
+                    /mem/move out[0 ..< copy_n] tsl[0 ..< copy_n]
                 /instr/castWrap U32 tsl.len

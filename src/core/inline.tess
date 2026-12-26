@@ -1231,9 +1231,9 @@ public layoutSingleLine = fun
 ;;; Return the logical byte range `[c_start, c_end)` owned by cluster index `g_idx` inside visual run `vr`.
 private glyphClusterByteSpan = fun
     glyphs: ptr $Rg slice t/ShapedGlyph
-    vr: arena_mod/VisualRun
+    vr: ptr $Rv arena_mod/VisualRun
     g_idx: USize
--> struct { .start: USize, .end: USize, .x0: F32, .w: F32 } with [/mem/Read Rg].
+-> struct { .start: USize, .end: USize, .x0: F32, .w: F32 } with [/mem/Read Rg, /mem/Read Rv].
     g_s = USize vr.glyph_start
     g_e = g_s + USize vr.glyph_count
     is_rtl = vr.bidi_level band 1 == 1
@@ -1313,7 +1313,7 @@ public hitTestSingleLineX = fun
             gx = local vr.x
             gi = local g_s
             while gi < g_e.
-                cell = glyphClusterByteSpan glyphs vr gi
+                cell = glyphClusterByteSpan glyphs @runs[ri] gi
                 when local_x <= cell.x0 + cell.w or gi + 1 == g_e.
                     gc = graphemeCountAndBoundary text cell.start cell.end 0
                     frac = if cell.w > 0.0001.
@@ -1379,7 +1379,7 @@ public caretXForByte = fun
             g_e = g_s + USize vr.glyph_count
             gi = local g_s
             while gi < g_e.
-                cell = glyphClusterByteSpan glyphs vr gi
+                cell = glyphClusterByteSpan glyphs @runs[ri] gi
                 when byte_off >= cell.start and byte_off <= cell.end.
                     when byte_off == cell.start.
                         return CaretPos{ .x = if is_rtl. cell.x0 + cell.w else cell.x0, .is_rtl = is_rtl }
@@ -1445,7 +1445,7 @@ public selectionRectsForRange = fun
                 g_e = g_s + USize vr.glyph_count
                 gi = local g_s
                 while gi < g_e.
-                    cell = glyphClusterByteSpan glyphs vr gi
+                    cell = glyphClusterByteSpan glyphs @runs[ri] gi
                     cs = /math/max ov_s cell.start
                     ce = /math/min ov_e cell.end
                     when cs < ce.

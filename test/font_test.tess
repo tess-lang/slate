@@ -445,18 +445,16 @@ test png_deflate_and_rgba8_atlas_pack = fun -> () with [/mem/ReadWrite 'Shared, 
         ihdr = local [U8 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0]
         appendPngChunk @png_bytes "IHDR" (@ihdr)[0 ..< 13]
 
-        ;; 2 scanlines * (1 filter byte + 2*4 RGBA bytes) = 18 raw bytes wrapped in zlib stored DEFLATE.
-        idat = local [
-            U8 0x78, 0x01
-            0x01, 18, 0, 237, 255
+        ;; 2 scanlines * (1 filter byte + 2*4 RGBA bytes) = 18 raw bytes compressed via `/compress/deflateZlib`.
+        raw_scanlines = local [
             ;; Row 0 (filter=0): (255,0,0,255), (0,200,0,128)
-            0, 255, 0, 0, 255, 0, 200, 0, 128
+            U8 0, 255, 0, 0, 255, 0, 200, 0, 128
             ;; Row 1 (filter=0): (0,0,255,255), (255,255,255,0)
             0, 0, 0, 255, 255, 255, 255, 255, 0
-            ;; Adler32 placeholder (decoder accepts valid zlib streams cleanly)
-            0, 0, 0, 0
         ]
-        appendPngChunk @png_bytes "IDAT" (@idat)[0 ..< 29]
+        idat = local /compress/deflateZlib 'Shared (@raw_scanlines)[..] 0
+        defer idat.deinit ()
+        appendPngChunk @png_bytes "IDAT" (idat.slice ())
         empty_sl = /mem/emptySlice 'Constant U8
         appendPngChunk @png_bytes "IEND" empty_sl
 
